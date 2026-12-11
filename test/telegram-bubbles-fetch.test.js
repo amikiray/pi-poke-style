@@ -5,7 +5,7 @@ import {
   norm,
   asChatId,
   previewMatchesFinal,
-  isLeadingLongChunk,
+  telegramChunks,
 } from "../src/telegram-bubbles-fetch.ts";
 import { TELEGRAM_LIMIT } from "../src/bubbles.ts";
 
@@ -112,10 +112,17 @@ describe("norm / asChatId / match helpers", () => {
     assert.equal(previewMatchesFinal("a\n\nb", "a\n\nb\n"), true);
   });
 
-  it("isLeadingLongChunk detects first chunk only for long finals", () => {
-    const long = "hello\n\n" + "y".repeat(TELEGRAM_LIMIT);
-    assert.equal(isLeadingLongChunk("hello", long), true);
-    assert.equal(isLeadingLongChunk("hello", "short\n\npiece"), false);
+  it("telegramChunks mirrors pi-telegram chunkParagraphs (collapses 3+ newlines)", () => {
+    const long = "hello\n\n\n" + "y".repeat(TELEGRAM_LIMIT);
+    const chunks = telegramChunks(long);
+    assert.ok(chunks.length >= 2);
+    assert.equal(chunks[0], "hello");
+    const multi = ["段落1 " + "字".repeat(1500), "段落2 " + "字".repeat(1500), "段落3 " + "字".repeat(1500)].join("\n\n\n");
+    const mc = telegramChunks(multi);
+    assert.ok(mc.length >= 2);
+    assert.equal(multi.startsWith(mc[0]), false); // collapsed newlines: not a prefix
+    assert.equal(mc.every((c) => multi.includes(c)), false);
+    assert.deepEqual(telegramChunks("short\n\npiece"), ["short\n\npiece"]);
   });
 });
 
@@ -231,30 +238,18 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     ctrl.arm(text);
 
     // pi-telegram: clearPreview (draft) then sendTextReply chunks
-    const chunk1 = text.slice(0, TELEGRAM_LIMIT);
-    // Use a realistic leading chunk (prefix)
-    const first = text.slice(0, 3500);
-    const second = text.slice(3500, 7000);
-    const third = text.slice(7000);
+    const chunks = telegramChunks(text);
+    assert.ok(chunks.length >= 2);
+    for (const c of chunks) await tg("sendMessage", { chat_id: 11, text: c });
 
-    await tg("sendMessage", { chat_id: 11, text: first });
-    await tg("sendMessage", { chat_id: 11, text: second });
-    await tg("sendMessage", { chat_id: 11, text: third });
-
-    // Our bubbles replace the chunk stream; residual chunks are swallowed
-    // (synthetic responses — they never hit baseFetch, so they are absent from `calls`).
     const sentTexts = calls.filter((c) => c.method === "sendMessage").map((c) => c.body.text);
     assert.ok(sentTexts.length >= 2, `expected multiple bubbles, got ${sentTexts.length}`);
-    assert.equal(
-      calls.filter((c) => c.method === "sendMessage" && c.body.text === second).length,
-      0,
-      "residual chunk must be swallowed",
+    // A trailing chunk can coincide with a bubble; compare the whole delivery instead.
+    const { toBubbles } = await import("../src/bubbles.ts");
+    assert.deepEqual(
+      sentTexts,
+      toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false }),
     );
-    assert.equal(
-      calls.filter((c) => c.method === "sendMessage" && c.body.text === third).length,
-      0,
-    );
-    void chunk1;
   });
 
   it("long >4096 message mode: arm rewrites truncated preview, swallows chunks", async () => {
@@ -266,7 +261,6 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     assert.ok(text.length > TELEGRAM_LIMIT);
     const truncated = text.slice(0, TELEGRAM_LIMIT);
 
-    // Streaming preview capped at 4096
     await tg("sendMessage", { chat_id: 12, text: truncated.slice(0, 100) });
     await tg("editMessageText", { chat_id: 12, message_id: 1, text: truncated });
 
@@ -274,26 +268,17 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     ctrl.arm(text);
     await new Promise((r) => setTimeout(r, 30));
 
-    // agent_end: clearPreview (no delete in message mode) + chunked sendTextReply
-    const firstChunk = text.slice(0, 3000);
-    const secondChunk = text.slice(3000, 6000);
-    await tg("sendMessage", { chat_id: 12, text: firstChunk });
-    await tg("sendMessage", { chat_id: 12, text: secondChunk });
+    for (const c of telegramChunks(text)) await tg("sendMessage", { chat_id: 12, text: c });
 
     const afterArm = calls.slice(before);
     assert.ok(
       afterArm.some((c) => c.method === "editMessageText"),
       "should edit leftover preview into first bubble",
     );
-    assert.equal(
-      afterArm.filter((c) => c.method === "sendMessage" && c.body.text === firstChunk).length,
-      0,
-      "chunked sendTextReply must be swallowed",
-    );
-    assert.equal(
-      afterArm.filter((c) => c.method === "sendMessage" && c.body.text === secondChunk).length,
-      0,
-    );
+    const delivered = afterArm.filter((c) => c.method === "sendMessage").map((c) => c.body.text);
+    for (const c of telegramChunks(text)) {
+      assert.equal(delivered.filter((t) => t === c).length, 0, "chunked sendTextReply must be swallowed");
+    }
   });
 
   it("partial bubble failure does not resend full text", async () => {
@@ -439,5 +424,188 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     await tg("sendMessage", { chat_id: 1, text: "just one line" });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].body.text, "just one line");
+  });
+
+  // ---- Visible-chat model: tracks what the Telegram chat actually shows ----
+  function chatModel() {
+    const messages = new Map(); // id -> { chat, text }
+    const calls = [];
+    let nextId = 100;
+    const fetchImpl = async (url, init) => {
+      const method = String(url).split("/").pop();
+      const body = init?.body && typeof init.body === "string" ? JSON.parse(init.body) : null;
+      calls.push({ method, body });
+      let result;
+      if (method === "sendMessage") {
+        const id = nextId++;
+        messages.set(id, { chat: Number(body.chat_id), text: body.text });
+        result = { message_id: id, chat: { id: body.chat_id }, date: 1, text: body.text };
+      } else if (method === "editMessageText") {
+        const m = messages.get(body.message_id);
+        if (m) m.text = body.text;
+        result = { message_id: body.message_id, chat: { id: body.chat_id }, date: 1, text: body.text };
+      } else if (method === "deleteMessage") {
+        messages.delete(body.message_id);
+        result = true;
+      } else {
+        result = true;
+      }
+      return {
+        ok: true,
+        json: async () => ({ ok: true, result }),
+        clone() {
+          return { json: async () => ({ ok: true, result }) };
+        },
+      };
+    };
+    const visible = (chat) => [...messages.values()].filter((m) => m.chat === chat).map((m) => m.text);
+    return { calls, fetchImpl, visible };
+  }
+
+  const tripleText = () => {
+    const parts = [];
+    for (let i = 1; i <= 7; i++) parts.push(`第${i}段 ` + "内容".repeat(380));
+    return parts.join("\n\n\n");
+  };
+
+  /** Compare visible chat against expected bubbles, ignoring whitespace layout. */
+  function squash(t) {
+    return t.replace(/\s+/g, "");
+  }
+
+  it(">4096 with \\n\\n\\n, draft mode: bubbles complete, no duplicate chunks in chat", async () => {
+    const { toBubbles } = await import("../src/bubbles.ts");
+    const m = chatModel();
+    ctrl = createTelegramBubbleFetch({ fetchImpl: m.fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    const text = tripleText();
+    assert.ok(text.length > TELEGRAM_LIMIT);
+    const chunks = telegramChunks(text);
+    assert.ok(chunks.length >= 2);
+    assert.equal(text.startsWith(chunks[0]), false, "fixture must exercise collapsed newlines");
+
+    ctrl.arm(text);
+    // draft mode agent_end: clearPreview clears the draft, then sendTextReply chunks
+    for (const c of chunks) await tg("sendMessage", { chat_id: 21, text: c });
+
+    const bubbles = toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
+    assert.deepEqual(m.visible(21), bubbles, "chat should show exactly the bubbles");
+    assert.equal(squash(m.visible(21).join("")), squash(text), "content complete and not duplicated");
+  });
+
+  it(">4096 with \\n\\n\\n, message mode: preview rewritten, chunks swallowed, no duplicates", async () => {
+    const { toBubbles } = await import("../src/bubbles.ts");
+    const m = chatModel();
+    ctrl = createTelegramBubbleFetch({ fetchImpl: m.fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    const text = tripleText();
+    const truncated = text.slice(0, TELEGRAM_LIMIT);
+
+    // streaming preview in message mode, last flush shows truncated final
+    await tg("sendMessage", { chat_id: 22, text: truncated.slice(0, 300) });
+    await tg("editMessageText", { chat_id: 22, message_id: 100, text: truncated });
+
+    ctrl.arm(text); // message_end
+    await new Promise((r) => setTimeout(r, 40));
+
+    // agent_end: clearPreview does not delete message-mode preview; sendTextReply chunks
+    for (const c of telegramChunks(text)) await tg("sendMessage", { chat_id: 22, text: c });
+
+    const bubbles = toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
+    assert.deepEqual(m.visible(22), bubbles, "chat should show exactly the bubbles");
+    assert.equal(squash(m.visible(22).join("")), squash(text), "content complete and not duplicated");
+  });
+
+  it(">4096 with \\n\\n\\n, message mode, chunks race in while takeover is running", async () => {
+    const { toBubbles } = await import("../src/bubbles.ts");
+    const m = chatModel();
+    ctrl = createTelegramBubbleFetch({ fetchImpl: m.fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    const text = tripleText();
+    const truncated = text.slice(0, TELEGRAM_LIMIT);
+    await tg("sendMessage", { chat_id: 23, text: truncated });
+    ctrl.arm(text);
+    // Do not wait: chunks arrive while the arm-time rewrite is still in flight.
+    for (const c of telegramChunks(text)) await tg("sendMessage", { chat_id: 23, text: c });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const bubbles = toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
+    assert.deepEqual(m.visible(23), bubbles);
+  });
+
+  it(">4096 with \\n\\n\\n, message mode where preview never showed final: first chunk triggers rewrite", async () => {
+    const { toBubbles } = await import("../src/bubbles.ts");
+    const m = chatModel();
+    ctrl = createTelegramBubbleFetch({ fetchImpl: m.fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    const text = tripleText();
+    // preview shows only a partial
+    await tg("sendMessage", { chat_id: 24, text: text.slice(0, 200) });
+    ctrl.arm(text);
+    for (const c of telegramChunks(text)) await tg("sendMessage", { chat_id: 24, text: c });
+    await new Promise((r) => setTimeout(r, 60));
+    const bubbles = toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
+    // Known limitation: a message-mode preview that never reached the final text is
+    // left in place by pi-telegram (clearPreview does not delete it) and we cannot
+    // safely tell it apart from an earlier delivered message, so it stays above the bubbles.
+    assert.deepEqual(m.visible(24), [text.slice(0, 200), ...bubbles]);
+    for (const c of telegramChunks(text)) {
+      assert.equal(m.visible(24).filter((t) => t === c).length, 0, "chunk must be swallowed");
+    }
+  });
+
+  it("unrelated messages in the same chat are not swallowed after a long takeover", async () => {
+    const m = chatModel();
+    ctrl = createTelegramBubbleFetch({ fetchImpl: m.fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    const text = tripleText();
+    ctrl.arm(text);
+    const chunks = telegramChunks(text);
+    await tg("sendMessage", { chat_id: 25, text: chunks[0] });
+
+    // Unrelated messages while residual chunks are still expected
+    const unrelated = [
+      "Aborted current turn.",
+      "Telegram bridge: pi failed while processing the request.",
+      "第1段", // appears in the reply, but is not the next chunk
+      chunks[2] ?? "later chunk out of order",
+    ];
+    for (const u of unrelated) await tg("sendMessage", { chat_id: 25, text: u });
+    // other chat with identical chunk text must pass too
+    await tg("sendMessage", { chat_id: 26, text: chunks[1] });
+
+    for (const c of chunks.slice(1)) await tg("sendMessage", { chat_id: 25, text: c });
+    // after all chunks consumed, a repeat of a chunk text is delivered normally
+    await tg("sendMessage", { chat_id: 25, text: chunks[chunks.length - 1] });
+
+    const v = m.visible(25);
+    for (const u of unrelated) assert.ok(v.includes(u), `unrelated message swallowed: ${u}`);
+    assert.deepEqual(m.visible(26), [chunks[1]]);
+    for (const c of chunks) {
+      const count = v.filter((t) => t === c).length;
+      const expected = c === chunks[chunks.length - 1] ? 1 : 0;
+      assert.equal(count, expected, `chunk delivered unexpectedly: ${c.slice(0, 12)}`);
+    }
+  });
+
+  it("first bubble fails on long reply: pi-telegram chunks pass through unchanged", async () => {
+    const m = chatModel();
+    let failNext = false;
+    const fetchImpl = async (url, init) => {
+      const method = String(url).split("/").pop();
+      if (failNext && method === "sendMessage") {
+        failNext = false;
+        return { ok: true, json: async () => ({ ok: false, description: "boom" }), clone() { return this; } };
+      }
+      return m.fetchImpl(url, init);
+    };
+    ctrl = createTelegramBubbleFetch({ fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    const text = tripleText();
+    ctrl.arm(text);
+    failNext = true;
+    const chunks = telegramChunks(text);
+    for (const c of chunks) await tg("sendMessage", { chat_id: 27, text: c });
+    assert.deepEqual(m.visible(27), chunks, "fallback must deliver the original chunks");
   });
 });

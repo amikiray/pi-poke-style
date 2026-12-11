@@ -13,6 +13,12 @@
  *     clearPreview does not delete the preview message)
  *
  * We always observe message-mode preview traffic so that arm() can rewrite a
+ *   - chunkParagraphs splits on /\n\n+/ and rejoins with "\n\n", so chunks are
+ *     not substrings of the final text when it contains 3+ consecutive newlines.
+ *     Residual chunks are therefore recognized by replaying chunkParagraphs and
+ *     consuming its output in order (see chunkCursor), never by substring checks.
+ *
+ * We always observe message-mode preview traffic so that arm() can rewrite a
  * preview that already shows the final (or truncated) text, and so in-flight
  * preview requests that complete after arm still get rewritten. Any error that
  * has not yet delivered a bubble falls back to the original fetch; once any
@@ -49,9 +55,12 @@ interface ArmedState {
   /** Takeover claimed for this chat/message — suppress duplicate rewrites. */
   takeoverChatId?: number;
   takeoverMessageId?: number;
-  /** After we take over a long reply, swallow residual chunked sendMessages. */
+  /** After we take over a long reply, swallow pi-telegram's chunked sendMessages. */
   swallowChatId?: number;
-  swallowNeedle?: string;
+  /** Expected chunkParagraphs() output of the armed text. */
+  chunks?: string[];
+  /** Index of the next expected chunk; advances only on an in-order match. */
+  chunkCursor: number;
   /** In-flight takeover promise (arm-time or post-preview). */
   takeover?: Promise<void>;
 }
@@ -103,13 +112,69 @@ export function previewMatchesFinal(previewText: string, finalText: string): boo
   return false;
 }
 
-/** True when a chunked sendMessage is the leading chunk of a long final reply. */
-export function isLeadingLongChunk(chunk: string, finalText: string): boolean {
-  const c = norm(chunk);
-  const f = norm(finalText);
-  if (!c || f.length <= TELEGRAM_LIMIT) return false;
-  if (c.length > TELEGRAM_LIMIT) return false;
-  return f.startsWith(c);
+/**
+ * Replica of badlogic/pi-telegram's chunkParagraphs (MAX_MESSAGE_LENGTH = 4096).
+ * Used to predict exactly which sendMessage bodies sendTextReply will emit for a
+ * long reply, so they can be matched in order without substring assumptions.
+ */
+export function telegramChunks(text: string): string[] {
+  if (text.length <= TELEGRAM_LIMIT) return [text];
+
+  const normalized = text.replace(/\r\n/g, "\n");
+  const paragraphs = normalized.split(/\n\n+/);
+  const chunks: string[] = [];
+  let current = "";
+
+  const flushCurrent = (): void => {
+    if (current.trim().length > 0) chunks.push(current);
+    current = "";
+  };
+
+  const splitLongBlock = (block: string): string[] => {
+    if (block.length <= TELEGRAM_LIMIT) return [block];
+    const lines = block.split("\n");
+    const lineChunks: string[] = [];
+    let lineCurrent = "";
+    for (const line of lines) {
+      const candidate = lineCurrent.length === 0 ? line : `${lineCurrent}\n${line}`;
+      if (candidate.length <= TELEGRAM_LIMIT) {
+        lineCurrent = candidate;
+        continue;
+      }
+      if (lineCurrent.length > 0) {
+        lineChunks.push(lineCurrent);
+        lineCurrent = "";
+      }
+      if (line.length <= TELEGRAM_LIMIT) {
+        lineCurrent = line;
+        continue;
+      }
+      for (let i = 0; i < line.length; i += TELEGRAM_LIMIT) {
+        lineChunks.push(line.slice(i, i + TELEGRAM_LIMIT));
+      }
+    }
+    if (lineCurrent.length > 0) lineChunks.push(lineCurrent);
+    return lineChunks;
+  };
+
+  for (const paragraph of paragraphs) {
+    if (paragraph.length === 0) continue;
+    for (const part of splitLongBlock(paragraph)) {
+      const candidate = current.length === 0 ? part : `${current}\n\n${part}`;
+      if (candidate.length <= TELEGRAM_LIMIT) {
+        current = candidate;
+      } else {
+        flushCurrent();
+        current = part;
+      }
+    }
+  }
+  flushCurrent();
+  return chunks;
+}
+
+function sameChunk(a: string, b: string): boolean {
+  return a.replace(/\r\n/g, "\n") === b.replace(/\r\n/g, "\n");
 }
 
 function computeBubbles(text: string, maxBubbles: number): string[] {
@@ -203,16 +268,17 @@ export function createTelegramBubbleFetch(options?: {
   const claimTakeover = (
     chatId: number,
     messageId?: number,
-    opts?: { long?: boolean; needle?: string },
+    opts?: { long?: boolean; consumesFirstChunk?: boolean },
   ): boolean => {
     if (!armed || armed.takeoverChatId !== undefined) return false;
     armed.takeoverChatId = chatId;
     if (messageId !== undefined) armed.takeoverMessageId = messageId;
-    // For long replies, enable swallow immediately so agent_end chunks cannot
+    // For long replies, enable swallowing immediately so agent_end chunks cannot
     // race out while the async bubble rewrite is still running.
-    if (opts?.long && opts.needle) {
+    if (opts?.long) {
       armed.swallowChatId = chatId;
-      armed.swallowNeedle = opts.needle;
+      armed.chunks = telegramChunks(armed.text);
+      armed.chunkCursor = opts.consumesFirstChunk ? 1 : 0;
     }
     return true;
   };
@@ -221,8 +287,7 @@ export function createTelegramBubbleFetch(options?: {
     if (!armed || armed.text !== expected) return;
     if (long) {
       armed.swallowChatId = chatId;
-      armed.swallowNeedle = expected;
-      // Keep armed only to swallow residual chunks; disarm after a quiet period via next arm/disarm.
+      // Keep armed only to swallow residual chunks; cleared by the next arm/disarm.
     } else {
       armed = undefined;
     }
@@ -244,18 +309,32 @@ export function createTelegramBubbleFetch(options?: {
       return jsonResponse(firstResult);
     } catch (err) {
       if (armed && armed.bubblesSent > 0) {
-        // Partial delivery: keep swallow so upstream chunks are not duplicated; never resend full text.
-        armed.swallowChatId = chatId;
-        armed.swallowNeedle = expected;
+        // Partial delivery: keep swallowing so upstream chunks are not duplicated; never resend full text.
+        if (long) armed.swallowChatId = chatId;
         return jsonResponse({ message_id: 0, partial: true });
       }
-      // Nothing sent — release claim so a later attempt or passthrough can proceed.
+      // Nothing sent — release claim and swallowing so pi-telegram's own delivery
+      // (including later chunks) passes through unchanged.
       if (armed && armed.takeoverChatId === chatId) {
         armed.takeoverChatId = undefined;
         armed.takeoverMessageId = undefined;
+        armed.swallowChatId = undefined;
+        armed.chunks = undefined;
       }
       throw err;
     }
+  };
+
+  /**
+   * A long reply (>4096) is delivered by sendTextReply as chunkParagraphs() output.
+   * The first such sendMessage equals chunks[0] — which is not necessarily a
+   * prefix of the final text, because runs of 3+ newlines collapse to "\n\n".
+   */
+  const isFirstLongChunk = (text: string, expected: string): boolean => {
+    if (expected.length <= TELEGRAM_LIMIT) return false;
+    const chunks = telegramChunks(expected);
+    if (chunks.length < 2) return false;
+    return sameChunk(text, chunks[0]!);
   };
 
   /** Arm-time or post-preview rewrite when the preview already shows the final text. */
@@ -269,7 +348,7 @@ export function createTelegramBubbleFetch(options?: {
     for (const prev of previews.values()) {
       if (!previewMatchesFinal(prev.lastText, expected)) continue;
       const long = expected.length > TELEGRAM_LIMIT;
-      if (!claimTakeover(prev.chatId, prev.messageId, { long, needle: expected })) return;
+      if (!claimTakeover(prev.chatId, prev.messageId, { long })) return;
       const token = prev.token;
       const chatId = prev.chatId;
       const messageId = prev.messageId;
@@ -303,7 +382,7 @@ export function createTelegramBubbleFetch(options?: {
       return;
     }
     const long = expected.length > TELEGRAM_LIMIT;
-    if (!claimTakeover(chatId, messageId, { long, needle: expected })) return;
+    if (!claimTakeover(chatId, messageId, { long })) return;
     await runTakeover(token, chatId, expected, bubbles, "editMessageText", messageId);
   };
 
@@ -320,7 +399,9 @@ export function createTelegramBubbleFetch(options?: {
       const body = parseBody(init);
       const chatId = body ? asChatId(body.chat_id) : undefined;
 
-      // Swallow residual chunked sendMessage after we already rewrote a long reply.
+      // Swallow pi-telegram's chunked sendMessage for a long reply we took over.
+      // Only the next expected chunk, in order, is swallowed; anything else
+      // (command replies, error notices, other chats) passes through untouched.
       if (
         method === "sendMessage" &&
         body &&
@@ -328,28 +409,14 @@ export function createTelegramBubbleFetch(options?: {
         armed.swallowChatId !== undefined &&
         chatId === armed.swallowChatId &&
         typeof body.text === "string" &&
-        armed.swallowNeedle &&
-        armed.swallowNeedle.includes(norm(body.text))
+        armed.chunks &&
+        armed.chunkCursor < armed.chunks.length &&
+        sameChunk(body.text, armed.chunks[armed.chunkCursor]!)
       ) {
-        return jsonResponse({
-          message_id: Date.now() % 1_000_000_000,
-          chat: { id: chatId, type: "private" },
-          date: Math.floor(Date.now() / 1000),
-          text: body.text,
-        });
-      }
-
-      // While a takeover is in flight for this chat, do not let residual or racing
-      // sendMessage bodies through (covers the gap before swallowNeedle is set).
-      if (
-        method === "sendMessage" &&
-        body &&
-        armed &&
-        chatId !== undefined &&
-        armed.takeoverChatId === chatId &&
-        typeof body.text === "string" &&
-        armed.text.includes(norm(body.text))
-      ) {
+        armed.chunkCursor++;
+        if (armed.chunkCursor >= armed.chunks.length) {
+          armed = undefined;
+        }
         return jsonResponse({
           message_id: Date.now() % 1_000_000_000,
           chat: { id: chatId, type: "private" },
@@ -378,13 +445,13 @@ export function createTelegramBubbleFetch(options?: {
 
           if (method === "sendMessage") {
             const long = expected.length > TELEGRAM_LIMIT;
-            if (!claimTakeover(chatId, undefined, { long, needle: expected })) return baseFetch(input, init);
+            if (!claimTakeover(chatId, undefined, { long })) return baseFetch(input, init);
             return await runTakeover(token, chatId, expected, bubbles, "sendMessage");
           }
 
           if (method === "editMessageText" && typeof body.message_id === "number") {
             const long = expected.length > TELEGRAM_LIMIT;
-            if (!claimTakeover(chatId, body.message_id, { long, needle: expected })) {
+            if (!claimTakeover(chatId, body.message_id, { long })) {
               return baseFetch(input, init);
             }
             return await runTakeover(
@@ -403,7 +470,7 @@ export function createTelegramBubbleFetch(options?: {
           armed &&
           expected &&
           method === "sendMessage" &&
-          isLeadingLongChunk(text, expected) &&
+          isFirstLongChunk(text, expected) &&
           armed.takeoverChatId === undefined
         ) {
           const bubbles = computeBubbles(expected, maxBubbles);
@@ -414,7 +481,7 @@ export function createTelegramBubbleFetch(options?: {
           // Prefer rewriting an existing message-mode preview (avoids duplicate leftover).
           const prev = previews.get(chatId);
           if (prev && previewMatchesFinal(prev.lastText, expected)) {
-            if (!claimTakeover(chatId, prev.messageId, { long: true, needle: expected })) {
+            if (!claimTakeover(chatId, prev.messageId, { long: true, consumesFirstChunk: true })) {
               return baseFetch(input, init);
             }
             // Swallow this chunk; rewrite preview instead.
@@ -438,7 +505,7 @@ export function createTelegramBubbleFetch(options?: {
               text,
             });
           }
-          if (!claimTakeover(chatId, undefined, { long: true, needle: expected })) {
+          if (!claimTakeover(chatId, undefined, { long: true, consumesFirstChunk: true })) {
             return baseFetch(input, init);
           }
           return await runTakeover(token, chatId, expected, bubbles, "sendMessage");
@@ -494,7 +561,7 @@ export function createTelegramBubbleFetch(options?: {
   return {
     arm(text: string) {
       const t = norm(text);
-      armed = t ? { text: t, bubblesSent: 0 } : undefined;
+      armed = t ? { text: t, bubblesSent: 0, chunkCursor: 0 } : undefined;
       if (!armed) return;
       // If message-mode preview already shows the final (or truncated) text, rewrite now.
       rewritePreviewIfReady(t);
