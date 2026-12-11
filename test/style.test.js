@@ -6,7 +6,7 @@ import { loadStyleGuide } from "../src/style.ts";
 describe("style section", () => {
   it("loads style guide", () => {
     const guide = loadStyleGuide();
-    assert.ok(guide.includes("Poke-inspired") || guide.includes("coding agent"));
+    assert.ok(guide.includes("Perlica"));
     assert.ok(!guide.includes("send_message_to_agent")); // not a verbatim leak dump
   });
 
