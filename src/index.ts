@@ -10,9 +10,11 @@
  * 3. registerMarkdownTransformer — optional visual bubble separators in the TUI
  * 4. /poke on|off|status|bubbles — session controls
  *
- * Telegram: works with stock badlogic/pi-telegram. Multi-bubble sending is best-
- * effort via a global fetch wrapper (see telegram-bubbles-fetch.ts); terminal
- * bubbles always work locally. No fork or replacement of pi-telegram is needed.
+ * Telegram: works with stock badlogic/pi-telegram. Multi-bubble sending observes
+ * Bot API traffic (see telegram-bubbles-fetch.ts): rewrites draft finals,
+ * message-mode finals (including when the preview already shows the final text),
+ * and >4096 chunked sends — without forking or replacing pi-telegram. Terminal
+ * bubbles always work locally.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";

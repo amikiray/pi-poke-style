@@ -47,19 +47,32 @@ pi -e /绝对路径/pi-poke-style/src/index.ts
 2. **每轮动态**：分析用户最近消息（大小写、emoji、长短、中英文；中文按字计「词」），写入 `sections.poke_style`；若已有 `forceSystemPrompt` 则追加 `<poke_style>…</poke_style>`
 3. **回复后 lint**：客服腔、破折号（— / – / ---）、抢先 emoji、长度不匹配等；问题带到下一轮
 4. **终端**：`registerMarkdownTransformer` 用 `····` 做视觉分隔（不改会话记录）
-5. **Telegram 多气泡（尽力）**：在本扩展内包装 `globalThis.fetch`，只处理发往 `api.telegram.org/bot*/` 且与本轮助手终稿文本一致的 `sendMessage` / `editMessageText`；其余请求原样透传。异常时回退为原请求，避免弄坏 `pi-telegram`
+5. **Telegram 多气泡（尽力）**：在本扩展内包装 `globalThis.fetch`，观察原版 `pi-telegram` 的 Bot API 调用；在合适的时机把终稿改写成 `toBubbles()` 多条发送。异常且尚未发出任何气泡时回退为原请求；一旦已发出气泡，不再回退重发全文
 
-### Telegram 多气泡依赖的原版行为
+### Telegram 多气泡：哪些情况能拆
 
-- **draft 可用**：流式用 `sendMessageDraft`；结束时一次 `sendMessage` 发全文 → 我们把这次 `sendMessage` 拆成多条
-- **draft 不可用**：流式 `sendMessage` + `editMessageText`；结束时预览即终稿 → 我们在**终稿文本**那次 `editMessageText` 把预览改成第一条气泡，再补发其余
-- **>4096**：原版清预览后分段 `sendMessage` → 我们在匹配到终稿时改写，并吞掉后续残留分段（启发式）
+对照原版 `pi-telegram` 的发送路径（draft / message 预览 + `agent_end` 收尾）：
 
-风险：依赖上述调用形态；若上游改发送流程，多气泡可能失效（语气与终端气泡仍可用）。命令回复、错误提示、附件走不同文本/ multipart，不会被拆。无法在本环境用真实 Bot Token 联调。
+| 场景 | 能否拆 | 做法 |
+| --- | --- | --- |
+| **draft 可用**，终稿 ≤4096 | 能 | 拦截收尾的那次 `sendMessage(全文)`，改写成多条 |
+| **draft 不可用**，收尾时还有一次 `editMessageText(全文)` | 能 | 把预览改成第一条气泡，再补发其余 |
+| **draft 不可用**，最后一次流式预览已经等于终稿，`finalize` 不再发请求 | 能 | 始终跟踪 message 模式预览；`arm` 时若预览已是终稿则立刻改写；若终稿预览请求在 `arm` 之后才完成，则在其成功返回后改写 |
+| **>4096**，draft 模式 | 能 | 拦截 `sendTextReply` 的**首段**前缀 `sendMessage`，改发气泡，并吞掉后续分段 |
+| **>4096**，message 模式（预览留着前 4096 字，原版 `clearPreview` 不删） | 能 | `arm` 时把残留预览改成第一条气泡并补发其余，同时吞掉分段 `sendMessage`，避免「预览 + 分段」重复 |
+| 工具调用中间的助手消息 | 能 | 每条助手 `message_end` 都会 `arm`；下一条 `message_start` 触发的中间 `finalize` 按同样规则拆 |
+| 单气泡（拆不开） | 不改写 | 原样透传 |
+| 错误提示、命令回复、附件 multipart | 不拆 | 文本与终稿不一致或非 JSON `sendMessage`，原样透传 |
+
+### 仍然拆不了 / 依赖上游的地方
+
+- 依赖原版 `pi-telegram` 上述调用形态；若上游改发送流程，多气泡可能失效（**语气与终端气泡仍可用**）
+- 无法在无 Bot Token 的环境做真实 Telegram 联调；本仓库用 mock 复现原版调用序列
+- `/poke bubbles off` 或卸载扩展会恢复原 `fetch`
 
 ## 和旧版 integrations/pi-telegram-poke 的关系
 
-0.1.0 曾附带替换用的 `pi-telegram` fork。**0.1.1 起已移除**：请只用原版 `pi-telegram` + 本扩展。fork 仍留在 git 历史中，不再随包发布。
+0.1.0 曾附带替换用的 `pi-telegram` fork。**0.1.1 起已移除**：请只用原版 `pi-telegram` + 本扩展。fork 仍留在 git 历史中，不再随包发布。0.1.2 起补强 message 模式「预览已是终稿」、超长分段与部分发送失败等路径。
 
 ## 本地检查
 
