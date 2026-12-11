@@ -1,7 +1,7 @@
 /**
  * Telegram adapter transport: multi-bubble delivery for stock badlogic/pi-telegram
- * and @llblab/pi-telegram — without forking either. Shared split/pace/ack live in
- * delivery-core.ts; draft reveal here is an optional Telegram enhancement.
+ * and @llblab/pi-telegram — without forking either. Bubble sends go through
+ * delivery-core.deliverBubbles(); draft reveal here is an optional Telegram enhancement.
  *
  * Optional multi-bubble delivery for stock badlogic/pi-telegram — without forking it.
  *
@@ -29,12 +29,15 @@
  * bubble is out, we never resend the full text.
  */
 
-import { toBubbles, streamingBubbles, typingDelayMs, TELEGRAM_LIMIT } from "./bubbles.ts";
+import { toBubbles, streamingBubbles, TELEGRAM_LIMIT } from "./bubbles.ts";
 import {
   ACK_PHRASES_EN,
   ACK_PHRASES_ZH,
   BUBBLE_PAUSE_MS,
+  PLAIN_PUSH_CAPABILITIES,
+  deliverBubbles,
   pickAckPhrase as pickAckPhraseCore,
+  type EnhancedMessageSink,
 } from "./delivery-core.ts";
 import {
   findMidTurnSteerCandidates,
@@ -54,7 +57,7 @@ export interface MidTurnTelegramMessage {
   updateId?: number;
 }
 
-export type MidTurnTelegramHandler = (msg: MidTurnTelegramMessage) => void;
+export type MidTurnTelegramHandler = (msg: MidTurnTelegramMessage) => boolean | void;
 
 export interface TelegramBubbleController {
   /** Stash the assistant text that pi-telegram is about to deliver. */
@@ -503,42 +506,23 @@ export function createTelegramBubbleFetch(options?: {
     if (messageId === undefined || cur.messageId === messageId) previews.delete(chatId);
   };
 
-  const sendBubbles = async (
+  /**
+   * Shared-core delivery for one chat: pause → optional draft reveal → sendMessage.
+   * Message-mode (no drafts) uses typing indicators instead of draft reveal.
+   */
+  const deliverSendMessageBubbles = async (
     token: string,
     chatId: number,
     bubbles: string[],
-    via: "sendMessage" | "editMessageText",
-    editMessageId?: number,
   ): Promise<{ firstResult: unknown; sent: number }> => {
     let firstResult: unknown;
     let sent = 0;
-    for (let i = 0; i < bubbles.length; i++) {
-      const text = bubbles[i]!;
-      if (ackSending) await awaitAckSettled();
-      const animated = via === "sendMessage" ? await animateBeforeBubble(token, chatId, text) : false;
-      if (!animated && i > 0) {
-        // Message mode (drafts unsupported): keep the typing action between bubbles.
-        await baseFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, action: "typing" }),
-        }).catch(() => {});
-        await sleepFn(typingDelayMs(text));
-      }
-
-      if (i === 0 && via === "editMessageText" && editMessageId !== undefined) {
-        const res = await baseFetch(`https://api.telegram.org/bot${token}/editMessageText`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, message_id: editMessageId, text }),
-        });
-        const data = (await res.json()) as { ok?: boolean; result?: unknown; description?: string };
-        if (!data.ok) throw new Error(data.description || "editMessageText failed");
-        firstResult = data.result;
-        sent++;
-        if (armed) armed.bubblesSent = sent;
-        rememberPreview(token, chatId, editMessageId, text);
-      } else {
+    const draft = draftChats.get(chatId);
+    const useDrafts = !!(draft && !draft.animOff);
+    const sink: EnhancedMessageSink = {
+      async sendMessage(text: string) {
+        if (ackSending) await awaitAckSettled();
+        noteVisible(chatId);
         const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -550,15 +534,69 @@ export function createTelegramBubbleFetch(options?: {
           description?: string;
         };
         if (!data.ok) throw new Error(data.description || "sendMessage failed");
-        if (i === 0) firstResult = data.result;
+        if (sent === 0) {
+          firstResult = data.result;
+          if (data.result?.message_id !== undefined) {
+            rememberPreview(token, chatId, data.result.message_id, text);
+          }
+        }
         sent++;
         if (armed) armed.bubblesSent = sent;
-        if (i === 0 && data.result?.message_id !== undefined) {
-          rememberPreview(token, chatId, data.result.message_id, text);
-        }
-      }
-    }
+      },
+      async showDraft(text: string) {
+        noteVisible(chatId);
+        return animDraft(token, chatId, text);
+      },
+      async showTyping() {
+        await baseFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: chatId, action: "typing" }),
+        }).catch(() => {});
+      },
+    };
+    await deliverBubbles(sink, bubbles, {
+      // Draft clients: pause + reveal only (Telegram already shows typing dots).
+      // Plain message-mode: pause + typing action, no draft.
+      capabilities: useDrafts
+        ? { drafts: true, typingIndicator: false }
+        : { ...PLAIN_PUSH_CAPABILITIES, typingIndicator: true },
+      pauseMs: BUBBLE_PAUSE_MS,
+      sleepFn,
+      revealPrefixes: useDrafts ? revealPrefixes : undefined,
+      revealStepMs: REVEAL_STEP_MS,
+    });
     return { firstResult: firstResult ?? { message_id: 0 }, sent };
+  };
+
+  const sendBubbles = async (
+    token: string,
+    chatId: number,
+    bubbles: string[],
+    via: "sendMessage" | "editMessageText",
+    editMessageId?: number,
+  ): Promise<{ firstResult: unknown; sent: number }> => {
+    // Preview rewrite: first bubble edits the existing message, then shared core
+    // pushes the rest as ordinary sendMessage bubbles.
+    if (via === "editMessageText" && editMessageId !== undefined && bubbles.length > 0) {
+      if (ackSending) await awaitAckSettled();
+      noteVisible(chatId);
+      const text = bubbles[0]!;
+      const res = await baseFetch(`https://api.telegram.org/bot${token}/editMessageText`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, message_id: editMessageId, text }),
+      });
+      const data = (await res.json()) as { ok?: boolean; result?: unknown; description?: string };
+      if (!data.ok) throw new Error(data.description || "editMessageText failed");
+      let sent = 1;
+      if (armed) armed.bubblesSent = sent;
+      rememberPreview(token, chatId, editMessageId, text);
+      if (bubbles.length === 1) return { firstResult: data.result, sent };
+      const rest = await deliverSendMessageBubbles(token, chatId, bubbles.slice(1));
+      return { firstResult: data.result, sent: sent + rest.sent };
+    }
+    return deliverSendMessageBubbles(token, chatId, bubbles);
   };
 
   const claimTakeover = (
@@ -729,6 +767,12 @@ export function createTelegramBubbleFetch(options?: {
     visible: boolean;
     ackSent: boolean;
     ended: boolean;
+    /**
+     * Turn began before we observed the inbound getUpdates row (e.g. llblab
+     * used a transport that bypassed fetch). Chat/token are latched from the
+     * first outbound Bot API call for this turn.
+     */
+    awaitingChat?: boolean;
     timer?: ReturnType<typeof setTimeout>;
   }
   let ackTurn: AckTurn | undefined;
@@ -758,7 +802,14 @@ export function createTelegramBubbleFetch(options?: {
   };
 
   const ackStillWanted = (t: AckTurn): boolean =>
-    installed && ackTurn === t && !t.ended && !t.ackSent && !t.visible && t.toolStarted;
+    installed &&
+    ackTurn === t &&
+    !t.ended &&
+    !t.ackSent &&
+    !t.visible &&
+    t.toolStarted &&
+    !t.awaitingChat &&
+    !!t.token;
 
   const sendAck = async (t: AckTurn): Promise<void> => {
     t.timer = undefined;
@@ -801,10 +852,18 @@ export function createTelegramBubbleFetch(options?: {
 
   /** Mark reply text as visible for this chat and cancel a pending acknowledgement. */
   const noteVisible = (chatId: number): void => {
-    if (ackTurn && ackTurn.chatId === chatId && !ackTurn.visible) {
+    if (ackTurn && !ackTurn.awaitingChat && ackTurn.chatId === chatId && !ackTurn.visible) {
       ackTurn.visible = true;
       clearAckTimer(ackTurn);
     }
+  };
+
+  /** Bind chat/token when the turn started without an observed inbound update. */
+  const latchActiveChat = (token: string, chatId: number): void => {
+    if (!ackTurn || ackTurn.ended || !ackTurn.awaitingChat) return;
+    ackTurn.token = token;
+    ackTurn.chatId = chatId;
+    ackTurn.awaitingChat = false;
   };
 
   const pruneSteered = (): void => {
@@ -850,15 +909,29 @@ export function createTelegramBubbleFetch(options?: {
 
       for (const c of steerCandidates) {
         const fp = fingerprintTelegramPrompt(formatTelegramSteerPrompt(c.text));
-        steeredIndices.push(c.updateIndex);
-        // Always neuter so the bridge cannot queue a duplicate. The handler
-        // (index.ts) owns sendUserMessage + noteSteered; skip calling it twice.
-        if (wasSteeredFp(fp)) continue;
-        try {
-          onMidTurnMessage?.({ chatId: c.chatId, text: c.text, updateId: c.updateId });
-        } catch {
-          // Steering is best-effort; neutering still prevents a stuck duplicate queue entry.
+        // Neuter only after a successful steer (or a recent one). Neuter-without-
+        // steer used to drop messages forever once llblab also saw is_bot=true.
+        if (wasSteeredFp(fp)) {
+          steeredIndices.push(c.updateIndex);
+          continue;
         }
+        let ok = false;
+        try {
+          if (!onMidTurnMessage) {
+            ok = false;
+          } else {
+            const result = onMidTurnMessage({
+              chatId: c.chatId,
+              text: c.text,
+              updateId: c.updateId,
+            });
+            // false = refused (do not neuter). true / void / legacy truthy = accepted.
+            ok = result !== false;
+          }
+        } catch {
+          ok = false;
+        }
+        if (ok || wasSteeredFp(fp)) steeredIndices.push(c.updateIndex);
       }
       const steeredIndexSet = new Set(steeredIndices);
       if (steeredIndices.length > 0) {
@@ -916,6 +989,16 @@ export function createTelegramBubbleFetch(options?: {
       const method = match[2]!;
       const body = parseBody(init);
       const chatId = body ? asChatId(body.chat_id) : undefined;
+
+      if (
+        chatId !== undefined &&
+        (method === "sendChatAction" ||
+          method === "sendMessage" ||
+          method === "sendMessageDraft" ||
+          method === "editMessageText")
+      ) {
+        latchActiveChat(token, chatId);
+      }
 
       if (method === "getUpdates") {
         const res = await baseFetch(input, init);
@@ -1162,7 +1245,8 @@ export function createTelegramBubbleFetch(options?: {
       return installed;
     },
     getActiveChatId() {
-      return ackTurn && !ackTurn.ended ? ackTurn.chatId : undefined;
+      if (!ackTurn || ackTurn.ended || ackTurn.awaitingChat) return undefined;
+      return ackTurn.chatId;
     },
     setMidTurnHandler(handler: MidTurnTelegramHandler | undefined) {
       onMidTurnMessage = handler;
@@ -1185,7 +1269,22 @@ export function createTelegramBubbleFetch(options?: {
         incoming.length = 0;
       }
       historyMerged = false;
-      if (!msg) return; // no observed Telegram message: cannot place the acknowledgement safely
+      if (!msg) {
+        // Still open a turn so mid-turn steer can latch the chat from outbound
+        // typing/sendMessage when getUpdates bypassed our fetch wrap.
+        ackTurn = {
+          token: "",
+          chatId: 0,
+          arrivedAt: nowFn(),
+          userText: "",
+          toolStarted: false,
+          visible: false,
+          ackSent: false,
+          ended: false,
+          awaitingChat: true,
+        };
+        return;
+      }
       ackTurn = {
         token: msg.token,
         chatId: msg.chatId,

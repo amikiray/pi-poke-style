@@ -8,7 +8,7 @@ import {
   planBubbleDelivery,
   splitReplyBubbles,
 } from "../src/delivery-core.ts";
-import { TELEGRAM_CAPABILITIES } from "../src/platforms/telegram.ts";
+import { TELEGRAM_CAPABILITIES, createTelegramMessageSink } from "../src/platforms/telegram.ts";
 
 describe("delivery-core", () => {
   it("splits replies into separate bubbles", () => {
@@ -81,5 +81,24 @@ describe("delivery-core", () => {
     const b = pickAckPhrase("看看天气", { lastPhrase: a, randomFn: () => 0 });
     assert.notEqual(a, b);
     assert.ok(["Let me check", "One sec, I'll take a look", "Let me have a look"].includes(pickAckPhrase("check hangzhou", { randomFn: () => 0 })));
+  });
+});
+
+describe("telegram adapter sink", () => {
+  it("createTelegramMessageSink pushes one HTTP message per bubble via deliverBubbles", async () => {
+    const calls = [];
+    const sink = createTelegramMessageSink(7, {
+      async call(method, body) {
+        calls.push({ method, body });
+      },
+    });
+    await deliverBubbles(sink, ["a", "b"], {
+      capabilities: PLAIN_PUSH_CAPABILITIES,
+      sleepFn: async () => {},
+    });
+    assert.deepEqual(calls, [
+      { method: "sendMessage", body: { chat_id: 7, text: "a" } },
+      { method: "sendMessage", body: { chat_id: 7, text: "b" } },
+    ]);
   });
 });

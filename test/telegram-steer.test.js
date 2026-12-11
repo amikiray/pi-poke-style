@@ -181,3 +181,86 @@ describe("mid-turn getUpdates steer+neuter", () => {
     resolveHang();
   });
 });
+
+
+describe("steer safety", () => {
+  it("does not treat edited_message as a mid-turn steer candidate", () => {
+    const updates = [
+      { update_id: 1, edited_message: { message_id: 1, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "改一下" } },
+      { update_id: 2, message: { message_id: 2, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "新消息" } },
+    ];
+    assert.deepEqual(findMidTurnSteerCandidates(updates, 7).map((c) => c.text), ["新消息"]);
+  });
+
+  it("does not extract edited_message for llblab consume path", () => {
+    assert.equal(
+      extractPrivateUserText({
+        update_id: 1,
+        edited_message: { chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "edit" },
+      }),
+      undefined,
+    );
+  });
+});
+
+describe("neuter only after successful steer", () => {
+  let ctrl;
+  afterEach(() => ctrl?.uninstall());
+
+  it("leaves the update intact when the mid-turn handler refuses", async () => {
+    let updates = [{
+      update_id: 2,
+      message: { message_id: 2, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "只要杭帮菜" },
+    }];
+    const fetchImpl = async (url) => {
+      const method = String(url).split("/").pop();
+      if (method === "getUpdates") {
+        const result = updates;
+        updates = [];
+        return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    };
+    ctrl = createTelegramBubbleFetch({
+      fetchImpl,
+      sleepFn: async () => {},
+      onMidTurnMessage: () => false, // refuse
+    });
+    ctrl.install();
+    // Seed chat via an earlier inbound, then begin turn
+    updates = [{
+      update_id: 1,
+      message: { message_id: 1, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "查餐厅" },
+    }];
+    await globalThis.fetch("https://api.telegram.org/botX/getUpdates", { method: "POST", body: "{}" });
+    ctrl.beginTelegramTurn();
+    updates = [{
+      update_id: 2,
+      message: { message_id: 2, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "只要杭帮菜" },
+    }];
+    const r2 = await globalThis.fetch("https://api.telegram.org/botX/getUpdates", {
+      method: "POST", body: JSON.stringify({ offset: 6 }),
+    });
+    const j2 = await r2.json();
+    assert.equal(j2.result[0].message.from.is_bot, false, "must not neuter a refused steer");
+  });
+
+  it("latches active chat from outbound typing when inbound was not observed", async () => {
+    const fetchImpl = async (url, init) => {
+      const method = String(url).split("/").pop();
+      if (method === "getUpdates") {
+        return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    };
+    ctrl = createTelegramBubbleFetch({ fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    ctrl.beginTelegramTurn();
+    assert.equal(ctrl.getActiveChatId(), undefined);
+    await globalThis.fetch("https://api.telegram.org/botTOK/sendChatAction", {
+      method: "POST",
+      body: JSON.stringify({ chat_id: 42, action: "typing" }),
+    });
+    assert.equal(ctrl.getActiveChatId(), 42);
+  });
+});

@@ -65,7 +65,8 @@ export function findMidTurnSteerCandidates(
   for (let i = 0; i < updates.length; i++) {
     const u = updates[i] as Record<string, any> | null;
     if (!u || typeof u !== "object") continue;
-    const m = (u.message ?? u.edited_message) as Record<string, any> | undefined;
+    // Fresh messages only — edits are left to the bridge (no mid-turn steer).
+    const m = u.message as Record<string, any> | undefined;
     if (!m || !m.chat || m.chat.type !== "private" || m.from?.is_bot) continue;
     const chatId = typeof m.chat.id === "number" ? m.chat.id : Number(m.chat.id);
     if (!Number.isFinite(chatId) || chatId !== activeChatId) continue;
