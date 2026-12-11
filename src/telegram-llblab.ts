@@ -74,7 +74,8 @@ export function extractPrivateUserText(
 ): { chatId: number; text: string; message: Record<string, unknown> } | undefined {
   if (!update || typeof update !== "object") return undefined;
   const u = update as Record<string, any>;
-  const m = (u.message ?? u.edited_message) as Record<string, any> | undefined;
+  // Mid-turn steer only for new messages; edits pass through to the bridge.
+  const m = u.message as Record<string, any> | undefined;
   if (!m || !m.chat || m.chat.type !== "private" || m.from?.is_bot) return undefined;
   const chatId = typeof m.chat.id === "number" ? m.chat.id : Number(m.chat.id);
   if (!Number.isFinite(chatId)) return undefined;

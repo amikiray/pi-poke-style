@@ -99,15 +99,28 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
 
   const telegramBubbles: TelegramBubbleController = createTelegramBubbleFetch();
 
-  const steerMidTurn = (text: string): void => {
+  /**
+   * Inject mid-turn text into the active Pi run. Returns true only when the
+   * message was (or already had been) steered. Callers must not consume/neuter
+   * the Telegram update unless this returns true — otherwise the bridge never
+   * sees it and the user gets no answer.
+   *
+   * Only safe while a Telegram turn is busy: deliverAs "steer" while idle
+   * starts a brand-new Pi run that llblab/badlogic did not open, so their
+   * reply delivery context is missing and Telegram stays silent.
+   */
+  const steerMidTurn = (text: string): boolean => {
     const content = formatTelegramSteerPrompt(text);
     const fp = fingerprintTelegramPrompt(content);
-    if (telegramBubbles.wasSteered(fp)) return;
-    telegramBubbles.noteSteered(fp);
+    if (telegramBubbles.wasSteered(fp)) return true;
+    if (!telegramTurnBusy) return false;
     try {
       pi.sendUserMessage(content, { deliverAs: "steer" });
+      telegramBubbles.noteSteered(fp);
+      return true;
     } catch {
-      // Best effort; Pi may reject if the run already ended.
+      // Pi may reject if the run already ended; leave the update for the bridge.
+      return false;
     }
   };
 
@@ -117,8 +130,8 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       return;
     }
     telegramBubbles.setMidTurnHandler((msg) => {
-      if (!telegramTurnBusy) return;
-      steerMidTurn(msg.text);
+      // Return value is observed by the fetch wrap (neuter only on success).
+      return steerMidTurn(msg.text);
     });
   };
 
@@ -139,11 +152,12 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       if (BRIDGE_COMMANDS.has(lower) || extracted.text.startsWith("/")) return "pass";
       const fp = fingerprintTelegramPrompt(formatTelegramSteerPrompt(extracted.text));
       if (telegramBubbles.wasSteered(fp)) {
-        // Fetch wrap already steered+neutered; consume so llblab never queues.
+        // Fetch wrap already steered; consume so llblab never queues a duplicate.
         return "consume";
       }
-      steerMidTurn(extracted.text);
-      return "consume";
+      // Consume only after a successful steer. A failed steer must "pass" so
+      // llblab can queue the message instead of dropping it forever.
+      return steerMidTurn(extracted.text) ? "consume" : "pass";
     });
   };
 
@@ -296,11 +310,14 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_end", async () => {
+    // Streaming has ended: further "steer" would start a new run without the
+    // bridge's delivery context. Clear busy before agent_settled so mid-turn
+    // updates fall through to llblab's normal queue instead of being consumed.
+    telegramTurnBusy = false;
     telegramBubbles.endTurn();
   });
 
   // llblab starts the next default-lane item from agent_settled once Pi is idle.
-  // Clear busy here so mid-turn consume/steer only applies while a run is live.
   pi.on("agent_settled", async () => {
     telegramTurnBusy = false;
     telegramBubbles.endTurn();

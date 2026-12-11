@@ -270,7 +270,7 @@ describe("no leading or trailing three-dot bubble", () => {
     noDotsDrafts(calls);
   });
 
-  it("message mode (no drafts): keeps typing actions and never sends a dots draft", async () => {
+  it("message mode (no drafts): shared-core 450 ms pause + typing, never a dots draft", async () => {
     const { calls, timeline, fetchImpl, sleepFn } = recorder();
     ctrl = createTelegramBubbleFetch({ fetchImpl, sleepFn });
     ctrl.install();
@@ -279,9 +279,10 @@ describe("no leading or trailing three-dot bubble", () => {
     ctrl.arm(full);
     await tg("editMessageText", { chat_id: 7, message_id: 1, text: full });
     assert.ok(!calls.some((c) => c.method === "sendMessageDraft"));
+    noDotsDrafts(calls);
+    // First bubble edits the preview; later bubbles use delivery-core (pause + typing).
     assert.ok(calls.some((c) => c.method === "sendChatAction"));
-    // Message mode never animates: no 450 ms pause.
-    assert.ok(!timeline.some((e) => e.sleep === 450));
+    assert.ok(timeline.some((e) => e.sleep === 450), "shared core pauses before each sendMessage bubble");
   });
 });
 
