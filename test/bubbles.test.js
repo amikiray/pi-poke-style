@@ -54,11 +54,12 @@ describe("toBubbles", () => {
     assert.equal(TELEGRAM_LIMIT, 4096);
   });
 
-  it("packs when too many segments", () => {
-    const parts = Array.from({ length: 12 }, (_, i) => `msg ${i}`);
-    const bubbles = toBubbles(parts.join("\n\n"), { maxBubbles: 4, limit: 4096 });
-    assert.ok(bubbles.length <= 4);
-    assert.ok(bubbles.join("\n\n").includes("msg 11"));
+  it("keeps every paragraph as its own bubble even when there are many", () => {
+    const parts = Array.from({ length: 41 }, (_, i) => `第 ${i} 段，` + "内容".repeat(30));
+    const text = parts.join("\n\n");
+    assert.ok(text.length < 4096);
+    const bubbles = toBubbles(text, { maxBubbles: 8, limit: 4096 });
+    assert.deepEqual(bubbles, parts);
   });
 
   it("formatTerminalBubbles inserts separators", () => {
