@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { analyzeUserStyle, formatStyleHints } from "../src/analyze.ts";
+import { analyzeUserStyle, formatStyleHints, countWords } from "../src/analyze.ts";
 
 describe("analyzeUserStyle", () => {
   it("detects short lowercase english", () => {
@@ -16,6 +16,14 @@ describe("analyzeUserStyle", () => {
     assert.equal(f.isGreeting, true);
     assert.equal(f.languageHint, "zh");
     assert.equal(f.isShort, true);
+  });
+
+  it("counts CJK characters as word units", () => {
+    assert.equal(countWords("嗨"), 1);
+    assert.equal(countWords("今天好累"), 4);
+    assert.ok(countWords("帮我看看这个报错信息谢谢") > 6);
+    const longish = analyzeUserStyle("帮我看看这个报错信息谢谢");
+    assert.equal(longish.isShort, false);
   });
 
   it("detects emoji", () => {

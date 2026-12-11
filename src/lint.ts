@@ -23,13 +23,15 @@ const BANNED: Array<{ code: string; re: RegExp; message: string }> = [
   { code: "bot_sure_thing", re: /\bsure thing\b/i, message: "客服腔" },
   { code: "bot_feel_free", re: /\bfeel free to\b/i, message: "客服腔" },
   { code: "bot_zh_help", re: /有什么(我可以|能)?帮|还需要我|如有其他问题|希望对你有帮助|很高兴为你/, message: "中文客服腔" },
-  { code: "bot_zh_great", re: /好问题[!！]?/, message: "中文拍马屁" },
+  // Praise form only (requires ! / ！) — avoids flagging "这是个好问题" mid-sentence.
+  { code: "bot_zh_great", re: /好问题[!！]/, message: "中文拍马屁" },
   { code: "contrastive", re: /\bnot just\b[\s\S]{0,40}\bbut\b/i, message: "禁用 not just X but Y" },
 ];
 
 const EMOJI_RE =
   /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/u;
-const EM_DASH_RE = /—/;
+/** Em dash, en dash, or triple-hyphen used as a dash. */
+const DASH_RE = /—|–|---/;
 const MD_HEADING_RE = /^#{1,6}\s+/m;
 const MD_BOLD_DECOR_RE = /\*\*[^*]{1,40}\*\*/;
 
@@ -47,8 +49,8 @@ export function lintReply(text: string, options: LintOptions = {}): LintIssue[] 
     }
   }
 
-  if (EM_DASH_RE.test(prose)) {
-    issues.push({ code: "em_dash", message: "出现了破折号 —" });
+  if (DASH_RE.test(prose)) {
+    issues.push({ code: "em_dash", message: "出现了破折号 — / – / ---" });
   }
 
   if (!options.userHadEmoji && EMOJI_RE.test(prose)) {

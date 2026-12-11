@@ -30,3 +30,4 @@ if (failed) {
   process.exit(1);
 }
 console.log(`eval ok: ${samples.good.length} good, ${samples.bad.length} bad`);
+if (samples.notes) console.log("note:", samples.notes);

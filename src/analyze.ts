@@ -19,9 +19,22 @@ const CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/;
 const LATIN_RE = /[A-Za-z]/;
 const GREETING_RE =
   /^(hi|hey|yo|hello|sup|嗨|你好|早|晚上好|哈喽|在吗)[\s!！.。?？~～]*$/i;
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
+const LATIN_WORD_RE = /[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*/g;
 
 function stripCodeFences(text: string): string {
   return text.replace(/```[\s\S]*?```/g, " ").trim();
+}
+
+/** Latin whitespace-words + each CJK ideograph as one unit (so 中文 isn't always "1 word"). */
+export function countWords(prose: string): number {
+  const latin = prose.match(LATIN_WORD_RE)?.length ?? 0;
+  const cjk = prose.match(CJK_CHAR_RE)?.length ?? 0;
+  if (latin === 0 && cjk === 0) {
+    // Fallback: any non-space token (emoji-only, etc.)
+    return prose.split(/\s+/).map((w) => w.trim()).filter(Boolean).length;
+  }
+  return latin + cjk;
 }
 
 export function analyzeUserStyle(raw: string): UserStyleFeatures {
@@ -39,10 +52,7 @@ export function analyzeUserStyle(raw: string): UserStyleFeatures {
   else if (hasCjk) languageHint = "zh";
   else if (hasLatin) languageHint = "en";
 
-  const wordCount = prose
-    .split(/\s+/)
-    .map((w) => w.trim())
-    .filter(Boolean).length;
+  const wordCount = countWords(prose);
 
   return {
     text,

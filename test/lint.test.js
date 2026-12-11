@@ -16,9 +16,16 @@ describe("lintReply", () => {
     assert.ok(issues.some((i) => i.code === "bot_zh_help"));
   });
 
-  it("flags em-dash", () => {
-    const issues = lintReply("先这样 — 然后再看");
-    assert.ok(issues.some((i) => i.code === "em_dash"));
+  it("flags 好问题 only with exclamation (praise form)", () => {
+    assert.ok(lintReply("好问题！").some((i) => i.code === "bot_zh_great"));
+    assert.ok(!lintReply("这是个好问题").some((i) => i.code === "bot_zh_great"));
+    assert.ok(!lintReply("好问题吗").some((i) => i.code === "bot_zh_great"));
+  });
+
+  it("flags em dash, en dash, and triple hyphen", () => {
+    assert.ok(lintReply("先这样 — 然后再看").some((i) => i.code === "em_dash"));
+    assert.ok(lintReply("先这样 – 然后再看").some((i) => i.code === "em_dash"));
+    assert.ok(lintReply("先这样 --- 然后再看").some((i) => i.code === "em_dash"));
   });
 
   it("flags emoji when user had none", () => {

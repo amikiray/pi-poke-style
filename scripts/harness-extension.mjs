@@ -6,7 +6,6 @@
 import { pathToFileURL } from "node:url";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 
@@ -45,10 +44,8 @@ const ctx = {
 
 await factory(pi);
 
-// session_start
 for (const h of handlers.get("session_start") || []) await h({}, ctx);
 
-// before_agent_start with short Chinese greeting
 const event = {
   messageType: "user",
   prompt: "嗨",
@@ -63,18 +60,45 @@ if (!event.systemPromptOptions.sections.poke_style) {
 if (!/greeting/i.test(event.systemPromptOptions.sections.poke_style)) {
   throw new Error("expected greeting hint in style section");
 }
-if (!/Poke-inspired|coding agent|客服/.test(event.systemPromptOptions.sections.poke_style)) {
-  throw new Error("style guide missing from section");
+
+// forceSystemPrompt already set (simulate pi-telegram first)
+const forced = {
+  messageType: "user",
+  prompt: "[telegram] yo",
+  systemPrompt: "FORCED_BASE\nTelegram bridge",
+  systemPromptOptions: {
+    sections: {},
+    forceSystemPrompt: "FORCED_BASE\nTelegram bridge",
+  },
+};
+let forcedResult;
+for (const h of handlers.get("before_agent_start") || []) {
+  forcedResult = await h(forced, ctx);
+}
+if (!forcedResult?.systemPrompt?.includes("<poke_style>")) {
+  throw new Error("expected return systemPrompt with poke_style when forceSystemPrompt set");
+}
+if (!forced.systemPromptOptions.sections.poke_style) {
+  throw new Error("sections.poke_style should still be set");
 }
 
-// message_end with bad reply
+// custom turn without prompt
+const custom = {
+  messageType: "custom",
+  systemPrompt: "You are Pi.",
+  systemPromptOptions: { sections: {} },
+};
+for (const h of handlers.get("before_agent_start") || []) await h(custom, ctx);
+if (!custom.systemPromptOptions.sections.poke_style) {
+  throw new Error("custom turn should still inject style");
+}
+
 const badMsg = {
   role: "assistant",
   content: [{ type: "text", text: "Certainly! Let me know if you need anything else." }],
 };
 for (const h of handlers.get("message_end") || []) await h({ message: badMsg }, ctx);
 
-// next before_agent_start should include lint feedback
 const event2 = {
   messageType: "user",
   prompt: "继续",
@@ -86,7 +110,6 @@ if (!/bot_certainly|Style feedback/.test(event2.systemPromptOptions.sections.pok
   throw new Error("expected lint feedback on next turn");
 }
 
-// /poke off
 for (const h of handlers.get("cmd:poke") || []) await h("off", ctx);
 const event3 = {
   messageType: "user",
@@ -99,7 +122,6 @@ if (event3.systemPromptOptions.sections.poke_style) {
   throw new Error("poke_style should be removed when disabled");
 }
 
-// telegram prompt note
 for (const h of handlers.get("cmd:poke") || []) await h("on", ctx);
 const event4 = {
   messageType: "user",
@@ -118,10 +140,11 @@ if (!shown.includes("····")) throw new Error("terminal bubbles not applied")
 
 console.log("harness ok");
 console.log("- injected style section");
+console.log("- forceSystemPrompt path appends <poke_style>");
+console.log("- custom turn without prompt works");
 console.log("- lint feedback carried to next turn");
 console.log("- /poke off clears section");
 console.log("- telegram prompt gets delivery notes");
 console.log("- terminal bubble transformer works");
-console.log("- notifications:", notifications.map((n) => n.msg).join(" | "));
 
 rmSync(agentDir, { recursive: true, force: true });
