@@ -1,8 +1,8 @@
 {
   "name": "pi-poke-style",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
-  "description": "Poke-inspired chat tone for the Pi coding agent: style injection, user-style mirroring, lint feedback, terminal bubbles, and optional Telegram multi-bubble delivery.",
+  "description": "Poke-inspired chat tone for the Pi coding agent: style injection that coexists with pi-telegram, lint feedback, terminal bubbles, and optional Telegram multi-bubble via fetch wrap (no pi-telegram fork).",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -24,7 +24,6 @@
     "examples",
     "scripts",
     "samples",
-    "integrations",
     "test",
     "README.md",
     "LICENSE"
@@ -33,7 +32,7 @@
     "test": "node --experimental-strip-types --test test/*.test.js",
     "eval": "node --experimental-strip-types scripts/eval-style.mjs",
     "pack:release": "python3 scripts/pack-release.py",
-    "harness": "node --experimental-strip-types scripts/harness-extension.mjs"
+    "harness": "node --experimental-strip-types scripts/harness-extension.mjs && node --experimental-strip-types scripts/harness-load-order.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"

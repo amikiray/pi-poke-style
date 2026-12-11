@@ -2,14 +2,17 @@
  * pi-poke-style — Poke-inspired chat tone for the Pi coding agent.
  *
  * Layers:
- * 1. before_agent_start — inject style section + live user-style hints (+ prior lint feedback)
- * 2. message_end — lint assistant prose; stash issues for the next turn
+ * 1. before_agent_start — inject style via sections.poke_style; if another
+ *    extension already set forceSystemPrompt (e.g. badlogic/pi-telegram), append
+ *    the same content to the forced prompt so load order does not matter.
+ * 2. message_end — lint assistant prose; stash issues for the next turn;
+ *    arm optional Telegram multi-bubble fetch wrap for stock pi-telegram.
  * 3. registerMarkdownTransformer — optional visual bubble separators in the TUI
  * 4. /poke on|off|status|bubbles — session controls
  *
- * Telegram: style injection works with any bridge that prefixes inbound with
- * "[telegram]". True multi-bubble sending needs the companion package under
- * integrations/pi-telegram-poke (a delivery fork of badlogic/pi-telegram).
+ * Telegram: works with stock badlogic/pi-telegram. Multi-bubble sending is best-
+ * effort via a global fetch wrapper (see telegram-bubbles-fetch.ts); terminal
+ * bubbles always work locally. No fork or replacement of pi-telegram is needed.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -21,6 +24,33 @@ import {
   featuresFromPrompt,
   isTelegramPrompt,
 } from "./style.ts";
+import { createTelegramBubbleFetch, type TelegramBubbleController } from "./telegram-bubbles-fetch.ts";
+
+const POKE_SECTION = "poke_style";
+const POKE_OPEN = `<${POKE_SECTION}>`;
+const POKE_CLOSE = `</${POKE_SECTION}>`;
+
+function wrapPokeSection(body: string): string {
+  return `${POKE_OPEN}\n${body}\n${POKE_CLOSE}`;
+}
+
+/** Remove a previously appended poke_style block from a forced system prompt. */
+export function stripPokeSection(systemPrompt: string): string {
+  const start = systemPrompt.indexOf(POKE_OPEN);
+  if (start < 0) return systemPrompt;
+  const end = systemPrompt.indexOf(POKE_CLOSE, start);
+  if (end < 0) return systemPrompt;
+  const before = systemPrompt.slice(0, start).trimEnd();
+  const after = systemPrompt.slice(end + POKE_CLOSE.length).trimStart();
+  return [before, after].filter(Boolean).join("\n\n");
+}
+
+/** Insert or replace poke_style in a forced system prompt string. */
+export function mergePokeIntoForcedPrompt(systemPrompt: string, sectionBody: string): string {
+  const stripped = stripPokeSection(systemPrompt);
+  const block = wrapPokeSection(sectionBody);
+  return stripped.trimEnd() + "\n\n" + block;
+}
 
 function assistantText(message: { role?: string; content?: unknown }): string {
   if (!message || message.role !== "assistant") return "";
@@ -52,6 +82,17 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
   let lastUserFeatures:
     | ReturnType<typeof featuresFromPrompt>
     | undefined;
+  let lastTurnWasTelegram = false;
+
+  const telegramBubbles: TelegramBubbleController = createTelegramBubbleFetch();
+
+  const syncTelegramFetch = (): void => {
+    if (config.enabled && config.terminalBubbles) {
+      telegramBubbles.install();
+    } else {
+      telegramBubbles.uninstall();
+    }
+  };
 
   const refreshTransformer = (): void => {
     if (config.enabled && config.terminalBubbles) {
@@ -59,17 +100,24 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
         messageTypes: ["assistant"],
       });
     } else {
-      // Replace with identity so prior transformer is cleared
       pi.registerMarkdownTransformer((md) => md, { messageTypes: ["assistant"] });
     }
+    syncTelegramFetch();
   };
 
   pi.on("session_start", async (_event, ctx) => {
     config = await loadConfig();
     previousIssues = [];
     lastUserFeatures = undefined;
+    lastTurnWasTelegram = false;
+    telegramBubbles.disarm();
     refreshTransformer();
     setStatus(ctx, config.enabled ? "poke on" : "poke off");
+  });
+
+  pi.on("session_shutdown", async () => {
+    telegramBubbles.disarm();
+    telegramBubbles.uninstall();
   });
 
   pi.registerCommand("poke", {
@@ -78,7 +126,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       const arg = (args ?? "").trim().toLowerCase();
       if (!arg || arg === "status") {
         ctx.ui.notify(
-          `poke-style: ${config.enabled ? "on" : "off"}; terminal bubbles: ${
+          `poke-style: ${config.enabled ? "on" : "off"}; bubbles (terminal + telegram fetch): ${
             config.terminalBubbles ? "on" : "off"
           }; pending lint issues: ${previousIssues.length}`,
           "info",
@@ -96,6 +144,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       if (arg === "off") {
         config.enabled = false;
         await saveConfig(config);
+        telegramBubbles.disarm();
         refreshTransformer();
         setStatus(ctx, "poke off");
         ctx.ui.notify("poke-style disabled", "info");
@@ -105,14 +154,15 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
         config.terminalBubbles = true;
         await saveConfig(config);
         refreshTransformer();
-        ctx.ui.notify("terminal bubbles on", "info");
+        ctx.ui.notify("bubbles on (terminal + telegram fetch wrap)", "info");
         return;
       }
       if (arg === "bubbles off") {
         config.terminalBubbles = false;
         await saveConfig(config);
+        telegramBubbles.disarm();
         refreshTransformer();
-        ctx.ui.notify("terminal bubbles off", "info");
+        ctx.ui.notify("bubbles off", "info");
         return;
       }
       ctx.ui.notify("usage: /poke on|off|status|bubbles|bubbles off", "warning");
@@ -120,31 +170,44 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", async (event) => {
+    const options = event.systemPromptOptions;
+    if (!options) return;
+
     if (!config.enabled) {
-      if (event.systemPromptOptions?.sections) {
-        delete event.systemPromptOptions.sections.poke_style;
+      if (options.sections) delete options.sections[POKE_SECTION];
+      // If a prior handler forced the prompt and somehow included our block, strip it.
+      if (options.forceSystemPrompt && options.forceSystemPrompt.includes(POKE_OPEN)) {
+        return { systemPrompt: stripPokeSection(options.forceSystemPrompt) };
       }
       return;
     }
 
+    // Custom turns may omit `prompt` — never assume it exists.
     const prompt =
-      "prompt" in event && typeof event.prompt === "string" ? event.prompt : undefined;
+      "prompt" in event && typeof (event as { prompt?: unknown }).prompt === "string"
+        ? (event as { prompt: string }).prompt
+        : undefined;
     lastUserFeatures = featuresFromPrompt(prompt);
-    const telegram = isTelegramPrompt(prompt);
+    lastTurnWasTelegram = isTelegramPrompt(prompt);
+    telegramBubbles.disarm();
 
     const section = buildStyleSection({
       features: lastUserFeatures,
       previousIssues,
-      telegram,
+      telegram: lastTurnWasTelegram,
     });
 
-    if (!event.systemPromptOptions.sections) {
-      event.systemPromptOptions.sections = {};
-    }
-    event.systemPromptOptions.sections.poke_style = section;
-
-    // Clear spent feedback so it only applies once
+    if (!options.sections) options.sections = {};
+    options.sections[POKE_SECTION] = section;
     previousIssues = [];
+
+    // Pi ignores sections when forceSystemPrompt is set. If an earlier extension
+    // (e.g. pi-telegram) already forced the prompt, append our block there too.
+    if (options.forceSystemPrompt !== undefined) {
+      return {
+        systemPrompt: mergePokeIntoForcedPrompt(event.systemPrompt, section),
+      };
+    }
   });
 
   pi.on("message_end", async (event, ctx) => {
@@ -156,7 +219,10 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       content?: unknown;
     };
     if (message.role !== "assistant") return;
-    if (message.stopReason === "error" || message.stopReason === "aborted") return;
+    if (message.stopReason === "error" || message.stopReason === "aborted") {
+      telegramBubbles.disarm();
+      return;
+    }
 
     const text = assistantText(message);
     if (!text.trim()) return;
@@ -174,9 +240,13 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       setStatus(ctx, "poke on");
     }
 
-    // Optional severe-path rewrite is intentionally off by default:
-    // rewriting coding replies with a second model needs an API key and
-    // can hurt fidelity. Enable later via config.rewriteOnSevere if desired.
+    // Arm fetch wrap before pi-telegram's agent_end finalizes delivery.
+    if (config.terminalBubbles && lastTurnWasTelegram && telegramBubbles.installed) {
+      telegramBubbles.arm(text);
+    } else {
+      telegramBubbles.disarm();
+    }
+
     return undefined;
   });
 }
