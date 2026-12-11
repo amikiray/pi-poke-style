@@ -48,7 +48,7 @@ describe("draft streaming commits bubbles early", () => {
   let ctrl;
   afterEach(() => ctrl?.uninstall());
 
-  it("shows only the paragraph in progress and never resends committed bubbles", async () => {
+  it("shows the thinking placeholder instead of partial text and never resends committed bubbles", async () => {
     const { calls, fetchImpl } = recorder();
     ctrl = createTelegramBubbleFetch({ fetchImpl, sleepFn: async () => {} });
     ctrl.install();
@@ -61,7 +61,18 @@ describe("draft streaming commits bubbles early", () => {
     await tg("sendMessageDraft", { chat_id: 1, draft_id: 3, text: "" });
 
     const drafts = calls.filter((c) => c.method === "sendMessageDraft").map((c) => c.body.text);
-    assert.deepEqual(drafts, ["第一", "第", "第二段", "第三", "第三段", ""]);
+    // Streaming drafts become the empty "Thinking…" placeholder; the trailing
+    // empty draft after the final bubble is dropped so no placeholder is left.
+    assert.deepEqual(drafts, ["", "", ""]);
+    const seq = calls.filter((c) => c.method !== "sendChatAction").map((c) => `${c.method}:${c.body.text}`);
+    assert.deepEqual(seq, [
+      "sendMessageDraft:",
+      "sendMessage:第一段",
+      "sendMessageDraft:",
+      "sendMessage:第二段",
+      "sendMessageDraft:",
+      "sendMessage:第三段",
+    ]);
     assert.ok(calls.filter((c) => c.method === "sendMessageDraft").every((c) => c.body.draft_id === 3));
     const sent = calls.filter((c) => c.method === "sendMessage").map((c) => c.body.text);
     assert.deepEqual(sent, ["第一段", "第二段", "第三段"]);
@@ -82,7 +93,7 @@ describe("draft streaming commits bubbles early", () => {
     assert.deepEqual(sent, toBubbles(full));
   });
 
-  it("single-bubble replies stream exactly as stock pi-telegram", async () => {
+  it("single-bubble replies show the thinking placeholder while streaming", async () => {
     const { calls, fetchImpl } = recorder();
     ctrl = createTelegramBubbleFetch({ fetchImpl, sleepFn: async () => {} });
     ctrl.install();
@@ -90,7 +101,56 @@ describe("draft streaming commits bubbles early", () => {
     ctrl.arm("你好呀");
     await tg("sendMessageDraft", { chat_id: 1, draft_id: 3, text: "你好呀" });
     await tg("sendMessage", { chat_id: 1, text: "你好呀" });
-    assert.deepEqual(calls.filter((c) => c.method === "sendMessageDraft").map((c) => c.body.text), ["你好", "你好呀"]);
+    // The placeholder is shown once and kept; repeated streaming updates do not resend it.
+    assert.deepEqual(calls.filter((c) => c.method === "sendMessageDraft").map((c) => c.body.text), [""]);
     assert.deepEqual(calls.filter((c) => c.method === "sendMessage").map((c) => c.body.text), ["你好呀"]);
+  });
+});
+
+describe("thinking placeholder", () => {
+  let ctrl;
+  afterEach(() => ctrl?.uninstall());
+
+  function updatesRecorder(updates) {
+    const calls = [];
+    let id = 1;
+    const fetchImpl = async (url, init) => {
+      const method = String(url).split("/").pop();
+      const body = init?.body ? JSON.parse(init.body) : {};
+      calls.push({ method, body });
+      const result = method === "getUpdates" ? updates : { message_id: id++ };
+      return { ok: true, json: async () => ({ ok: true, result }), clone() { return this; } };
+    };
+    return { calls, fetchImpl };
+  }
+
+  it("shows thinking when the user's message arrives and drops the trailing placeholder", async () => {
+    const { calls, fetchImpl } = updatesRecorder([
+      { update_id: 1, message: { chat: { id: 1, type: "private" }, text: "在吗" } },
+    ]);
+    ctrl = createTelegramBubbleFetch({ fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    await tg("getUpdates", {});
+    await tg("sendMessageDraft", { chat_id: 1, draft_id: 1, text: "在" });
+    ctrl.arm("在的");
+    await tg("sendMessage", { chat_id: 1, text: "在的" });
+    await tg("sendMessageDraft", { chat_id: 1, draft_id: 1, text: "" });
+    const seq = calls.filter((c) => c.method !== "getUpdates" && c.method !== "sendChatAction").map((c) => `${c.method}:${c.body.text}`);
+    assert.deepEqual(seq, ["sendMessageDraft:", "sendMessage:在的"]);
+  });
+
+  it("shows thinking again for the next user message", async () => {
+    const { calls, fetchImpl } = updatesRecorder([
+      { update_id: 2, message: { chat: { id: 1, type: "private" }, text: "然后呢" } },
+    ]);
+    ctrl = createTelegramBubbleFetch({ fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    await tg("sendMessageDraft", { chat_id: 1, draft_id: 1, text: "在" });
+    ctrl.arm("在的");
+    await tg("sendMessage", { chat_id: 1, text: "在的" });
+    await tg("sendMessageDraft", { chat_id: 1, draft_id: 1, text: "" });
+    await tg("getUpdates", {});
+    const drafts = calls.filter((c) => c.method === "sendMessageDraft").map((c) => c.body.text);
+    assert.deepEqual(drafts, ["", ""]);
   });
 });

@@ -221,10 +221,58 @@ export function createTelegramBubbleFetch(options?: {
   const draftStreams = new Map<number, DraftStream>();
   const draftChains = new Map<number, Promise<void>>();
 
+  /**
+   * "Thinking…" placeholder per chat. An empty sendMessageDraft shows Telegram's
+   * thinking placeholder, and pi-telegram's empty draft after the final message
+   * used to leave that placeholder bubble behind. Instead: show the placeholder
+   * when the user's Telegram message arrives and again between bubbles, and
+   * drop the empty draft once the reply is fully delivered.
+   */
+  interface ThinkState {
+    token: string;
+    draftId: number;
+    /** Placeholder currently expected to be visible. */
+    showing: boolean;
+    /** Reply fully delivered; empty drafts until the next user message are dropped. */
+    done: boolean;
+  }
+  const think = new Map<number, ThinkState>();
+  let draftSeq = 0;
+
+  const draftCall = async (token: string, chatId: number, draftId: number, text: string) => {
+    await baseFetch(`https://api.telegram.org/bot${token}/sendMessageDraft`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, draft_id: draftId, text }),
+    }).catch(() => {});
+  };
+
+  const showThinking = async (chatId: number): Promise<void> => {
+    const t = think.get(chatId);
+    if (!t || t.done || t.showing) return;
+    t.showing = true;
+    await draftCall(t.token, chatId, t.draftId, "");
+  };
+
+  /** Any real bot message removes the draft placeholder on the client. */
+  const noteBotMessage = (chatId: number): void => {
+    const t = think.get(chatId);
+    if (t) t.showing = false;
+  };
+
+  const markDone = (chatId: number): void => {
+    const t = think.get(chatId);
+    if (t) {
+      t.done = true;
+      t.showing = false;
+    }
+  };
+
   const isPrefixOf = (prefix: string[], all: string[]): boolean =>
     prefix.length <= all.length && prefix.every((b, i) => norm(b) === norm(all[i]!));
 
   const sendOne = async (token: string, chatId: number, text: string): Promise<void> => {
+    noteBotMessage(chatId);
     const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -253,6 +301,12 @@ export function createTelegramBubbleFetch(options?: {
       // clears the draft too, so keep committed bubbles until the final
       // delivery consumes them or a new assistant message starts.
       if (st && !st.closed && st.committed.length === 0) draftStreams.delete(chatId);
+      const t = think.get(chatId);
+      if (t?.done) {
+        // Reply already delivered: an empty draft here would show a stray
+        // "Thinking…" bubble under the last message. Drop it.
+        return jsonResponse(true);
+      }
       return baseFetch(input, init);
     }
 
@@ -276,25 +330,24 @@ export function createTelegramBubbleFetch(options?: {
     st.token = token;
     st.draftId = body.draft_id;
     st.lastDraft = text;
+    {
+      const t = think.get(chatId);
+      if (t && typeof body.draft_id === "number") t.draftId = body.draft_id;
+    }
 
     const { complete, tail } = streamingBubbles(raw);
     if (st.committed.length > 0 && !isPrefixOf(st.committed, complete)) {
       // Already-sent bubbles no longer match; stop committing and show the draft as-is.
       return baseFetch(input, init);
     }
-    if (complete.length === 0 && st.committed.length === 0) {
-      // Still inside the first bubble: behave exactly like stock pi-telegram.
-      return baseFetch(input, init);
+    if (!think.has(chatId)) {
+      think.set(chatId, { token, draftId: typeof body.draft_id === "number" ? body.draft_id : 1, showing: false, done: false });
     }
-
+    think.get(chatId)!.done = false;
     for (let i = st.committed.length; i < complete.length; i++) {
       const bubble = complete[i]!;
       if (st.committed.length > 0) {
-        await baseFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, action: "typing" }),
-        }).catch(() => {});
+        await showThinking(chatId);
         await sleepFn(Math.min(typingDelayMs(bubble), 600));
       }
       try {
@@ -305,9 +358,10 @@ export function createTelegramBubbleFetch(options?: {
       }
     }
 
-    if (st.committed.length === 0) return baseFetch(input, init);
-    const nextBody = { ...body, text: tail.trim() };
-    return baseFetch(input, { ...(init ?? {}), body: JSON.stringify(nextBody) });
+    // Keep the thinking placeholder in the draft instead of streaming partial text;
+    // each finished bubble then appears after its own "thinking" pause.
+    await showThinking(chatId);
+    return jsonResponse(true);
   };
 
   /**
@@ -332,11 +386,7 @@ export function createTelegramBubbleFetch(options?: {
     for (let i = 0; i < rest.length; i++) {
       const bubble = rest[i]!;
       if (sentAny) {
-        await baseFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, action: "typing" }),
-        }).catch(() => {});
+        await showThinking(chatId);
         await sleepFn(typingDelayMs(bubble));
       }
       try {
@@ -356,6 +406,7 @@ export function createTelegramBubbleFetch(options?: {
       }
     }
     st.committed = [];
+    markDone(chatId);
     return jsonResponse(firstResult);
   };
 
@@ -381,14 +432,19 @@ export function createTelegramBubbleFetch(options?: {
     for (let i = 0; i < bubbles.length; i++) {
       const text = bubbles[i]!;
       if (i > 0) {
-        await baseFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, action: "typing" }),
-        }).catch(() => {});
+        if (think.has(chatId)) {
+          await showThinking(chatId);
+        } else {
+          await baseFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chat_id: chatId, action: "typing" }),
+          }).catch(() => {});
+        }
         await sleepFn(typingDelayMs(text));
       }
 
+      noteBotMessage(chatId);
       if (i === 0 && via === "editMessageText" && editMessageId !== undefined) {
         const res = await baseFetch(`https://api.telegram.org/bot${token}/editMessageText`, {
           method: "POST",
@@ -465,6 +521,7 @@ export function createTelegramBubbleFetch(options?: {
     try {
       const { firstResult, sent } = await sendBubbles(token, chatId, bubbles, via, editMessageId);
       if (sent > 0) finishTakeover(expected, chatId, long);
+      markDone(chatId);
       return jsonResponse(firstResult);
     } catch (err) {
       if (armed && armed.bubblesSent > 0) {
@@ -558,6 +615,32 @@ export function createTelegramBubbleFetch(options?: {
       const body = parseBody(init);
       const chatId = body ? asChatId(body.chat_id) : undefined;
 
+      // Incoming user messages: start the reply with a "Thinking…" placeholder bubble.
+      if (method === "getUpdates") {
+        const res = await baseFetch(input, init);
+        try {
+          const data = (await res.clone().json()) as {
+            ok?: boolean;
+            result?: Array<{ message?: { chat?: { id?: number; type?: string }; text?: string; caption?: string; photo?: unknown; document?: unknown } }>;
+          };
+          if (data.ok && Array.isArray(data.result)) {
+            for (const u of data.result) {
+              const m = u?.message;
+              const id = m?.chat?.id;
+              if (!m || typeof id !== "number" || m.chat?.type !== "private") continue;
+              if (!(m.text || m.caption || m.photo || m.document)) continue;
+              const prev = think.get(id);
+              const t: ThinkState = { token, draftId: prev?.draftId ?? 1, showing: false, done: false };
+              think.set(id, t);
+              await showThinking(id);
+            }
+          }
+        } catch {
+          // ignore
+        }
+        return res;
+      }
+
       // Draft streaming: commit finished paragraphs early and preview only the tail.
       if (method === "sendMessageDraft" && body && chatId !== undefined && typeof body.text === "string") {
         const prevChain = draftChains.get(chatId) ?? Promise.resolve();
@@ -631,7 +714,10 @@ export function createTelegramBubbleFetch(options?: {
           const bubbles = computeBubbles(expected, maxBubbles);
           if (bubbles.length <= 1) {
             armed = undefined;
-            return baseFetch(input, init);
+            const res = await baseFetch(input, init);
+            noteBotMessage(chatId);
+            markDone(chatId);
+            return res;
           }
 
           if (method === "sendMessage") {
