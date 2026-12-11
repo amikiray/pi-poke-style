@@ -18,12 +18,14 @@
 >
 > 0.1.9 Telegram 草稿模式：用户消息一到就显示「Thinking…」占位气泡（空白草稿），生成过程中草稿保持这个占位而不逐字显示；每发出一个气泡后，下一个气泡之前再显示一次占位，模拟人工输入前的停顿；回复全部发完后，原版 pi-telegram 用来清空草稿的空白草稿会被丢弃，最后不再留下占位气泡。
 
+> 0.1.13 起：聊天投递改成**平台无关核心**（`delivery-core.ts`：分气泡、每条前停 450 ms、慢查询短应答）+ **Telegram 适配器**（`platforms/telegram.ts` + `telegram-bubbles-fetch.ts`）。基线是「简单 HTTP 推一条发一条」——不依赖正在输入，也不依赖草稿；Telegram 的草稿逐字显示只是可选增强。兼容主流桥 [@llblab/pi-telegram](https://github.com/llblab/pi-telegram)，并保留对 badlogic/pi-telegram 的 fetch 包装。进行中的同聊天纯文本经 Pi `deliverAs: "steer"` 插入当前对话（**不添加任何 reaction/emoji**）；getUpdates 里标成 bot 消息，或在 llblab update handler 里 `consume`，避免进默认队列重复回答。llblab 官方 Steer 车道仍只由用户 🔥 或菜单选择；扩展侧没有把新消息直接标成 Steer 的公开 API。应答 `sendMessage` 有超时。
+
 ## 兼容性（必读）
 
 | 要求 | 说明 |
 | --- | --- |
 | Pi | `@earendil-works/pi-coding-agent` **1.9.1+**（依赖 `before_agent_start` 的 `systemPromptOptions.sections` / `forceSystemPrompt` 语义） |
-| Telegram | 可选。官方/原版 [badlogic/pi-telegram](https://github.com/badlogic/pi-telegram) **原样安装即可**，**不要**再装本仓库的旧 fork |
+| Telegram | 可选。推荐主流维护版 [@llblab/pi-telegram](https://github.com/llblab/pi-telegram)；亦兼容原版 [badlogic/pi-telegram](https://github.com/badlogic/pi-telegram)。都不要改它们的源码 |
 | Node | `>= 22.19` |
 
 本扩展与 `pi-telegram` **加载顺序无关**：若对方用 `forceSystemPrompt` 整段替换系统提示，本扩展会把风格块追加进那段强制提示；若尚未强制，则写入 `sections.poke_style`。`/poke off` 在两种顺序下都会去掉风格注入。
@@ -54,6 +56,18 @@ pi -e /绝对路径/pi-poke-style/src/index.ts
 | `/poke status` | 查看状态 |
 | `/poke bubbles` | 终端拆气泡 + 启用 Telegram fetch 包装（多气泡） |
 | `/poke bubbles off` | 关闭上述二者，并卸掉 fetch 包装 |
+
+
+## 投递核心与平台适配器
+
+| 层 | 路径 | 职责 |
+| --- | --- | --- |
+| 核心 | `src/delivery-core.ts` | 分气泡、`BUBBLE_PAUSE_MS`（450）、慢轮次应答文案、`deliverBubbles()`（按条 HTTP 发送） |
+| 适配边界 | `src/platforms/types.ts` | `ChatPlatformAdapter`：能力声明（drafts / typing）+ `createSink` |
+| Telegram | `src/platforms/telegram.ts` + `src/telegram-bubbles-fetch.ts` | 在不修改桥接源码的前提下包装 Bot API；草稿揭示为可选增强 |
+| 中途插话 | `src/telegram-steer.ts` + `src/telegram-llblab.ts` | 后台 steer / consume，无 emoji |
+
+以后若接只有 HTTP 推送的聊天软件：实现一个新的 `ChatPlatformAdapter`（`drafts: false`），直接调用 `deliverBubbles` 即可，不必经过 Telegram fetch 包装。
 
 ## 机制
 

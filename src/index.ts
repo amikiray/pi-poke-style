@@ -10,11 +10,10 @@
  * 3. registerMarkdownTransformer — optional visual bubble separators in the TUI
  * 4. /poke on|off|status|bubbles — session controls
  *
- * Telegram: works with stock badlogic/pi-telegram. Multi-bubble sending observes
- * Bot API traffic (see telegram-bubbles-fetch.ts): rewrites draft finals,
- * message-mode finals (including when the preview already shows the final text),
- * and >4096 chunked sends — without forking or replacing pi-telegram. Terminal
- * bubbles always work locally.
+ * Telegram: works with stock badlogic/pi-telegram and @llblab/pi-telegram.
+ * Multi-bubble sending observes Bot API traffic (see telegram-bubbles-fetch.ts).
+ * Mid-turn messages are steered into the active Pi run without reactions/emoji
+ * (see telegram-steer.ts / telegram-llblab.ts).
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -27,6 +26,15 @@ import {
   isTelegramPrompt,
 } from "./style.ts";
 import { createTelegramBubbleFetch, type TelegramBubbleController } from "./telegram-bubbles-fetch.ts";
+import {
+  extractPrivateUserText,
+  registerLlblabUpdateHandler,
+} from "./telegram-llblab.ts";
+import {
+  formatTelegramSteerPrompt,
+  fingerprintTelegramPrompt,
+  telegramMessageHasMedia,
+} from "./telegram-steer.ts";
 
 const POKE_SECTION = "poke_style";
 const POKE_OPEN = `<${POKE_SECTION}>`;
@@ -74,6 +82,8 @@ function setStatus(ctx: ExtensionContext, text: string): void {
   }
 }
 
+const BRIDGE_COMMANDS = new Set(["stop", "/stop", "/status", "/compact", "/help", "/start"]);
+
 export default function pokeStyleExtension(pi: ExtensionAPI): void {
   let config: PokeConfig = {
     enabled: true,
@@ -81,17 +91,71 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     rewriteOnSevere: false,
   };
   let previousIssues: LintIssue[] = [];
-  let lastUserFeatures:
-    | ReturnType<typeof featuresFromPrompt>
-    | undefined;
+  let lastUserFeatures: ReturnType<typeof featuresFromPrompt> | undefined;
   let lastTurnWasTelegram = false;
+  /** True from a Telegram before_agent_start until agent_settled / shutdown. */
+  let telegramTurnBusy = false;
+  let unregisterUpdateHandler: (() => void) | undefined;
 
   const telegramBubbles: TelegramBubbleController = createTelegramBubbleFetch();
+
+  const steerMidTurn = (text: string): void => {
+    const content = formatTelegramSteerPrompt(text);
+    const fp = fingerprintTelegramPrompt(content);
+    if (telegramBubbles.wasSteered(fp)) return;
+    telegramBubbles.noteSteered(fp);
+    try {
+      pi.sendUserMessage(content, { deliverAs: "steer" });
+    } catch {
+      // Best effort; Pi may reject if the run already ended.
+    }
+  };
+
+  const syncMidTurnHandler = (): void => {
+    if (!config.enabled || !config.terminalBubbles) {
+      telegramBubbles.setMidTurnHandler(undefined);
+      return;
+    }
+    telegramBubbles.setMidTurnHandler((msg) => {
+      if (!telegramTurnBusy) return;
+      steerMidTurn(msg.text);
+    });
+  };
+
+  const syncUpdateHandler = (): void => {
+    unregisterUpdateHandler?.();
+    unregisterUpdateHandler = undefined;
+    if (!config.enabled || !config.terminalBubbles) return;
+    // llblab polls through this registry. When the https transport bypasses
+    // global fetch, consume+steer here is the only way to avoid the default queue.
+    unregisterUpdateHandler = registerLlblabUpdateHandler((update) => {
+      if (!telegramTurnBusy || !config.enabled || !config.terminalBubbles) return "pass";
+      const extracted = extractPrivateUserText(update);
+      if (!extracted) return "pass";
+      const activeChat = telegramBubbles.getActiveChatId();
+      if (activeChat === undefined || extracted.chatId !== activeChat) return "pass";
+      if (telegramMessageHasMedia(extracted.message)) return "pass";
+      const lower = extracted.text.toLowerCase();
+      if (BRIDGE_COMMANDS.has(lower) || extracted.text.startsWith("/")) return "pass";
+      const fp = fingerprintTelegramPrompt(formatTelegramSteerPrompt(extracted.text));
+      if (telegramBubbles.wasSteered(fp)) {
+        // Fetch wrap already steered+neutered; consume so llblab never queues.
+        return "consume";
+      }
+      steerMidTurn(extracted.text);
+      return "consume";
+    });
+  };
 
   const syncTelegramFetch = (): void => {
     if (config.enabled && config.terminalBubbles) {
       telegramBubbles.install();
+      syncMidTurnHandler();
+      syncUpdateHandler();
     } else {
+      telegramBubbles.setMidTurnHandler(undefined);
+      unregisterUpdateHandler?.();
+      unregisterUpdateHandler = undefined;
       telegramBubbles.uninstall();
     }
   };
@@ -112,12 +176,16 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     previousIssues = [];
     lastUserFeatures = undefined;
     lastTurnWasTelegram = false;
+    telegramTurnBusy = false;
     telegramBubbles.disarm();
     refreshTransformer();
     setStatus(ctx, config.enabled ? "poke on" : "poke off");
   });
 
   pi.on("session_shutdown", async () => {
+    telegramTurnBusy = false;
+    unregisterUpdateHandler?.();
+    unregisterUpdateHandler = undefined;
     telegramBubbles.disarm();
     telegramBubbles.endTurn();
     telegramBubbles.uninstall();
@@ -146,6 +214,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       }
       if (arg === "off") {
         config.enabled = false;
+        telegramTurnBusy = false;
         telegramBubbles.endTurn();
         await saveConfig(config);
         telegramBubbles.disarm();
@@ -163,6 +232,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       }
       if (arg === "bubbles off") {
         config.terminalBubbles = false;
+        telegramTurnBusy = false;
         telegramBubbles.endTurn();
         await saveConfig(config);
         telegramBubbles.disarm();
@@ -179,16 +249,15 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     if (!options) return;
 
     if (!config.enabled) {
+      telegramTurnBusy = false;
       telegramBubbles.beginOtherTurn();
       if (options.sections) delete options.sections[POKE_SECTION];
-      // If a prior handler forced the prompt and somehow included our block, strip it.
       if (options.forceSystemPrompt && options.forceSystemPrompt.includes(POKE_OPEN)) {
         return { systemPrompt: stripPokeSection(options.forceSystemPrompt) };
       }
       return;
     }
 
-    // Custom turns may omit `prompt` — never assume it exists.
     const prompt =
       "prompt" in event && typeof (event as { prompt?: unknown }).prompt === "string"
         ? (event as { prompt: string }).prompt
@@ -197,8 +266,10 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     lastTurnWasTelegram = isTelegramPrompt(prompt);
     telegramBubbles.disarm();
     if (lastTurnWasTelegram && config.terminalBubbles) {
+      telegramTurnBusy = true;
       telegramBubbles.beginTelegramTurn();
     } else {
+      telegramTurnBusy = false;
       telegramBubbles.beginOtherTurn();
     }
 
@@ -212,8 +283,6 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     options.sections[POKE_SECTION] = section;
     previousIssues = [];
 
-    // Pi ignores sections when forceSystemPrompt is set. If an earlier extension
-    // (e.g. pi-telegram) already forced the prompt, append our block there too.
     if (options.forceSystemPrompt !== undefined) {
       return {
         systemPrompt: mergePokeIntoForcedPrompt(event.systemPrompt, section),
@@ -221,8 +290,6 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     }
   });
 
-  // Slow Telegram turns that start using tools get one short acknowledgement
-  // bubble ("我去看看") if nothing of the reply is visible after ~3 s.
   pi.on("tool_execution_start", async () => {
     if (!config.enabled || !config.terminalBubbles || !lastTurnWasTelegram) return;
     telegramBubbles.noteToolStart();
@@ -232,7 +299,10 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     telegramBubbles.endTurn();
   });
 
+  // llblab starts the next default-lane item from agent_settled once Pi is idle.
+  // Clear busy here so mid-turn consume/steer only applies while a run is live.
   pi.on("agent_settled", async () => {
+    telegramTurnBusy = false;
     telegramBubbles.endTurn();
   });
 
@@ -246,6 +316,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     };
     if (message.role !== "assistant") return;
     if (message.stopReason === "error" || message.stopReason === "aborted") {
+      telegramTurnBusy = false;
       telegramBubbles.disarm();
       telegramBubbles.endTurn();
       return;
@@ -267,7 +338,6 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       setStatus(ctx, "poke on");
     }
 
-    // Arm fetch wrap before pi-telegram's agent_end finalizes delivery.
     if (config.terminalBubbles && lastTurnWasTelegram && telegramBubbles.installed) {
       telegramBubbles.arm(text);
     } else {

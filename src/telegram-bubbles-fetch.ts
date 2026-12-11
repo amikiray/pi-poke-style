@@ -1,4 +1,8 @@
 /**
+ * Telegram adapter transport: multi-bubble delivery for stock badlogic/pi-telegram
+ * and @llblab/pi-telegram — without forking either. Shared split/pace/ack live in
+ * delivery-core.ts; draft reveal here is an optional Telegram enhancement.
+ *
  * Optional multi-bubble delivery for stock badlogic/pi-telegram — without forking it.
  *
  * Strategy: wrap globalThis.fetch, observe Bot API calls, and when pi-telegram
@@ -26,10 +30,31 @@
  */
 
 import { toBubbles, streamingBubbles, typingDelayMs, TELEGRAM_LIMIT } from "./bubbles.ts";
+import {
+  ACK_PHRASES_EN,
+  ACK_PHRASES_ZH,
+  BUBBLE_PAUSE_MS,
+  pickAckPhrase as pickAckPhraseCore,
+} from "./delivery-core.ts";
+import {
+  findMidTurnSteerCandidates,
+  fingerprintTelegramPrompt,
+  formatTelegramSteerPrompt,
+  neuterSteeredUpdates,
+  telegramMessageHasMedia,
+} from "./telegram-steer.ts";
 
 const BOT_API_RE = /^https:\/\/api\.telegram\.org\/bot([^/]+)\/([A-Za-z0-9_]+)$/;
 
 type FetchFn = typeof fetch;
+
+export interface MidTurnTelegramMessage {
+  chatId: number;
+  text: string;
+  updateId?: number;
+}
+
+export type MidTurnTelegramHandler = (msg: MidTurnTelegramMessage) => void;
 
 export interface TelegramBubbleController {
   /** Stash the assistant text that pi-telegram is about to deliver. */
@@ -50,6 +75,14 @@ export interface TelegramBubbleController {
   noteToolStart(): void;
   /** The current run ended, was aborted, or failed: cancel any pending acknowledgement. */
   endTurn(): void;
+  /** Chat id of the active Telegram acknowledgement turn, if any. */
+  getActiveChatId(): number | undefined;
+  /** Register a handler for mid-turn text messages observed in getUpdates. */
+  setMidTurnHandler(handler: MidTurnTelegramHandler | undefined): void;
+  /** Mark a fingerprint as already steered (dedupe with llblab update handlers). */
+  noteSteered(fingerprint: string): void;
+  /** True when this fingerprint was steered recently. */
+  wasSteered(fingerprint: string): boolean;
 }
 
 interface PreviewTrack {
@@ -221,8 +254,13 @@ export function createTelegramBubbleFetch(options?: {
   maxBubbles?: number;
   /** Delay after the user's Telegram message before a slow-turn acknowledgement may be sent. */
   ackDelayMs?: number;
+  /** Timeout for the acknowledgement sendMessage itself (hung network must not block forever). */
+  ackFetchTimeoutMs?: number;
+  /** Max time delivery waits for an in-flight acknowledgement before continuing. */
+  ackWaitCapMs?: number;
   nowFn?: () => number;
   randomFn?: () => number;
+  onMidTurnMessage?: MidTurnTelegramHandler;
 }): TelegramBubbleController {
   const baseFetch: FetchFn = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const sleepFn = options?.sleepFn ?? sleep;
@@ -259,7 +297,7 @@ export function createTelegramBubbleFetch(options?: {
   }
   const draftChats = new Map<number, DraftChat>();
 
-  const DOTS_MS = 450;
+  const DOTS_MS = BUBBLE_PAUSE_MS;
   const REVEAL_STEPS = 3;
   const REVEAL_STEP_MS = 110;
 
@@ -395,7 +433,7 @@ export function createTelegramBubbleFetch(options?: {
     for (let i = st.committed.length; i < complete.length; i++) {
       const bubble = complete[i]!;
       // Short pause, then the bubble typed out in the draft, then the real bubble.
-      if (ackSending) await ackSending.catch(() => {});
+      if (ackSending) await awaitAckSettled();
       noteVisible(chatId);
       await animateBeforeBubble(token, chatId, bubble);
       try {
@@ -432,7 +470,7 @@ export function createTelegramBubbleFetch(options?: {
     let sentAny = st.committed.length > 0;
     for (let i = 0; i < rest.length; i++) {
       const bubble = rest[i]!;
-      if (ackSending) await ackSending.catch(() => {});
+      if (ackSending) await awaitAckSettled();
       noteVisible(chatId);
       await animateBeforeBubble(token, chatId, bubble);
       try {
@@ -476,7 +514,7 @@ export function createTelegramBubbleFetch(options?: {
     let sent = 0;
     for (let i = 0; i < bubbles.length; i++) {
       const text = bubbles[i]!;
-      if (ackSending) await ackSending.catch(() => {});
+      if (ackSending) await awaitAckSettled();
       const animated = via === "sendMessage" ? await animateBeforeBubble(token, chatId, text) : false;
       if (!animated && i > 0) {
         // Message mode (drafts unsupported): keep the typing action between bubbles.
@@ -656,14 +694,20 @@ export function createTelegramBubbleFetch(options?: {
   // never mistaken for pi-telegram's delivery.
   // ---------------------------------------------------------------------------
   const ackDelayMs = options?.ackDelayMs ?? 3000;
+  const ackFetchTimeoutMs = options?.ackFetchTimeoutMs ?? 8000;
+  const ackWaitCapMs = options?.ackWaitCapMs ?? 8000;
   const nowFn = options?.nowFn ?? Date.now;
   const randomFn = options?.randomFn ?? Math.random;
+  let onMidTurnMessage: MidTurnTelegramHandler | undefined = options?.onMidTurnMessage;
 
-  const ACK_ZH = ["我去看看", "我查一下", "稍等，我看看", "我看一下", "稍等，我查查"];
-  const ACK_EN = ["Let me check", "One sec, I'll take a look", "Let me have a look"];
+  const ACK_ZH = ACK_PHRASES_ZH;
+  const ACK_EN = ACK_PHRASES_EN;
   let lastAckPhrase = "";
   /** Set by "stop": pi-telegram then replays queued messages as history in the next turn. */
   let historyMerged = false;
+  /** Fingerprint -> steered-at ms; used to avoid double-steering with llblab handlers. */
+  const steeredAt = new Map<string, number>();
+  const STEER_TTL_MS = 120_000;
 
   interface IncomingMsg {
     chatId: number;
@@ -708,12 +752,7 @@ export function createTelegramBubbleFetch(options?: {
   };
 
   const pickAckPhrase = (userText: string): string => {
-    const cjk = /[\u3400-\u9fff]/.test(userText);
-    const latin = /[A-Za-z]/.test(userText);
-    const pool = !cjk && latin ? ACK_EN : ACK_ZH;
-    const choices = pool.filter((p) => p !== lastAckPhrase);
-    const list = choices.length > 0 ? choices : pool;
-    const phrase = list[Math.min(list.length - 1, Math.floor(randomFn() * list.length))]!;
+    const phrase = pickAckPhraseCore(userText, { lastPhrase: lastAckPhrase, randomFn });
     lastAckPhrase = phrase;
     return phrase;
   };
@@ -735,10 +774,16 @@ export function createTelegramBubbleFetch(options?: {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ chat_id: t.chatId, text }),
+        signal: AbortSignal.timeout(ackFetchTimeoutMs),
       });
     } catch {
       // Best effort only; the normal reply still follows.
     }
+  };
+
+  const awaitAckSettled = async (): Promise<void> => {
+    if (!ackSending) return;
+    await Promise.race([ackSending.catch(() => {}), sleepFn(ackWaitCapMs)]);
   };
 
   const scheduleAck = (t: AckTurn): void => {
@@ -762,14 +807,67 @@ export function createTelegramBubbleFetch(options?: {
     }
   };
 
-  /** Record user messages from a getUpdates response (startup drain with offset -1 excluded). */
-  const observeUpdates = async (token: string, reqBody: Record<string, unknown> | null, res: Response): Promise<void> => {
-    if (reqBody && reqBody.offset === -1) return;
+  const pruneSteered = (): void => {
+    const cutoff = nowFn() - STEER_TTL_MS;
+    for (const [fp, at] of steeredAt) {
+      if (at < cutoff) steeredAt.delete(fp);
+    }
+  };
+
+  const noteSteeredFp = (fp: string): void => {
+    pruneSteered();
+    steeredAt.set(fp, nowFn());
+  };
+
+  const wasSteeredFp = (fp: string): boolean => {
+    pruneSteered();
+    const at = steeredAt.get(fp);
+    return at !== undefined;
+  };
+
+  /**
+   * Record user messages from a getUpdates response (startup drain with offset -1 excluded).
+   * When a Telegram turn is already active, text-only same-chat messages are steered into the
+   * current Pi run and rewritten so stock bridges do not queue a second copy. Never adds reactions.
+   * Returns a possibly rewritten Response (same update_ids, bot-flagged steered messages).
+   */
+  const observeUpdates = async (
+    token: string,
+    reqBody: Record<string, unknown> | null,
+    res: Response,
+  ): Promise<Response> => {
+    if (reqBody && reqBody.offset === -1) return res;
     try {
       const data = (await res.clone().json()) as { ok?: boolean; result?: unknown };
-      if (!data.ok || !Array.isArray(data.result)) return;
+      if (!data.ok || !Array.isArray(data.result)) return res;
       const at = nowFn();
-      for (const u of data.result as Array<Record<string, any>>) {
+      const activeChatId = ackTurn && !ackTurn.ended ? ackTurn.chatId : undefined;
+      const steerCandidates =
+        installed && activeChatId !== undefined
+          ? findMidTurnSteerCandidates(data.result as unknown[], activeChatId)
+          : [];
+      const steeredIndices: number[] = [];
+
+      for (const c of steerCandidates) {
+        const fp = fingerprintTelegramPrompt(formatTelegramSteerPrompt(c.text));
+        steeredIndices.push(c.updateIndex);
+        // Always neuter so the bridge cannot queue a duplicate. The handler
+        // (index.ts) owns sendUserMessage + noteSteered; skip calling it twice.
+        if (wasSteeredFp(fp)) continue;
+        try {
+          onMidTurnMessage?.({ chatId: c.chatId, text: c.text, updateId: c.updateId });
+        } catch {
+          // Steering is best-effort; neutering still prevents a stuck duplicate queue entry.
+        }
+      }
+      const steeredIndexSet = new Set(steeredIndices);
+      if (steeredIndices.length > 0) {
+        neuterSteeredUpdates(data, steeredIndices);
+      }
+
+      for (let i = 0; i < (data.result as unknown[]).length; i++) {
+        if (steeredIndexSet.has(i)) continue; // already handled via steer; do not ack-track
+        const u = (data.result as Array<Record<string, any>>)[i];
         const m = u?.message ?? u?.edited_message;
         if (!m || !m.chat || m.chat.type !== "private" || m.from?.is_bot) continue;
         const chatId = asChatId(m.chat.id);
@@ -777,21 +875,32 @@ export function createTelegramBubbleFetch(options?: {
         const text = String(m.text ?? m.caption ?? "").trim();
         const lower = text.toLowerCase();
         if (BRIDGE_COMMANDS.has(lower)) {
-          // "stop" aborts the running turn.
           if (lower === "stop" || lower === "/stop") {
             historyMerged = true;
             if (ackTurn && ackTurn.chatId === chatId) endAckTurn();
           }
           continue;
         }
+        if (telegramMessageHasMedia(m)) {
+          const mediaGroupId = typeof m.media_group_id === "string" ? m.media_group_id : undefined;
+          if (mediaGroupId && incoming.some((x) => x.mediaGroupId === mediaGroupId && x.chatId === chatId)) continue;
+          incoming.push({ chatId, token, at, text, mediaGroupId });
+          continue;
+        }
         const mediaGroupId = typeof m.media_group_id === "string" ? m.media_group_id : undefined;
-        // An album arrives as several updates but becomes one pi-telegram turn.
         if (mediaGroupId && incoming.some((x) => x.mediaGroupId === mediaGroupId && x.chatId === chatId)) continue;
         incoming.push({ chatId, token, at, text, mediaGroupId });
       }
       while (incoming.length > 20) incoming.shift();
+
+      if (steeredIndices.length === 0) return res;
+      return new Response(JSON.stringify(data), {
+        status: res.status,
+        statusText: res.statusText,
+        headers: { "content-type": "application/json" },
+      });
     } catch {
-      // ignore parse errors
+      return res;
     }
   };
 
@@ -810,8 +919,7 @@ export function createTelegramBubbleFetch(options?: {
 
       if (method === "getUpdates") {
         const res = await baseFetch(input, init);
-        await observeUpdates(token, body, res);
-        return res;
+        return await observeUpdates(token, body, res);
       }
 
       // Visible reply text from pi-telegram (previews, bubbles, forwarded drafts)
@@ -824,7 +932,7 @@ export function createTelegramBubbleFetch(options?: {
       ) {
         noteVisible(chatId);
         // Keep ordering: an acknowledgement already being sent lands before the reply.
-        if (ackSending) await ackSending.catch(() => {});
+        if (ackSending) await awaitAckSettled();
       }
 
       // Draft streaming: commit finished paragraphs early and preview only the tail.
@@ -1043,6 +1151,8 @@ export function createTelegramBubbleFetch(options?: {
       installed = false;
       endAckTurn();
       incoming.length = 0;
+      steeredAt.clear();
+      onMidTurnMessage = undefined;
       armed = undefined;
       previews.clear();
       draftStreams.clear();
@@ -1050,6 +1160,18 @@ export function createTelegramBubbleFetch(options?: {
     },
     get installed() {
       return installed;
+    },
+    getActiveChatId() {
+      return ackTurn && !ackTurn.ended ? ackTurn.chatId : undefined;
+    },
+    setMidTurnHandler(handler: MidTurnTelegramHandler | undefined) {
+      onMidTurnMessage = handler;
+    },
+    noteSteered(fingerprint: string) {
+      noteSteeredFp(fingerprint);
+    },
+    wasSteered(fingerprint: string) {
+      return wasSteeredFp(fingerprint);
     },
     beginTelegramTurn() {
       endAckTurn();
