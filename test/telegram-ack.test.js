@@ -1,0 +1,285 @@
+import { describe, it, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createTelegramBubbleFetch } from "../src/telegram-bubbles-fetch.ts";
+
+const ACK_ZH = ["我去看看", "我查一下", "稍等，我看看", "我看一下", "稍等，我查查"];
+const ACK_EN = ["Let me check", "One sec, I'll take a look", "Let me have a look"];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function recorder() {
+  const calls = [];
+  let id = 100;
+  let updates = [];
+  const fetchImpl = async (url, init) => {
+    const method = String(url).split("/").pop();
+    let body = null;
+    try { body = typeof init?.body === "string" ? JSON.parse(init.body) : null; } catch {}
+    calls.push({ method, body });
+    if (method === "getUpdates") {
+      const result = updates;
+      updates = [];
+      return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: id++ } }), { status: 200 });
+  };
+  return {
+    calls,
+    fetchImpl,
+    sleepFn: async () => {},
+    queueUpdate: (u) => updates.push(u),
+  };
+}
+
+const tg = (m, b) => globalThis.fetch(`https://api.telegram.org/botX/${m}`, { method: "POST", body: JSON.stringify(b ?? {}) });
+const userUpdate = (text, chatId = 7, update_id = 1) => ({
+  update_id,
+  message: { message_id: update_id, chat: { id: chatId, type: "private" }, from: { id: chatId, is_bot: false }, text },
+});
+const sent = (calls) => calls.filter((c) => c.method === "sendMessage").map((c) => c.body.text);
+const acks = (calls) => sent(calls).filter((t) => ACK_ZH.includes(t) || ACK_EN.includes(t));
+const noEmptyDrafts = (calls) =>
+  assert.ok(calls.every((c) => c.method !== "sendMessageDraft" || (typeof c.body.text === "string" && c.body.text.trim() !== "")));
+const noDotsDrafts = (calls) =>
+  assert.ok(calls.every((c) => c.method !== "sendMessageDraft" || !["...", "…"].includes(String(c.body.text ?? "").trim())));
+
+describe("slow-turn acknowledgement", () => {
+  let ctrl;
+  afterEach(() => ctrl?.uninstall());
+
+  async function start(opts = {}, text = "看一下杭州有没有欧记大排档") {
+    const r = recorder();
+    ctrl = createTelegramBubbleFetch({ fetchImpl: r.fetchImpl, sleepFn: r.sleepFn, ackDelayMs: 60, ...opts });
+    ctrl.install();
+    r.queueUpdate(userUpdate(text));
+    await tg("getUpdates", { offset: 5, timeout: 30 });
+    return r;
+  }
+
+  it("sends one short bubble when tools run and ~3 s passed with nothing visible", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    await tg("sendChatAction", { chat_id: 7, action: "typing" });
+    ctrl.noteToolStart();
+    await sleep(30);
+    assert.deepEqual(acks(r.calls), [], "not before the delay");
+    ctrl.noteToolStart(); // second tool call: still at most one
+    await sleep(80);
+    assert.equal(acks(r.calls).length, 1);
+    assert.ok(ACK_ZH.includes(acks(r.calls)[0]));
+    const ackCall = r.calls.find((c) => c.method === "sendMessage");
+    assert.equal(ackCall.body.chat_id, 7);
+    ctrl.noteToolStart();
+    await sleep(80);
+    assert.equal(acks(r.calls).length, 1, "at most one per turn");
+
+    // Normal 0.1.11 delivery afterwards: 450 ms pause, typing reveal, bubble.
+    const full = "有，杭州是有的。\n\n旗舰店在中山南路。";
+    await tg("sendMessageDraft", { chat_id: 7, draft_id: 3, text: full });
+    ctrl.arm(full);
+    await tg("sendMessage", { chat_id: 7, text: full });
+    const seq = r.calls.filter((c) => c.method === "sendMessage" || c.method === "sendMessageDraft").map((c) => `${c.method}:${c.body.text}`);
+    assert.equal(seq[0].startsWith("sendMessage:"), true);
+    assert.deepEqual(sent(r.calls).slice(1), ["有，杭州是有的。", "旗舰店在中山南路。"]);
+    assert.ok(seq.some((s) => s.startsWith("sendMessageDraft:")), "typing reveal still happens");
+    noEmptyDrafts(r.calls);
+    noDotsDrafts(r.calls);
+    ctrl.endTurn();
+  });
+
+  it("does not send when no tool was called", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+  });
+
+  it("does not send when the reply arrives quickly", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    ctrl.noteToolStart();
+    await sleep(20);
+    ctrl.arm("查到了");
+    await tg("sendMessage", { chat_id: 7, text: "查到了" });
+    ctrl.endTurn();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+    assert.deepEqual(sent(r.calls), ["查到了"]);
+  });
+
+  it("does not send when the model already showed text (committed paragraph) before tools", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    await tg("sendMessageDraft", { chat_id: 7, draft_id: 3, text: "我先看看。\n\n稍" });
+    assert.ok(sent(r.calls).includes("我先看看。"));
+    ctrl.noteToolStart();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+  });
+
+  it("still sends when pi-telegram streamed a draft that 0.1.11 does not forward", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    await tg("sendMessageDraft", { chat_id: 7, draft_id: 3, text: "我先看看" }); // suppressed partial paragraph
+    assert.deepEqual(sent(r.calls), []);
+    ctrl.noteToolStart();
+    await sleep(100);
+    assert.equal(acks(r.calls).length, 1);
+  });
+
+  it("does not send when a message-mode preview is visible", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    await tg("sendMessage", { chat_id: 7, text: "先说一句" });
+    ctrl.noteToolStart();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+  });
+
+  it("does not send after the turn ended or was aborted", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    ctrl.noteToolStart();
+    ctrl.endTurn();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+  });
+
+  it("does not send when the user says stop", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    ctrl.noteToolStart();
+    r.queueUpdate(userUpdate("stop", 7, 2));
+    await tg("getUpdates", { offset: 6, timeout: 30 });
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+  });
+
+  it("does not send for non-Telegram turns or without an observed Telegram message", async () => {
+    const r = await start();
+    ctrl.beginOtherTurn();
+    ctrl.noteToolStart();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+
+    ctrl.beginTelegramTurn(); // incoming message consumed by nothing yet -> available
+    ctrl.beginOtherTurn();
+    ctrl.beginTelegramTurn(); // no incoming left
+    ctrl.noteToolStart();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+  });
+
+  it("does not send when bubbles/poke-style are disabled (wrapper uninstalled)", async () => {
+    const r = await start();
+    ctrl.beginTelegramTurn();
+    ctrl.noteToolStart();
+    ctrl.uninstall();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+  });
+
+  it("ignores the startup getUpdates drain (offset -1) and bridge commands", async () => {
+    const r = recorder();
+    ctrl = createTelegramBubbleFetch({ fetchImpl: r.fetchImpl, sleepFn: r.sleepFn, ackDelayMs: 60 });
+    ctrl.install();
+    r.queueUpdate(userUpdate("旧消息"));
+    await tg("getUpdates", { offset: -1, limit: 1, timeout: 0 });
+    r.queueUpdate(userUpdate("/status", 7, 3));
+    await tg("getUpdates", { offset: 5, timeout: 30 });
+    ctrl.beginTelegramTurn();
+    ctrl.noteToolStart();
+    await sleep(100);
+    assert.deepEqual(acks(r.calls), []);
+  });
+
+  it("counts the delay from when the user's message arrived (queued message)", async () => {
+    const r = await start();
+    await sleep(80); // message waited in the queue longer than the delay
+    ctrl.beginTelegramTurn();
+    ctrl.noteToolStart();
+    await sleep(15);
+    assert.equal(acks(r.calls).length, 1);
+  });
+
+  it("uses an English line for an English message", async () => {
+    const r = await start({}, "check if hangzhou has that restaurant");
+    ctrl.beginTelegramTurn();
+    ctrl.noteToolStart();
+    await sleep(100);
+    assert.equal(acks(r.calls).length, 1);
+    assert.ok(ACK_EN.includes(acks(r.calls)[0]));
+  });
+
+  it("varies the phrase between turns", async () => {
+    const r = await start({}, "看看", );
+    const phrases = [];
+    for (let i = 0; i < 4; i++) {
+      if (i > 0) {
+        r.queueUpdate(userUpdate("看看", 7, 10 + i));
+        await tg("getUpdates", { offset: 5, timeout: 30 });
+      }
+      ctrl.beginTelegramTurn();
+      ctrl.noteToolStart();
+      await sleep(90);
+      ctrl.endTurn();
+      phrases.push(acks(r.calls).at(-1));
+    }
+    assert.equal(acks(r.calls).length, 4);
+    for (let i = 1; i < phrases.length; i++) assert.notEqual(phrases[i], phrases[i - 1]);
+  });
+});
+
+describe("slow-turn acknowledgement through the extension hooks", () => {
+  let ext;
+  const handlers = new Map();
+  const savedFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = savedFetch;
+  });
+
+  it("acknowledges a Telegram tool turn, not a terminal turn, and respects /poke bubbles off", async () => {
+    const agentDir = mkdtempSync(join(tmpdir(), "poke-ack-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const r = recorder();
+    globalThis.fetch = r.fetchImpl;
+    ext = (await import("../src/index.ts")).default;
+    const pi = {
+      on(ev, h) { if (!handlers.has(ev)) handlers.set(ev, []); handlers.get(ev).push(h); },
+      registerCommand(name, o) { handlers.set(`cmd:${name}`, [o.handler]); },
+      registerMarkdownTransformer() {},
+    };
+    const ctx = { ui: { notify() {}, setStatus() {} } };
+    const emit = async (ev, e = {}) => { for (const h of handlers.get(ev) || []) await h(e, ctx); };
+    await ext(pi);
+    await emit("session_start");
+
+    const turn = async (prompt) => {
+      await emit("before_agent_start", { prompt, systemPrompt: "x", systemPromptOptions: { sections: {} } });
+      await emit("agent_start");
+      await emit("tool_execution_start", { toolName: "bash", toolCallId: "1", args: {} });
+      await sleep(3300);
+      await emit("agent_end", { messages: [] });
+      await emit("agent_settled", { aborted: false });
+    };
+
+    r.queueUpdate(userUpdate("看一下杭州有没有欧记大排档"));
+    await tg("getUpdates", { offset: 1 });
+    await turn("[telegram] 看一下杭州有没有欧记大排档");
+    assert.equal(acks(r.calls).length, 1, "telegram tool turn gets one acknowledgement");
+
+    await turn("local terminal question");
+    assert.equal(acks(r.calls).length, 1, "terminal turn gets none");
+
+    for (const h of handlers.get("cmd:poke")) await h("bubbles off", ctx);
+    r.queueUpdate(userUpdate("再看看", 7, 2));
+    await tg("getUpdates", { offset: 2 });
+    await turn("[telegram] 再看看");
+    assert.equal(acks(r.calls).length, 1, "bubbles off: none");
+
+    await emit("session_shutdown");
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+});
