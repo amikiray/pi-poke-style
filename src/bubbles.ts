@@ -9,7 +9,7 @@
 const TELEGRAM_LIMIT = 4096;
 
 export interface BubbleOptions {
-  /** Soft target for how many bubbles to keep separate before packing. */
+  /** @deprecated Ignored. Kept so older callers still type-check; segments are no longer merged. */
   maxBubbles?: number;
   /** Hard per-message UTF-16 length limit (Telegram = 4096). */
   limit?: number;
@@ -203,43 +203,23 @@ function hardSplit(block: string, limit: number): string[] {
   return out;
 }
 
-function pack(atoms: string[], limit: number): string[] {
-  const out: string[] = [];
-  let current = "";
-  for (const atom of atoms) {
-    const candidate = current ? `${current}\n\n${atom}` : atom;
-    if (utf16Length(candidate) > limit) {
-      if (current) out.push(current);
-      if (utf16Length(atom) <= limit) {
-        current = atom;
-      } else {
-        const parts = hardSplit(atom, limit);
-        out.push(...parts.slice(0, -1));
-        current = parts[parts.length - 1]!;
-      }
-    } else {
-      current = candidate;
-    }
-  }
-  if (current) out.push(current);
-  return out;
-}
-
 /**
  * Split an assistant reply into delivery bubbles.
- * Short replies with few segments stay as separate bubbles;
- * long replies pack into limit-sized messages without breaking fences.
+ * Each paragraph (blank-line separated) becomes its own bubble, however many
+ * there are. Segments longer than the limit are split without breaking fences.
  */
 export function toBubbles(text: string, options: BubbleOptions = {}): string[] {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return [];
   const limit = options.limit ?? TELEGRAM_LIMIT;
-  const maxBubbles = options.maxBubbles ?? 6;
+  // One bubble per paragraph/segment. Never merge segments back together just
+  // because there are many of them: a long multi-paragraph reply under the
+  // Telegram limit must still arrive as separate bubbles. Only segments over
+  // `limit` are split further.
   const atoms = segments(trimmed, options.splitSingleNewlines ?? false).flatMap((s) =>
     hardSplit(s, limit),
   );
-  if (atoms.length === 0) return [];
-  return atoms.length <= maxBubbles ? atoms : pack(atoms, limit);
+  return atoms;
 }
 
 /** Typing delay between bubbles, scaled by next bubble length. */
