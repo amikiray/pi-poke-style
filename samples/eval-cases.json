@@ -1,0 +1,14 @@
+{
+  "good": [
+    "嗨，怎么了",
+    "yo what's up",
+    "多半是上游给了 undefined。把调用栈贴一下",
+    "np",
+    "先顾家人。\n代码的事不急"
+  ],
+  "bad": [
+    "Certainly! I'd be happy to help you with that. Let me know if you need anything else!",
+    "好问题！希望对你有帮助，还需要我做什么吗？",
+    "Sure thing — I can absolutely do that 😊"
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "pi-telegram-poke",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Poke-style multi-bubble Telegram DM bridge for Pi (fork of badlogic/pi-telegram delivery). Install INSTEAD of stock pi-telegram, alongside pi-poke-style.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "telegram",
+    "bot",
+    "extension"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/badlogic/pi-telegram.git"
+  },
+  "homepage": "https://github.com/badlogic/pi-telegram",
+  "bugs": {
+    "url": "https://github.com/badlogic/pi-telegram/issues"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
