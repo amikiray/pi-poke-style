@@ -119,6 +119,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async () => {
     telegramBubbles.disarm();
+    telegramBubbles.endTurn();
     telegramBubbles.uninstall();
   });
 
@@ -145,6 +146,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       }
       if (arg === "off") {
         config.enabled = false;
+        telegramBubbles.endTurn();
         await saveConfig(config);
         telegramBubbles.disarm();
         refreshTransformer();
@@ -161,6 +163,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
       }
       if (arg === "bubbles off") {
         config.terminalBubbles = false;
+        telegramBubbles.endTurn();
         await saveConfig(config);
         telegramBubbles.disarm();
         refreshTransformer();
@@ -176,6 +179,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     if (!options) return;
 
     if (!config.enabled) {
+      telegramBubbles.beginOtherTurn();
       if (options.sections) delete options.sections[POKE_SECTION];
       // If a prior handler forced the prompt and somehow included our block, strip it.
       if (options.forceSystemPrompt && options.forceSystemPrompt.includes(POKE_OPEN)) {
@@ -192,6 +196,11 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     lastUserFeatures = featuresFromPrompt(prompt);
     lastTurnWasTelegram = isTelegramPrompt(prompt);
     telegramBubbles.disarm();
+    if (lastTurnWasTelegram && config.terminalBubbles) {
+      telegramBubbles.beginTelegramTurn();
+    } else {
+      telegramBubbles.beginOtherTurn();
+    }
 
     const section = buildStyleSection({
       features: lastUserFeatures,
@@ -212,6 +221,21 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     }
   });
 
+  // Slow Telegram turns that start using tools get one short acknowledgement
+  // bubble ("我去看看") if nothing of the reply is visible after ~3 s.
+  pi.on("tool_execution_start", async () => {
+    if (!config.enabled || !config.terminalBubbles || !lastTurnWasTelegram) return;
+    telegramBubbles.noteToolStart();
+  });
+
+  pi.on("agent_end", async () => {
+    telegramBubbles.endTurn();
+  });
+
+  pi.on("agent_settled", async () => {
+    telegramBubbles.endTurn();
+  });
+
   pi.on("message_end", async (event, ctx) => {
     if (!config.enabled) return;
     const message = event.message as {
@@ -223,6 +247,7 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
     if (message.role !== "assistant") return;
     if (message.stopReason === "error" || message.stopReason === "aborted") {
       telegramBubbles.disarm();
+      telegramBubbles.endTurn();
       return;
     }
 
