@@ -25,7 +25,7 @@
  * bubble is out, we never resend the full text.
  */
 
-import { toBubbles, typingDelayMs, TELEGRAM_LIMIT } from "./bubbles.ts";
+import { toBubbles, streamingBubbles, typingDelayMs, TELEGRAM_LIMIT } from "./bubbles.ts";
 
 const BOT_API_RE = /^https:\/\/api\.telegram\.org\/bot([^/]+)\/([A-Za-z0-9_]+)$/;
 
@@ -63,6 +63,25 @@ interface ArmedState {
   chunkCursor: number;
   /** In-flight takeover promise (arm-time or post-preview). */
   takeover?: Promise<void>;
+}
+
+/**
+ * Draft-mode streaming state per chat. Finished paragraphs are sent as real
+ * bubbles while the model is still writing, and the draft only shows the
+ * paragraph in progress, so the end of the reply never has to replace one
+ * combined draft with several bubbles.
+ */
+interface DraftStream {
+  token: string;
+  draftId: unknown;
+  /** Last non-empty draft text pi-telegram asked to show (normalized). */
+  lastDraft: string;
+  /** Bubbles already delivered as real messages during this stream. */
+  committed: string[];
+  /** Set once the final delivery took over; later stream drafts are dropped. */
+  closed: boolean;
+  /** Serializes draft handling so commits and the final delivery never interleave. */
+  chain: Promise<unknown>;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -199,6 +218,146 @@ export function createTelegramBubbleFetch(options?: {
   let armed: ArmedState | undefined;
   /** Latest message-mode preview per chat (draft traffic is ignored). */
   const previews = new Map<number, PreviewTrack>();
+  const draftStreams = new Map<number, DraftStream>();
+  const draftChains = new Map<number, Promise<void>>();
+
+  const isPrefixOf = (prefix: string[], all: string[]): boolean =>
+    prefix.length <= all.length && prefix.every((b, i) => norm(b) === norm(all[i]!));
+
+  const sendOne = async (token: string, chatId: number, text: string): Promise<void> => {
+    const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    });
+    const data = (await res.json()) as { ok?: boolean; description?: string };
+    if (!data.ok) throw new Error(data.description || "sendMessage failed");
+  };
+
+  /** Handle one streaming draft update: commit finished bubbles, show only the tail. */
+  const handleDraft = async (
+    token: string,
+    chatId: number,
+    body: Record<string, unknown>,
+    init: RequestInit | undefined,
+    input: RequestInfo | URL,
+  ): Promise<Response> => {
+    const raw = typeof body.text === "string" ? body.text : "";
+    const text = norm(raw);
+    let st = draftStreams.get(chatId);
+
+    if (!text) {
+      // Draft cleared. After a short reply this follows the final delivery, and
+      // the committed bubbles are already consumed. For a long reply (>4096)
+      // pi-telegram clears the draft BEFORE sending its chunks, and on abort it
+      // clears the draft too, so keep committed bubbles until the final
+      // delivery consumes them or a new assistant message starts.
+      if (st && !st.closed && st.committed.length === 0) draftStreams.delete(chatId);
+      return baseFetch(input, init);
+    }
+
+    if (st?.closed) {
+      if (text === st.lastDraft || st.lastDraft.startsWith(text)) {
+        // pi-telegram's last streaming flush landed after the final delivery began.
+        return jsonResponse(true);
+      }
+      // A new assistant message started.
+      draftStreams.delete(chatId);
+      st = undefined;
+    }
+
+    if (!st) {
+      st = { token, draftId: body.draft_id, lastDraft: "", committed: [], closed: false, chain: Promise.resolve() };
+      draftStreams.set(chatId, st);
+    } else if (st.lastDraft && !text.startsWith(st.lastDraft) && !st.lastDraft.startsWith(text)) {
+      // Text no longer continues the previous draft: a new assistant message started.
+      st.committed = [];
+    }
+    st.token = token;
+    st.draftId = body.draft_id;
+    st.lastDraft = text;
+
+    const { complete, tail } = streamingBubbles(raw);
+    if (st.committed.length > 0 && !isPrefixOf(st.committed, complete)) {
+      // Already-sent bubbles no longer match; stop committing and show the draft as-is.
+      return baseFetch(input, init);
+    }
+    if (complete.length === 0 && st.committed.length === 0) {
+      // Still inside the first bubble: behave exactly like stock pi-telegram.
+      return baseFetch(input, init);
+    }
+
+    for (let i = st.committed.length; i < complete.length; i++) {
+      const bubble = complete[i]!;
+      if (st.committed.length > 0) {
+        await baseFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: chatId, action: "typing" }),
+        }).catch(() => {});
+        await sleepFn(Math.min(typingDelayMs(bubble), 600));
+      }
+      try {
+        await sendOne(token, chatId, bubble);
+        st.committed.push(bubble);
+      } catch {
+        break; // retry on the next draft update or at final delivery
+      }
+    }
+
+    if (st.committed.length === 0) return baseFetch(input, init);
+    const nextBody = { ...body, text: tail.trim() };
+    return baseFetch(input, { ...(init ?? {}), body: JSON.stringify(nextBody) });
+  };
+
+  /**
+   * Final delivery while bubbles were already committed during streaming:
+   * send only what is left, and report success for pi-telegram's own send.
+   */
+  const finishStreamed = async (
+    token: string,
+    chatId: number,
+    st: DraftStream,
+    expected: string,
+  ): Promise<Response> => {
+    st.closed = true;
+    const bubbles = computeBubbles(expected, maxBubbles);
+    let firstResult: unknown = { message_id: 0 };
+    if (!isPrefixOf(st.committed, bubbles)) {
+      // Should not happen: fall back to sending the whole reply as bubbles.
+      st.committed = [];
+    }
+    const rest = bubbles.slice(st.committed.length);
+    let sentAny = st.committed.length > 0;
+    for (let i = 0; i < rest.length; i++) {
+      const bubble = rest[i]!;
+      if (sentAny) {
+        await baseFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: chatId, action: "typing" }),
+        }).catch(() => {});
+        await sleepFn(typingDelayMs(bubble));
+      }
+      try {
+        const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: chatId, text: bubble }),
+        });
+        const data = (await res.json()) as { ok?: boolean; result?: unknown; description?: string };
+        if (!data.ok) throw new Error(data.description || "sendMessage failed");
+        if (!sentAny) firstResult = data.result;
+        sentAny = true;
+        if (armed) armed.bubblesSent++;
+      } catch {
+        // Partial failure: never resend the full text.
+        break;
+      }
+    }
+    st.committed = [];
+    return jsonResponse(firstResult);
+  };
 
   const rememberPreview = (token: string, chatId: number, messageId: number, text: string) => {
     previews.set(chatId, { token, chatId, messageId, lastText: norm(text) });
@@ -399,6 +558,38 @@ export function createTelegramBubbleFetch(options?: {
       const body = parseBody(init);
       const chatId = body ? asChatId(body.chat_id) : undefined;
 
+      // Draft streaming: commit finished paragraphs early and preview only the tail.
+      if (method === "sendMessageDraft" && body && chatId !== undefined && typeof body.text === "string") {
+        const prevChain = draftChains.get(chatId) ?? Promise.resolve();
+        const run = prevChain.catch(() => {}).then(() => handleDraft(token, chatId, body, init, input));
+        draftChains.set(chatId, run.then(() => undefined, () => undefined));
+        return await run;
+      }
+
+      // Final draft-mode delivery (sendMessage of the full text) or the first
+      // chunk of a long reply, when bubbles were already committed while streaming.
+      if (method === "sendMessage" && body && chatId !== undefined && typeof body.text === "string") {
+        const st = draftStreams.get(chatId);
+        if (st && st.committed.length > 0 && armed) {
+          await (draftChains.get(chatId) ?? Promise.resolve()).catch(() => {});
+          const text = norm(body.text);
+          const expected = norm(armed.text);
+          const isFinal = text === expected;
+          const isLongFirst = !isFinal && isFirstLongChunk(text, expected);
+          if ((isFinal || isLongFirst) && armed.takeoverChatId === undefined) {
+            const long = expected.length > TELEGRAM_LIMIT;
+            if (claimTakeover(chatId, undefined, { long, consumesFirstChunk: isLongFirst })) {
+              const res = await finishStreamed(token, chatId, st, expected);
+              if (armed) {
+                if (long) finishTakeover(expected, chatId, true);
+                else armed = undefined;
+              }
+              return res;
+            }
+          }
+        }
+      }
+
       // Swallow pi-telegram's chunked sendMessage for a long reply we took over.
       // Only the next expected chunk, in order, is swallowed; anything else
       // (command replies, error notices, other chats) passes through untouched.
@@ -582,6 +773,7 @@ export function createTelegramBubbleFetch(options?: {
       installed = false;
       armed = undefined;
       previews.clear();
+      draftStreams.clear();
     },
     get installed() {
       return installed;

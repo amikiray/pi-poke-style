@@ -29,6 +29,14 @@ function isListLine(line: string): boolean {
   return /^\s*([-*+]|\d+\.)\s+/.test(line);
 }
 
+/** True when a line (possibly still being typed) is or may become a list item. */
+function couldStartListLine(line: string): boolean {
+  const t = line.trimStart();
+  if (t === "") return true;
+  if (isListLine(line)) return true;
+  return /^([-*+]|\d+\.?)$/.test(t);
+}
+
 function fenceOpen(line: string): { open: string; lang: string } | null {
   const trimmed = line.trimStart();
   if (!trimmed.startsWith("```")) return null;
@@ -235,3 +243,61 @@ export function formatTerminalBubbles(text: string): string {
 }
 
 export { TELEGRAM_LIMIT };
+
+/**
+ * Streaming view of a reply that is still being generated.
+ *
+ * `complete` holds the bubbles that can no longer change (their following
+ * boundary has already been generated); `tail` is the bubble still being
+ * written. Concatenating both and finishing the stream yields exactly
+ * toBubbles(finalText), so bubbles committed while streaming line up with the
+ * final split.
+ */
+export function streamingBubbles(partial: string): { complete: string[]; tail: string } {
+  const text = (partial ?? "").replace(/\r\n/g, "\n");
+  const segs = segments(text.trim(), false);
+  if (segs.length === 0) return { complete: [], tail: "" };
+
+  const lines = text.split("\n");
+  // Drop trailing blank lines and remember whether any existed.
+  let end = lines.length;
+  while (end > 0 && lines[end - 1]!.trim() === "") end--;
+  // A paragraph is closed only once a newline after the blank line exists or the
+  // text ends with the blank line itself; "para\n" alone may still be mid-line.
+  const trailingBlank = end < lines.length;
+  const body = lines.slice(0, end);
+
+  // Inside an open code fence nothing is settled yet for the last segment.
+  let fences = 0;
+  for (const line of body) if (isFenceLine(line)) fences++;
+  const inOpenFence = fences % 2 === 1;
+
+  const lastLine = body[body.length - 1] ?? "";
+  const lastIsList = isListLine(lastLine);
+  // A blank line ends the current paragraph, unless it may continue a list.
+  const lastClosedByBlank = trailingBlank && !lastIsList;
+
+  let settledCount: number;
+  if (inOpenFence) settledCount = segs.length - 1;
+  else if (lastClosedByBlank) settledCount = segs.length;
+  else settledCount = segs.length - 1;
+  settledCount = Math.max(0, settledCount);
+
+  // A list item stays in its list even across a blank line, but the next line is
+  // only recognizable as a list item once its marker is complete ("2" may become
+  // "2."). While the line after a settled list could still become a list item,
+  // keep that list unsettled so committed bubbles never have to be merged back.
+  if (settledCount > 0) {
+    const settledLast = segs[settledCount - 1]!;
+    const settledLastLine = settledLast.split("\n").filter((l) => l.trim() !== "").pop() ?? "";
+    if (isListLine(settledLastLine)) {
+      const following = segs[settledCount];
+      const nextLine = following?.split("\n")[0] ?? "";
+      if (following === undefined || couldStartListLine(nextLine)) settledCount--;
+    }
+  }
+
+  const complete = segs.slice(0, settledCount).flatMap((s) => hardSplit(s, TELEGRAM_LIMIT));
+  const tail = segs.slice(settledCount).join("\n\n");
+  return { complete, tail };
+}
