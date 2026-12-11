@@ -224,10 +224,13 @@ export function createTelegramBubbleFetch(options?: {
   /**
    * Draft-mode bookkeeping per chat.
    *
-   * Before each outgoing bubble we briefly show "..." as an ordinary, non-empty
-   * text draft, then reveal the bubble text in the same draft in a few growing
-   * prefixes, then persist it with sendMessage, which makes the client replace
-   * the draft with the real message. Empty drafts are never sent or forwarded:
+   * Before each outgoing bubble we wait briefly (the bot's typing indicator
+   * already shows Telegram's own three animated dots during that pause), then
+   * reveal the bubble text in a draft in a few growing prefixes, then persist
+   * it with sendMessage, which makes the client replace the draft with the real
+   * message. No literal "..." draft is sent: in 0.1.10 it showed up next to the
+   * default animated dots, so the user saw six dots. Empty drafts are never
+   * sent or forwarded:
    * Telegram renders an empty sendMessageDraft as a "Thinking…" placeholder, and
    * in 0.1.9 that placeholder stayed visible (first at the end, then at the
    * front) instead of being replaced like a text draft.
@@ -241,7 +244,6 @@ export function createTelegramBubbleFetch(options?: {
   }
   const draftChats = new Map<number, DraftChat>();
 
-  const DOTS = "...";
   const DOTS_MS = 450;
   const REVEAL_STEPS = 3;
   const REVEAL_STEP_MS = 110;
@@ -259,6 +261,8 @@ export function createTelegramBubbleFetch(options?: {
 
   /** Send a non-empty draft for the animation. Returns false if it failed. */
   const animDraft = async (token: string, chatId: number, text: string): Promise<boolean> => {
+    // Never send an empty draft ("Thinking…" placeholder) or a dots-only draft (six dots).
+    if (!text.trim() || /^(\.\.\.|…)$/.test(text.trim())) return true;
     const d = draftChat(token, chatId);
     try {
       const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessageDraft`, {
@@ -287,17 +291,14 @@ export function createTelegramBubbleFetch(options?: {
   };
 
   /**
-   * Draft chats only: "...", short pause, then a few growing prefixes of the
+   * Draft chats only: short pause (no draft is sent, so only Telegram's default
+   * animated typing dots are visible), then a few growing prefixes of the
    * bubble. The caller then sends the bubble, which clears the draft.
    * Message-mode chats (drafts never seen) are left untouched.
    */
   const animateBeforeBubble = async (token: string, chatId: number, bubble: string): Promise<boolean> => {
     const d = draftChats.get(chatId);
     if (!d || d.animOff) return false;
-    if (!(await animDraft(token, chatId, DOTS))) {
-      d.animOff = true;
-      return false;
-    }
     await sleepFn(DOTS_MS);
     for (const p of revealPrefixes(bubble)) {
       if (!(await animDraft(token, chatId, p))) {
@@ -376,7 +377,7 @@ export function createTelegramBubbleFetch(options?: {
     }
     for (let i = st.committed.length; i < complete.length; i++) {
       const bubble = complete[i]!;
-      // "...", then the bubble typed out in the draft, then the real bubble.
+      // Short pause, then the bubble typed out in the draft, then the real bubble.
       await animateBeforeBubble(token, chatId, bubble);
       try {
         await sendOne(token, chatId, bubble);
@@ -387,7 +388,7 @@ export function createTelegramBubbleFetch(options?: {
     }
 
     // Do not stream the partial paragraph: the next bubble starts with its own
-    // "..." and typing reveal once it is ready.
+    // pause and typing reveal once it is ready.
     return jsonResponse(true);
   };
 
