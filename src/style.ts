@@ -104,7 +104,7 @@ export function extractTelegramTime(prompt: string | undefined): ParsedTelegramT
 }
 
 function timeOfDayBucket(hour: number, minute: number): string {
-  if (hour >= 22 || hour < 4) return "late night / 深夜熬夜时段（宵夜点）";
+  if (hour >= 22 || hour < 4) return "late night / 深夜";
   if (hour < 6) return "pre-dawn / 凌晨";
   if (hour < 9) return "early morning / 早上";
   if (hour < 11 || (hour === 11 && minute < 30)) return "morning / 上午";
