@@ -26,6 +26,17 @@ describe("Chinese punctuation", () => {
     assert.equal(normalizeChinesePunctuation(fenced), fenced);
   });
 
+
+  it("leaves an ellipsis written with dots unchanged", () => {
+    assert.equal(normalizeChinesePunctuation("我想想...再看看"), "我想想...再看看");
+    assert.equal(normalizeChinesePunctuation("等一下...."), "等一下....");
+    assert.equal(normalizeChinesePunctuation("真的吗...?"), "真的吗...？");
+    assert.equal(normalizeChinesePunctuation("我想想……"), "我想想……");
+    assert.equal(normalizeChinesePunctuation("范围1...10"), "范围1...10");
+    assert.equal(normalizeChinesePunctuation("看 `a...b` 和 https://example.com/a...b"), "看 `a...b` 和 https://example.com/a...b");
+    assert.equal(normalizeChinesePunctuation("是的."), "是的。");
+  });
+
   it("rewrites sendMessage bodies only", () => {
     const body = JSON.stringify({ chat_id: 1, text: "不过我可以先去后厨问清楚,你想吃哪种?" });
     const next = JSON.parse(normalizeTelegramBody("sendMessage", body));
