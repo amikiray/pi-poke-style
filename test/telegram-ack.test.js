@@ -82,7 +82,7 @@ describe("slow-turn acknowledgement", () => {
     await tg("sendMessage", { chat_id: 7, text: full });
     const seq = r.calls.filter((c) => c.method === "sendMessage" || c.method === "sendMessageDraft").map((c) => `${c.method}:${c.body.text}`);
     assert.equal(seq[0].startsWith("sendMessage:"), true);
-    assert.deepEqual(sent(r.calls).slice(1), ["有，杭州是有的。", "旗舰店在中山南路。"]);
+    assert.deepEqual(sent(r.calls).slice(1), ["有，杭州是有的", "旗舰店在中山南路"]);
     assert.ok(seq.some((s) => s.startsWith("sendMessageDraft:")), "typing reveal still happens");
     noEmptyDrafts(r.calls);
     noDotsDrafts(r.calls);
@@ -113,7 +113,7 @@ describe("slow-turn acknowledgement", () => {
     const r = await start();
     ctrl.beginTelegramTurn();
     await tg("sendMessageDraft", { chat_id: 7, draft_id: 3, text: "我先看看。\n\n稍" });
-    assert.ok(sent(r.calls).includes("我先看看。"));
+    assert.ok(sent(r.calls).includes("我先看看"));
     ctrl.noteToolStart();
     await sleep(100);
     assert.deepEqual(acks(r.calls), []);

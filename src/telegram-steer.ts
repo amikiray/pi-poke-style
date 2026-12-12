@@ -73,7 +73,7 @@ export function findMidTurnSteerCandidates(
     if (telegramMessageHasMedia(m)) continue;
     const text = String(m.text ?? m.caption ?? "").trim();
     if (!text) continue;
-    if (bridge.has(text.toLowerCase())) continue;
+    if (bridge.has(text.toLowerCase()) || text.startsWith("/")) continue;
     const updateId = typeof u.update_id === "number" ? u.update_id : i;
     out.push({ updateIndex: i, chatId, text, updateId });
   }
