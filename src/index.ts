@@ -3,22 +3,33 @@ import {
   DEFAULT_POKE_CONFIG,
   loadConfig,
   saveConfig,
+  type OneBotFeatureConfig,
+  type PlatformFeatureConfig,
   type PokeConfig,
-  type TelegramFeatureConfig,
 } from "./config.ts";
 import { terminalBubbleTransform } from "./display.ts";
 import { lintReply, type LintIssue } from "./lint.ts";
+import {
+  canSteerOneBotMidTurn,
+  createOneBotBubbleController,
+  extractOneBotInboundMessage,
+  formatOneBotSteerPrompt,
+  oneBotSteerIdentityKey,
+  registerOneBotEventHandler,
+  type OneBotBubbleController,
+} from "./onebot-bubbles.ts";
 import {
   isPersonaDisabled,
   listPersonas,
   resolvePersona,
   userPersonasDir,
 } from "./personas.ts";
+import type { ChatPlatformId, PlatformTransportController } from "./platforms/types.ts";
 import {
   buildStyleSection,
+  detectChatPlatform,
   featuresFromPrompt,
   formatLocalTimeContext,
-  isTelegramPrompt,
 } from "./style.ts";
 import {
   createTelegramBubbleFetch,
@@ -38,6 +49,8 @@ const POKE_SECTION = "poke_style";
 const POKE_OPEN = `<${POKE_SECTION}>`;
 const POKE_CLOSE = `</${POKE_SECTION}>`;
 const STANDALONE_BLOCK_RE = /(?:^|\r?\n+)<poke_style>\r?\n[\s\S]*?\r?\n<\/poke_style>(?:\r?\n+|$)/g;
+
+const PLATFORM_IDS: readonly ChatPlatformId[] = ["telegram", "onebot"];
 
 function wrapPokeSection(body: string): string {
   return `${POKE_OPEN}\n${body}\n${POKE_CLOSE}`;
@@ -79,8 +92,8 @@ function setStatus(ctx: ExtensionContext, text: string): void {
   }
 }
 
-function anyTelegramFeatureEnabled(tg: TelegramFeatureConfig): boolean {
-  return tg.bubbles || tg.steer || tg.slowAck || tg.normalizePunctuation;
+function anyPlatformFeatureEnabled(cfg: PlatformFeatureConfig): boolean {
+  return cfg.bubbles || cfg.steer || cfg.slowAck || cfg.normalizePunctuation;
 }
 
 function formatActiveStatus(config: PokeConfig): string {
@@ -119,6 +132,42 @@ function formatPersonaList(activeId: string | null): string {
   return lines.join("\n");
 }
 
+function mutateWhitelist(list: string[], rawRest: string): { next: string[]; summary: string } | null {
+  const tokens = rawRest
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const head = (tokens[0] ?? "").toLowerCase();
+
+  if (!head || head === "list") {
+    return {
+      next: list,
+      summary: list.length === 0 ? "all (no filter)" : list.join(", "),
+    };
+  }
+  if (head === "clear") {
+    return { next: [], summary: "cleared (all allowed)" };
+  }
+  if (head === "remove" || head === "del" || head === "rm") {
+    const targets = new Set(tokens.slice(1));
+    if (targets.size === 0) return null;
+    const next = list.filter((x) => !targets.has(x));
+    return { next, summary: next.length === 0 ? "all (no filter)" : next.join(", ") };
+  }
+
+  const ids = head === "add" ? tokens.slice(1) : tokens;
+  if (ids.length === 0) return null;
+  const seen = new Set(list);
+  const next = [...list];
+  for (const id of ids) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      next.push(id);
+    }
+  }
+  return { next, summary: next.join(", ") };
+}
+
 export interface PokeExtensionOptions {
   ackDelayMs?: number;
 }
@@ -130,83 +179,166 @@ export default function pokeStyleExtension(
   let config: PokeConfig = {
     ...DEFAULT_POKE_CONFIG,
     telegram: { ...DEFAULT_POKE_CONFIG.telegram },
+    onebot: {
+      ...DEFAULT_POKE_CONFIG.onebot,
+      allowedUsers: [...DEFAULT_POKE_CONFIG.onebot.allowedUsers],
+      allowedGroups: [...DEFAULT_POKE_CONFIG.onebot.allowedGroups],
+    },
   };
   let previousIssues: LintIssue[] = [];
   let lastUserFeatures: ReturnType<typeof featuresFromPrompt> | undefined;
-  let lastTurnWasTelegram = false;
-  let telegramTurnBusy = false;
+  let lastTurnPlatform: ChatPlatformId | undefined;
+  let activeBusyPlatform: ChatPlatformId | undefined;
   let sessionTimeZone: string | undefined;
-  let unregisterUpdateHandler: (() => void) | undefined;
+  let unregisterTgUpdateHandler: (() => void) | undefined;
+  let unregisterObEventHandler: (() => void) | undefined;
 
-  const telegramBubbles: TelegramBubbleController = createTelegramBubbleFetch({
+  const telegramCtrl: TelegramBubbleController = createTelegramBubbleFetch({
+    ackDelayMs: extOptions?.ackDelayMs,
+  });
+  const onebotCtrl: OneBotBubbleController = createOneBotBubbleController({
     ackDelayMs: extOptions?.ackDelayMs,
   });
 
-  const steerMidTurn = (opts: {
+  const controllers: Record<ChatPlatformId, PlatformTransportController> = {
+    telegram: telegramCtrl,
+    onebot: onebotCtrl,
+  };
+
+  const steerTelegramMidTurn = (opts: {
     chatId: number;
     text: string;
     updateId?: number;
     messageId?: number;
   }): boolean => {
     const idKey = steerIdentityKey(opts);
-    if (telegramBubbles.wasSteered(idKey)) return true;
-    if (!telegramTurnBusy || !config.telegram.steer) return false;
+    if (telegramCtrl.wasSteered(idKey)) return true;
+    if (activeBusyPlatform !== "telegram" || !config.telegram.steer) return false;
     try {
       const content = formatTelegramSteerPrompt(opts.text);
       pi.sendUserMessage(content, { deliverAs: "steer" });
-      telegramBubbles.noteSteered(idKey);
+      telegramCtrl.noteSteered(idKey);
       return true;
     } catch {
       return false;
     }
   };
 
-  const syncMidTurnHandler = (): void => {
-    if (!config.enabled || !config.telegram.steer) {
-      telegramBubbles.setMidTurnHandler(undefined);
-      return;
-    }
-    telegramBubbles.setMidTurnHandler((msg) =>
-      steerMidTurn({
-        chatId: msg.chatId,
-        text: msg.text,
-        updateId: msg.updateId,
-        messageId: msg.messageId,
-      }),
-    );
-  };
-
-  const syncUpdateHandler = (): void => {
-    unregisterUpdateHandler?.();
-    unregisterUpdateHandler = undefined;
-    if (!config.enabled || !config.telegram.steer) return;
-    unregisterUpdateHandler = registerLlblabUpdateHandler((update) => {
-      if (!telegramTurnBusy || !config.enabled || !config.telegram.steer) return "pass";
-      const extracted = extractPrivateUserText(update);
-      if (!extracted) return "pass";
-      const activeChat = telegramBubbles.getActiveChatId();
-      if (activeChat === undefined || extracted.chatId !== activeChat) return "pass";
-      if (telegramMessageHasMedia(extracted.message)) return "pass";
-      if (extracted.text.toLowerCase() === "stop" || extracted.text.startsWith("/")) return "pass";
-
-      const idKey = steerIdentityKey(extracted);
-      if (telegramBubbles.wasSteered(idKey)) return "consume";
-      return steerMidTurn(extracted) ? "consume" : "pass";
+  const steerOneBotMidTurn = (opts: {
+    conversationKey: string;
+    route: { chatType: "private" | "group"; userId?: string; groupId?: string };
+    senderId: string;
+    text: string;
+    messageId?: string;
+    tag?: string;
+  }): boolean => {
+    const idKey = oneBotSteerIdentityKey({
+      conversationKey: opts.conversationKey,
+      messageId: opts.messageId,
+      text: opts.text,
     });
+    if (onebotCtrl.wasSteered(idKey)) return true;
+    if (activeBusyPlatform !== "onebot" || !config.onebot.steer) return false;
+    try {
+      const content = formatOneBotSteerPrompt(opts.text, {
+        tag: opts.tag,
+        route: opts.route,
+        senderId: opts.senderId,
+      });
+      pi.sendUserMessage(content, { deliverAs: "steer" });
+      onebotCtrl.noteSteered(idKey);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
-  const syncTelegramFetch = (): void => {
-    telegramBubbles.configure(config.telegram);
-    if (config.enabled && anyTelegramFeatureEnabled(config.telegram)) {
-      telegramBubbles.install();
-      syncMidTurnHandler();
-      syncUpdateHandler();
+  const syncTelegramTransport = (): void => {
+    telegramCtrl.configure(config.telegram);
+    unregisterTgUpdateHandler?.();
+    unregisterTgUpdateHandler = undefined;
+
+    if (config.enabled && anyPlatformFeatureEnabled(config.telegram)) {
+      telegramCtrl.install();
+      if (config.telegram.steer) {
+        telegramCtrl.setMidTurnHandler((msg) => steerTelegramMidTurn(msg));
+        unregisterTgUpdateHandler = registerLlblabUpdateHandler((update) => {
+          if (activeBusyPlatform !== "telegram" || !config.enabled || !config.telegram.steer) {
+            return "pass";
+          }
+          const extracted = extractPrivateUserText(update);
+          if (!extracted) return "pass";
+          const activeChat = telegramCtrl.getActiveChatId();
+          if (activeChat === undefined || extracted.chatId !== activeChat) return "pass";
+          if (telegramMessageHasMedia(extracted.message)) return "pass";
+          if (extracted.text.toLowerCase() === "stop" || extracted.text.startsWith("/")) {
+            return "pass";
+          }
+
+          const idKey = steerIdentityKey(extracted);
+          if (telegramCtrl.wasSteered(idKey)) return "consume";
+          return steerTelegramMidTurn(extracted) ? "consume" : "pass";
+        });
+      } else {
+        telegramCtrl.setMidTurnHandler(undefined);
+      }
     } else {
-      telegramBubbles.setMidTurnHandler(undefined);
-      unregisterUpdateHandler?.();
-      unregisterUpdateHandler = undefined;
-      telegramBubbles.uninstall();
+      telegramCtrl.setMidTurnHandler(undefined);
+      telegramCtrl.uninstall();
     }
+  };
+
+  const syncOneBotTransport = (): void => {
+    onebotCtrl.configure(config.onebot);
+    unregisterObEventHandler?.();
+    unregisterObEventHandler = undefined;
+
+    if (config.enabled && anyPlatformFeatureEnabled(config.onebot)) {
+      onebotCtrl.install();
+      if (config.onebot.steer) {
+        onebotCtrl.setMidTurnHandler((msg) => steerOneBotMidTurn(msg));
+        unregisterObEventHandler = registerOneBotEventHandler((event) => {
+          if (activeBusyPlatform !== "onebot" || !config.enabled || !config.onebot.steer) {
+            return "pass";
+          }
+          const extracted = extractOneBotInboundMessage(event);
+          if (!extracted) return "pass";
+          const active = onebotCtrl.getActiveTarget();
+          if (!canSteerOneBotMidTurn(extracted, active, config.onebot)) return "pass";
+
+          const idKey = oneBotSteerIdentityKey({
+            conversationKey: extracted.conversationKey,
+            messageId: extracted.messageId,
+            text: extracted.text,
+          });
+          if (onebotCtrl.wasSteered(idKey)) return "consume";
+          return steerOneBotMidTurn({
+            conversationKey: extracted.conversationKey,
+            route: extracted.route,
+            senderId: extracted.senderId,
+            text: extracted.text,
+            messageId: extracted.messageId,
+            tag: active?.tag,
+          })
+            ? "consume"
+            : "pass";
+        });
+      } else {
+        onebotCtrl.setMidTurnHandler(undefined);
+      }
+    } else {
+      onebotCtrl.setMidTurnHandler(undefined);
+      onebotCtrl.uninstall();
+    }
+  };
+
+  const disarmAll = (): void => {
+    for (const id of PLATFORM_IDS) controllers[id].disarm();
+  };
+
+  const endAllTurns = (): void => {
+    activeBusyPlatform = undefined;
+    for (const id of PLATFORM_IDS) controllers[id].endTurn();
   };
 
   const refreshRuntime = (): void => {
@@ -217,7 +349,8 @@ export default function pokeStyleExtension(
     } else {
       pi.registerMarkdownTransformer((md) => md, { messageTypes: ["assistant"] });
     }
-    syncTelegramFetch();
+    syncTelegramTransport();
+    syncOneBotTransport();
   };
 
   const switchPersona = async (rawTarget: string, ctx: ExtensionContext): Promise<void> => {
@@ -243,30 +376,35 @@ export default function pokeStyleExtension(
     ctx.ui.notify(`persona switched to ${found.displayName} (${found.id}, ${found.source})`, "info");
   };
 
+  onebotCtrl.install();
+
   pi.on("session_start", async (_event, ctx) => {
     config = await loadConfig();
     previousIssues = [];
     lastUserFeatures = undefined;
-    lastTurnWasTelegram = false;
-    telegramTurnBusy = false;
+    lastTurnPlatform = undefined;
+    activeBusyPlatform = undefined;
     sessionTimeZone = undefined;
-    telegramBubbles.disarm();
+    disarmAll();
     refreshRuntime();
     setStatus(ctx, formatActiveStatus(config));
   });
 
   pi.on("session_shutdown", async () => {
-    telegramTurnBusy = false;
-    unregisterUpdateHandler?.();
-    unregisterUpdateHandler = undefined;
-    telegramBubbles.disarm();
-    telegramBubbles.endTurn();
-    telegramBubbles.uninstall();
+    activeBusyPlatform = undefined;
+    unregisterObEventHandler?.();
+    unregisterObEventHandler = undefined;
+    unregisterTgUpdateHandler?.();
+    unregisterTgUpdateHandler = undefined;
+    disarmAll();
+    endAllTurns();
+    onebotCtrl.uninstall();
+    telegramCtrl.uninstall();
   });
 
   pi.registerCommand("poke", {
     description:
-      "Poke-style tone & persona: /poke on|off|status|bubbles|tui|telegram|persona [list|<name>|none]",
+      "Poke-style tone & persona: /poke on|off|status|bubbles|tui|telegram|onebot|persona [list|<name>|none]",
     handler: async (args, ctx) => {
       const trimmed = (args ?? "").trim();
       const parts = trimmed ? trimmed.split(/\s+/) : [];
@@ -281,12 +419,19 @@ export default function pokeStyleExtension(
             ? resolved.id
             : `${config.persona} (missing)`;
         const tg = config.telegram;
+        const ob = config.onebot;
+        const usersLabel = ob.allowedUsers.length > 0 ? ob.allowedUsers.length : "all";
+        const groupsLabel = ob.allowedGroups.length > 0 ? ob.allowedGroups.length : "all";
         ctx.ui.notify(
           `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; tui bubbles: ${
             config.terminalBubbles ? "on" : "off"
           }; telegram (bubbles=${tg.bubbles ? "on" : "off"}, steer=${tg.steer ? "on" : "off"}, ack=${
             tg.slowAck ? "on" : "off"
-          }, punct=${tg.normalizePunctuation ? "on" : "off"}); pending lint issues: ${
+          }, punct=${tg.normalizePunctuation ? "on" : "off"}); onebot (bubbles=${
+            ob.bubbles ? "on" : "off"
+          }, steer=${ob.steer ? "on" : "off"}, ack=${ob.slowAck ? "on" : "off"}, punct=${
+            ob.normalizePunctuation ? "on" : "off"
+          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); pending lint issues: ${
             previousIssues.length
           }`,
           "info",
@@ -305,10 +450,9 @@ export default function pokeStyleExtension(
 
       if (cmd === "off") {
         config.enabled = false;
-        telegramTurnBusy = false;
-        telegramBubbles.endTurn();
+        endAllTurns();
         await saveConfig(config);
-        telegramBubbles.disarm();
+        disarmAll();
         refreshRuntime();
         setStatus(ctx, "poke off");
         ctx.ui.notify("poke-style disabled", "info");
@@ -320,18 +464,20 @@ export default function pokeStyleExtension(
         if (!sub || sub === "on") {
           config.terminalBubbles = true;
           config.telegram.bubbles = true;
+          config.onebot.bubbles = true;
           await saveConfig(config);
           refreshRuntime();
-          ctx.ui.notify("bubbles on (terminal + telegram)", "info");
+          ctx.ui.notify("bubbles on (terminal + telegram + onebot)", "info");
           return;
         }
         if (sub === "off") {
           config.terminalBubbles = false;
           config.telegram.bubbles = false;
+          config.onebot.bubbles = false;
           await saveConfig(config);
-          telegramBubbles.disarm();
+          disarmAll();
           refreshRuntime();
-          ctx.ui.notify("bubbles off (terminal + telegram)", "info");
+          ctx.ui.notify("bubbles off (terminal + telegram + onebot)", "info");
           return;
         }
       }
@@ -360,16 +506,16 @@ export default function pokeStyleExtension(
             normalizePunctuation: on,
           };
           if (!on) {
-            telegramTurnBusy = false;
-            telegramBubbles.endTurn();
-            telegramBubbles.disarm();
+            if (activeBusyPlatform === "telegram") activeBusyPlatform = undefined;
+            telegramCtrl.endTurn();
+            telegramCtrl.disarm();
           }
           await saveConfig(config);
           refreshRuntime();
           ctx.ui.notify(`telegram features ${on ? "on" : "off"}`, "info");
           return;
         }
-        const keyMap: Record<string, keyof TelegramFeatureConfig> = {
+        const keyMap: Record<string, keyof PlatformFeatureConfig> = {
           bubbles: "bubbles",
           steer: "steer",
           ack: "slowAck",
@@ -379,10 +525,83 @@ export default function pokeStyleExtension(
         if (targetKey && (!val || val === "on" || val === "off")) {
           const on = val ? val === "on" : !config.telegram[targetKey];
           config.telegram[targetKey] = on;
-          if (targetKey === "bubbles" && !on) telegramBubbles.disarm();
+          if (targetKey === "bubbles" && !on) telegramCtrl.disarm();
           await saveConfig(config);
           refreshRuntime();
           ctx.ui.notify(`telegram.${feature} ${on ? "on" : "off"}`, "info");
+          return;
+        }
+      }
+
+      if (cmd === "onebot") {
+        const rawTokens = rest ? rest.split(/\s+/) : [];
+        const feature = (rawTokens[0] ?? "").toLowerCase();
+        const subRest = rawTokens.slice(1).join(" ").trim();
+        const val = (rawTokens[1] ?? "").toLowerCase();
+
+        if (feature === "on" || feature === "off") {
+          const on = feature === "on";
+          config.onebot = {
+            ...config.onebot,
+            bubbles: on,
+            steer: on,
+            slowAck: on,
+            normalizePunctuation: on,
+          };
+          if (!on) {
+            if (activeBusyPlatform === "onebot") activeBusyPlatform = undefined;
+            onebotCtrl.endTurn();
+            onebotCtrl.disarm();
+          }
+          await saveConfig(config);
+          refreshRuntime();
+          ctx.ui.notify(`onebot features ${on ? "on" : "off"}`, "info");
+          return;
+        }
+
+        if (feature === "allow-user" || feature === "allow-users") {
+          const updated = mutateWhitelist(config.onebot.allowedUsers, subRest);
+          if (updated) {
+            config.onebot.allowedUsers = updated.next;
+            await saveConfig(config);
+            refreshRuntime();
+            ctx.ui.notify(`onebot.allowedUsers: ${updated.summary}`, "info");
+            return;
+          }
+        }
+
+        if (feature === "allow-group" || feature === "allow-groups") {
+          const updated = mutateWhitelist(config.onebot.allowedGroups, subRest);
+          if (updated) {
+            config.onebot.allowedGroups = updated.next;
+            await saveConfig(config);
+            refreshRuntime();
+            ctx.ui.notify(`onebot.allowedGroups: ${updated.summary}`, "info");
+            return;
+          }
+        }
+
+        const keyMap: Record<
+          string,
+          keyof Pick<
+            OneBotFeatureConfig,
+            "bubbles" | "steer" | "slowAck" | "normalizePunctuation" | "groupRequireAt"
+          >
+        > = {
+          bubbles: "bubbles",
+          steer: "steer",
+          ack: "slowAck",
+          punct: "normalizePunctuation",
+          at: "groupRequireAt",
+        };
+        const targetKey = keyMap[feature];
+        if (targetKey && (!val || val === "on" || val === "off")) {
+          const on = val ? val === "on" : !config.onebot[targetKey];
+          config.onebot[targetKey] = on;
+          if (targetKey === "bubbles" && !on) onebotCtrl.disarm();
+          await saveConfig(config);
+          refreshRuntime();
+          ctx.ui.notify(`onebot.${feature} ${on ? "on" : "off"}`, "info");
           return;
         }
       }
@@ -402,7 +621,7 @@ export default function pokeStyleExtension(
       }
 
       ctx.ui.notify(
-        "usage: /poke on|off|status|bubbles [on|off]|tui [on|off]|telegram [on|off|bubbles|steer|ack|punct] [on|off]|persona [list|<name>|none]|use <name>",
+        "usage: /poke on|off|status|bubbles [on|off]|tui [on|off]|telegram [on|off|bubbles|steer|ack|punct] [on|off]|onebot [on|off|bubbles|steer|ack|punct|at|allow-user|allow-group] ...|persona [list|<name>|none]|use <name>",
         "warning",
       );
     },
@@ -413,8 +632,8 @@ export default function pokeStyleExtension(
     if (!options) return;
 
     if (!config.enabled) {
-      telegramTurnBusy = false;
-      telegramBubbles.beginOtherTurn();
+      activeBusyPlatform = undefined;
+      for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
       if (options.sections) delete options.sections[POKE_SECTION];
       if (options.forceSystemPrompt && options.forceSystemPrompt.includes(POKE_OPEN)) {
         return { systemPrompt: stripPokeSection(options.forceSystemPrompt) };
@@ -427,15 +646,18 @@ export default function pokeStyleExtension(
         ? (event as { prompt: string }).prompt
         : undefined;
     lastUserFeatures = featuresFromPrompt(prompt);
-    lastTurnWasTelegram = isTelegramPrompt(prompt);
-    telegramBubbles.disarm();
+    lastTurnPlatform = detectChatPlatform(prompt);
+    disarmAll();
 
-    if (lastTurnWasTelegram && anyTelegramFeatureEnabled(config.telegram)) {
-      telegramTurnBusy = true;
-      telegramBubbles.beginTelegramTurn(prompt);
+    if (lastTurnPlatform && anyPlatformFeatureEnabled(config[lastTurnPlatform])) {
+      activeBusyPlatform = lastTurnPlatform;
+      for (const id of PLATFORM_IDS) {
+        if (id === lastTurnPlatform) controllers[id].beginTurn(prompt);
+        else controllers[id].beginOtherTurn();
+      }
     } else {
-      telegramTurnBusy = false;
-      telegramBubbles.beginOtherTurn();
+      activeBusyPlatform = undefined;
+      for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
     }
 
     const timeCtx = formatLocalTimeContext({
@@ -444,11 +666,14 @@ export default function pokeStyleExtension(
     });
     sessionTimeZone = timeCtx.timeZone;
 
+    const deliveryPlatform: ChatPlatformId | null =
+      lastTurnPlatform && config[lastTurnPlatform].bubbles ? lastTurnPlatform : null;
+
     const section = buildStyleSection({
       persona: config.persona,
       features: lastUserFeatures,
       previousIssues,
-      telegram: lastTurnWasTelegram && config.telegram.bubbles,
+      platform: deliveryPlatform,
       localTime: timeCtx.line,
     });
 
@@ -464,17 +689,17 @@ export default function pokeStyleExtension(
   });
 
   pi.on("tool_execution_start", async () => {
-    if (!config.enabled || !config.telegram.slowAck || !lastTurnWasTelegram) return;
-    telegramBubbles.noteToolStart();
+    if (!config.enabled || !lastTurnPlatform) return;
+    if (!config[lastTurnPlatform].slowAck) return;
+    controllers[lastTurnPlatform].noteToolStart();
   });
 
   pi.on("agent_end", async () => {
-    telegramTurnBusy = false;
+    activeBusyPlatform = undefined;
   });
 
   pi.on("agent_settled", async () => {
-    telegramTurnBusy = false;
-    telegramBubbles.endTurn();
+    endAllTurns();
   });
 
   pi.on("message_end", async (event, ctx) => {
@@ -487,9 +712,8 @@ export default function pokeStyleExtension(
     };
     if (message.role !== "assistant") return;
     if (message.stopReason === "error" || message.stopReason === "aborted") {
-      telegramTurnBusy = false;
-      telegramBubbles.disarm();
-      telegramBubbles.endTurn();
+      disarmAll();
+      endAllTurns();
       return;
     }
 
@@ -511,12 +735,15 @@ export default function pokeStyleExtension(
       setStatus(ctx, formatActiveStatus(config));
     }
 
-    if (config.telegram.bubbles && lastTurnWasTelegram && telegramBubbles.installed) {
-      telegramBubbles.arm(text);
-    } else {
-      telegramBubbles.disarm();
+    if (lastTurnPlatform && config[lastTurnPlatform].bubbles) {
+      const ctrl = controllers[lastTurnPlatform];
+      if (ctrl.installed) {
+        ctrl.arm(text);
+        return undefined;
+      }
     }
 
+    disarmAll();
     return undefined;
   });
 }

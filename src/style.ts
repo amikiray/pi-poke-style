@@ -2,6 +2,18 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { analyzeUserStyle, formatStyleHints, type UserStyleFeatures } from "./analyze.ts";
+import {
+  detectChatPlatform,
+  extractPromptTime,
+  isOneBotPrompt,
+  isTelegramPrompt,
+  parseOneBotEnvelopeRoute,
+  stripChatEnvelope,
+  stripOneBotEnvelope,
+  stripTelegramEnvelope,
+  type OneBotEnvelopeRouteHint,
+  type ParsedPromptTime,
+} from "./envelope.ts";
 import { formatLintFeedback, type LintIssue } from "./lint.ts";
 import {
   formatPersonaBlock,
@@ -9,17 +21,10 @@ import {
   type Persona,
   type PersonaLookupOptions,
 } from "./personas.ts";
+import type { ChatPlatformId } from "./platforms/types.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
-
-const TELEGRAM_HEADER_RE = /^\[telegram(?:\|[^\]]*)?\]/i;
-const TELEGRAM_FOLDED_CURRENT_MARKER = "\n\nCurrent Telegram message:";
-const TELEGRAM_TRAILER_BLOCK_RE =
-  /(?:^|\n\n)\[(?:attachments|outputs|reply|forward|voice|time|guest)(?:\|[^\]]*)?\](?=[\s\n]|$)/i;
-const TELEGRAM_REPLY_TRAILER_RE = /^(?:\n\n)?\[reply(?:\]|\|)/i;
-const TELEGRAM_TIME_BLOCK_RE =
-  /(?:^|\n\n)\[time\]\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2})(?::\d{2})?\s+([A-Za-z0-9_./+-]+)[ \t]*(?=\n\n|$)/i;
 
 let cachedGuide: { path: string; mtimeMs: number; size: number; content: string } | null = null;
 
@@ -51,57 +56,25 @@ export function loadStyleGuide(): string {
   return readPackageFileCached("poke-style.md");
 }
 
-export interface ParsedTelegramTime {
-  date: string;
-  hour: number;
-  minute: number;
-  timeZone: string;
-}
-
-export function isTelegramPrompt(prompt: string | undefined): boolean {
-  return !!prompt && TELEGRAM_HEADER_RE.test(prompt.trimStart());
-}
-
-export function stripTelegramEnvelope(prompt: string | undefined): string {
-  if (!prompt) return "";
-  const normalized = prompt.replace(/\r\n/g, "\n");
-  const trimmedStart = normalized.trimStart();
-  if (!TELEGRAM_HEADER_RE.test(trimmedStart)) {
-    return normalized.trim();
-  }
-  let body = trimmedStart.replace(/^\[telegram(?:\|[^\]]*)?\][ \t]*/i, "");
-  const foldedIdx = body.lastIndexOf(TELEGRAM_FOLDED_CURRENT_MARKER);
-  if (foldedIdx !== -1) {
-    body = body.slice(foldedIdx + TELEGRAM_FOLDED_CURRENT_MARKER.length);
-    if (body.startsWith("\n")) body = body.slice(1);
-  }
-  const trailerMatch = TELEGRAM_TRAILER_BLOCK_RE.exec(body);
-  if (trailerMatch) {
-    const head = body.slice(0, trailerMatch.index).trim();
-    const tail = body.slice(trailerMatch.index);
-    if (head === "_" && TELEGRAM_REPLY_TRAILER_RE.test(tail)) {
-      return "";
-    }
-    return head;
-  }
-  return body.trim();
-}
+export type ParsedTelegramTime = ParsedPromptTime;
 
 export function extractTelegramTime(prompt: string | undefined): ParsedTelegramTime | undefined {
-  if (!prompt || !isTelegramPrompt(prompt)) return undefined;
-  const normalized = prompt.replace(/\r\n/g, "\n");
-  const m = TELEGRAM_TIME_BLOCK_RE.exec(normalized);
-  if (!m) return undefined;
-  const hour = Number(m[2]);
-  const minute = Number(m[3]);
-  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return undefined;
-  return {
-    date: m[1]!,
-    hour,
-    minute,
-    timeZone: m[4]!,
-  };
+  if (!isTelegramPrompt(prompt)) return undefined;
+  return extractPromptTime(prompt);
 }
+
+export {
+  detectChatPlatform,
+  extractPromptTime,
+  isOneBotPrompt,
+  isTelegramPrompt,
+  parseOneBotEnvelopeRoute,
+  stripChatEnvelope,
+  stripOneBotEnvelope,
+  stripTelegramEnvelope,
+  type OneBotEnvelopeRouteHint,
+  type ParsedPromptTime,
+};
 
 function timeOfDayBucket(hour: number, minute: number): string {
   if (hour >= 22 || hour < 4) return "late night / 深夜";
@@ -125,7 +98,7 @@ export function formatLocalTimeContext(opts: {
   now?: Date;
   timeZone?: string;
 } = {}): { line: string; timeZone: string } {
-  const fromPrompt = extractTelegramTime(opts.prompt);
+  const fromPrompt = extractPromptTime(opts.prompt);
   if (fromPrompt) {
     const hh = String(fromPrompt.hour).padStart(2, "0");
     const mm = String(fromPrompt.minute).padStart(2, "0");
@@ -182,11 +155,32 @@ export function formatLocalTimeContext(opts: {
   };
 }
 
+function platformDeliveryNotes(platform: ChatPlatformId): string {
+  if (platform === "telegram") {
+    return [
+      "",
+      "Telegram delivery notes:",
+      "- Plain assistant text is delivered straight to the active Telegram chat automatically; for normal conversation or Q&A, reply directly without reading `telegram-bridge` or other Telegram Skills first. Load a Telegram Skill only when the turn actually needs files/media (`telegram_attach`), inline buttons, threads, channels, or visual/control surfaces.",
+      "- Separate short conversational thoughts with a blank line; each blank-line block becomes its own message bubble (1 brief bubble for a greeting, or 2–3 crisp one-sentence bubbles of ~5–25 Chinese chars for casual banter).",
+      "- Keep fenced code blocks and tight lists in one block (no blank line inside them that would split the fence).",
+    ].join("\n");
+  }
+
+  return [
+    "",
+    "OneBot delivery notes:",
+    "- Plain assistant text is delivered straight to the active OneBot private or group chat automatically; for normal conversation or Q&A, reply directly without reading bridge Skills first. Load an OneBot Skill only when the turn actually needs images, files, voice, or group management actions.",
+    "- Separate short conversational thoughts with a blank line; each blank-line block becomes its own message bubble (1 brief bubble for a greeting, or 2–3 crisp one-sentence bubbles of ~5–25 Chinese chars for casual banter).",
+    "- Keep fenced code blocks and tight lists in one block, and avoid raw Markdown headings or bold asterisks in casual chat since OneBot clients display them literally.",
+  ].join("\n");
+}
+
 export function buildStyleSection(opts: {
   persona?: string | Persona | null;
   personaLookup?: PersonaLookupOptions;
   features?: UserStyleFeatures;
   previousIssues?: LintIssue[];
+  platform?: ChatPlatformId | null;
   telegram?: boolean;
   localTime?: string;
 }): string {
@@ -225,16 +219,11 @@ export function buildStyleSection(opts: {
     parts.push("\n" + formatLintFeedback(opts.previousIssues));
   }
 
-  if (opts.telegram) {
-    parts.push(
-      [
-        "",
-        "Telegram delivery notes:",
-        "- Plain assistant text is delivered straight to the active Telegram chat automatically; for normal conversation or Q&A, reply directly without reading `telegram-bridge` or other Telegram Skills first. Load a Telegram Skill only when the turn actually needs files/media (`telegram_attach`), inline buttons, threads, channels, or visual/control surfaces.",
-        "- Separate short conversational thoughts with a blank line; each blank-line block becomes its own message bubble (1 brief bubble for a greeting, or 2–3 crisp one-sentence bubbles of ~5–25 Chinese chars for casual banter).",
-        "- Keep fenced code blocks and tight lists in one block (no blank line inside them that would split the fence).",
-      ].join("\n"),
-    );
+  const effectivePlatform: ChatPlatformId | null =
+    opts.platform !== undefined ? opts.platform : opts.telegram ? "telegram" : null;
+
+  if (effectivePlatform) {
+    parts.push(platformDeliveryNotes(effectivePlatform));
   }
 
   return parts.join("\n").trim();
@@ -242,7 +231,7 @@ export function buildStyleSection(opts: {
 
 export function featuresFromPrompt(prompt: string | undefined): UserStyleFeatures | undefined {
   if (!prompt) return undefined;
-  const cleaned = stripTelegramEnvelope(prompt);
+  const cleaned = stripChatEnvelope(prompt);
   if (!cleaned) return undefined;
   return analyzeUserStyle(cleaned);
 }

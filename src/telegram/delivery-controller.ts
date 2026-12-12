@@ -5,6 +5,7 @@ import {
   PLAIN_PUSH_CAPABILITIES,
   type EnhancedMessageSink,
 } from "../delivery-core.ts";
+import type { PlatformTransportController } from "../platforms/types.ts";
 import {
   normalizeTelegramBody,
   stripTrailingChatPeriod,
@@ -65,21 +66,12 @@ export interface TelegramRuntimeFeatures {
   normalizePunctuation: boolean;
 }
 
-export interface TelegramBubbleController {
-  arm(text: string): void;
-  disarm(): void;
-  install(): void;
-  uninstall(): void;
-  readonly installed: boolean;
+export interface TelegramBubbleController extends PlatformTransportController {
+  readonly platform: "telegram";
   configure(features: Partial<TelegramRuntimeFeatures>): void;
   beginTelegramTurn(promptHint?: string): void;
-  beginOtherTurn(): void;
-  noteToolStart(): void;
-  endTurn(): void;
   getActiveChatId(): number | undefined;
   setMidTurnHandler(handler: MidTurnTelegramHandler | undefined): void;
-  noteSteered(key: string): void;
-  wasSteered(key: string): boolean;
 }
 
 interface PreviewState {
@@ -1302,6 +1294,7 @@ export function createTelegramBubbleFetch(options?: {
   };
 
   return {
+    platform: "telegram",
     arm(text: string) {
       if (!features.bubbles) {
         armed = undefined;
@@ -1345,6 +1338,9 @@ export function createTelegramBubbleFetch(options?: {
     },
     wasSteered(key: string) {
       return wasSteeredKey(key);
+    },
+    beginTurn(promptHint?: string) {
+      ackTracker.beginTelegramTurn(promptHint);
     },
     beginTelegramTurn(promptHint?: string) {
       ackTracker.beginTelegramTurn(promptHint);
