@@ -18,6 +18,8 @@
 >
 > 0.1.9 Telegram 草稿模式：用户消息一到就显示「Thinking…」占位气泡（空白草稿），生成过程中草稿保持这个占位而不逐字显示；每发出一个气泡后，下一个气泡之前再显示一次占位，模拟人工输入前的停顿；回复全部发完后，原版 pi-telegram 用来清空草稿的空白草稿会被丢弃，最后不再留下占位气泡。
 
+> 0.1.15：从根本上接住 llblab 默认的 rich 投递。`sendRichMessage` / `sendRichMessageDraft` 与 `sendMessage` 一样被拦截：取出 markdown，按武装回复拆成气泡，经共用 `deliverBubbles()` 发出，每条前停 450 ms；气泡本身仍用 `sendRichMessage`，保留用户本会看到的格式。rich 出站也计入慢轮次可见回复并锁定当前 chat。`agent_end` 只清 busy（避免空闲 steer 开出无投递上下文的新轮次），`endTurn` 推迟到 `agent_settled`，以免出站窗口丢掉 active chat。未改渲染配置，也未改任一桥源码。
+
 > 0.1.14：深度 review 修复。中途插话只有在成功 `steer` 之后才 `consume`/neuter，避免“吃掉消息却没交给模型”；`agent_end` 即清除 busy，防止空闲时 steer 开出没有 Telegram 投递上下文的新轮次；编辑消息不再插话；若 getUpdates 绕过 fetch，则从出站 typing/`sendMessage` 锁定当前 chat。`deliverBubbles()` 真正驱动 Telegram 的多气泡发送（草稿揭示仍为可选增强）。未改任一桥源码。
 
 > 0.1.13 起：聊天投递改成**平台无关核心**（`delivery-core.ts`：分气泡、每条前停 450 ms、慢查询短应答）+ **Telegram 适配器**（`platforms/telegram.ts` + `telegram-bubbles-fetch.ts`）。基线是「简单 HTTP 推一条发一条」——不依赖正在输入，也不依赖草稿；Telegram 的草稿逐字显示只是可选增强。兼容主流桥 [@llblab/pi-telegram](https://github.com/llblab/pi-telegram)，并保留对 badlogic/pi-telegram 的 fetch 包装。进行中的同聊天纯文本经 Pi `deliverAs: "steer"` 插入当前对话（**不添加任何 reaction/emoji**）；getUpdates 里标成 bot 消息，或在 llblab update handler 里 `consume`，避免进默认队列重复回答。llblab 官方 Steer 车道仍只由用户 🔥 或菜单选择；扩展侧没有把新消息直接标成 Steer 的公开 API。应答 `sendMessage` 有超时。

@@ -311,13 +311,16 @@ export default function pokeStyleExtension(pi: ExtensionAPI): void {
 
   pi.on("agent_end", async () => {
     // Streaming has ended: further "steer" would start a new run without the
-    // bridge's delivery context. Clear busy before agent_settled so mid-turn
-    // updates fall through to llblab's normal queue instead of being consumed.
+    // bridge's delivery context. Clear busy so mid-turn updates fall through to
+    // llblab's normal queue instead of being consumed — but keep the ack/active
+    // chat latch until agent_settled so outbound rich/plain delivery in the send
+    // window can still noteVisible and latchActiveChat.
     telegramTurnBusy = false;
-    telegramBubbles.endTurn();
   });
 
   // llblab starts the next default-lane item from agent_settled once Pi is idle.
+  // Outbound sendRichMessage / sendMessage usually lands before this; clearing
+  // the turn here (not at agent_end) preserves active chat during delivery.
   pi.on("agent_settled", async () => {
     telegramTurnBusy = false;
     telegramBubbles.endTurn();
