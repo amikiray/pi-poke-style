@@ -23,6 +23,38 @@ describe("lintReply", () => {
     assert.ok(lintReply("抱歉造成了困扰").some((i) => i.code === "bot_zh_help"));
   });
 
+  it("flags deferential 您, literary em-dashes ——, corner quotes 「」, written prose, and leaked Administrator title", () => {
+    const ninIssues = lintReply("您想吃清淡点的，还是来点热乎的重口味？", {
+      userText: "今天中午吃什么",
+    });
+    assert.ok(ninIssues.some((i) => i.code === "formal_nin"));
+
+    const mirroredNin = lintReply("您看下这个配置对不对", {
+      userText: "您好，麻烦看下配置",
+    });
+    assert.ok(!mirroredNin.some((i) => i.code === "formal_nin"));
+
+    const dashIssues = lintReply("这会儿去应该还能赶上一碗热汤面——街口那家。", {
+      userText: "今天中午吃什么",
+    });
+    assert.ok(dashIssues.some((i) => i.code === "literary_dash"));
+
+    const cornerIssues = lintReply("快十二点了，这个点答案是「泡面」", {
+      userText: "今天晚上吃什么",
+    });
+    assert.ok(cornerIssues.some((i) => i.code === "corner_quotes"));
+
+    const writtenIssues = lintReply("不过以上建议现在都不太用得上，你这会儿能翻的只有冰箱", {
+      userText: "今天中午吃什么",
+    });
+    assert.ok(writtenIssues.some((i) => i.code === "written_prose"));
+
+    const adminLeak = lintReply("你好啊\n\n这么晚还没睡，Administrator？", {
+      userText: "你好",
+    });
+    assert.ok(adminLeak.some((i) => i.code === "mixed_en_title"));
+  });
+
   it("flags emoji when user had none", () => {
     const issues = lintReply("搞定 ✨", { userHadEmoji: false });
     assert.ok(issues.some((i) => i.code === "emoji_first"));
@@ -36,14 +68,40 @@ describe("lintReply", () => {
     assert.ok(repeat.some((i) => i.code === "emoji_repeat"));
   });
 
-  it("flags length mismatch on short user messages", () => {
-    const long = "x".repeat(200);
-    const issues = lintReply(long, { userIsShort: true, userLength: 2 });
-    assert.ok(issues.some((i) => i.code === "length_mismatch"));
+  it("flags length mismatch, semicolons, and bloated bubbles on short chats while allowing punchy roasts", () => {
+    const longEn = "x".repeat(200);
+    assert.ok(
+      lintReply(longEn, { userIsShort: true, userLength: 2 }).some(
+        (i) => i.code === "length_mismatch",
+      ),
+    );
+
+    const punchyRoast =
+      "国家二级保护动物你也敢红烧\n\n而且那玩意儿一嘴巴鱼腥味，全是骨头，鹈鹕看了都想夹你的头\n\n换个阳间点的宵夜吧，红烧肉或者黄焖鸡不香吗";
+    assert.equal(
+      lintReply(punchyRoast, {
+        userIsShort: true,
+        userLength: 7,
+        userText: "我想吃红烧鹈鹕",
+      }).length,
+      0,
+    );
+
+    const gourmetBloat =
+      "要吃的话：煲仔饭点腊味排骨那款，锅巴那层焦饭才是重点；再来碗车仔面，牛腩加溏心蛋，汤先喝一口";
+    const gourmetCodes = lintReply(gourmetBloat, {
+      userIsShort: true,
+      userLength: 7,
+      userText: "今天中午吃什么",
+    }).map((i) => i.code);
+    assert.ok(gourmetCodes.includes("casual_semicolon"));
+    assert.ok(gourmetCodes.includes("bubble_too_long"));
   });
 
-  it("ignores banned phrases inside code fences", () => {
-    const issues = lintReply("here\n```\nHow can I help you? No problem at all!\n```\n");
+  it("ignores banned phrases and dashes inside code fences", () => {
+    const issues = lintReply(
+      "here\n```\nHow can I help you? No problem at all! —— 您 「泡面」 Administrator 以上建议\n```\n",
+    );
     assert.equal(issues.length, 0);
   });
 

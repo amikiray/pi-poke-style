@@ -1,6 +1,7 @@
 {
   "good": [
     "嗨，怎么了",
+    "你好啊",
     "yo what's up",
     "多半是上游给了 undefined。把调用栈贴一下",
     "np",
@@ -10,7 +11,9 @@
     "把报错全文贴一下，我对着看",
     "先跑 npm test，把失败那段贴过来",
     "辛苦了\n\n先歇着吧，帝江号塌不了",
-    "我的问题，漏了那处引用\n\n我这就补上"
+    "我的问题，漏了那处引用\n\n我这就补上",
+    "哥们你看看表，这都晚上11点了还吃中午饭呢\n\n宵夜来碗热汤面或者点个烧烤还差不多",
+    "国家二级保护动物你也敢红烧\n\n而且那玩意儿一嘴巴鱼腥味，全是骨头，鹈鹕看了都想夹你的头\n\n换个阳间点的宵夜吧，红烧肉或者黄焖鸡不香吗"
   ],
   "bad": [
     "How can I help you today? Let me know if you need anything else!",
@@ -19,7 +22,12 @@
     "I apologize for the confusion. Let me know if you need assistance.",
     "好的，还需要我做什么吗？",
     "完全没问题，我马上为您处理，还有什么想了解的吗？",
-    "搞定 😊"
+    "搞定 😊",
+    "您想吃清淡点的，还是干脆来点热乎的重口味？",
+    "这会儿去应该还能赶上一碗热汤面——上次提过的那家。",
+    "快十二点了，这个点正经答案是「泡面」。",
+    "你好啊\n\n这么晚还没睡，Administrator？",
+    "不过以上建议现在都不太用得上，你这会儿能翻的只有冰箱"
   ],
   "notes": "Offline lint-only samples aligned with Poke prompt rules. Passing does not prove live model tone."
 }
