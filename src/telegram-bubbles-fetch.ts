@@ -49,6 +49,68 @@ import {
 
 const BOT_API_RE = /^https:\/\/api\.telegram\.org\/bot([^/]+)\/([A-Za-z0-9_]+)$/;
 
+/** Telegram Bot API native rich-message character limit (llblab uses this). */
+export const TELEGRAM_RICH_LIMIT = 32768;
+
+/**
+ * Plain text carried by a sendRichMessage / sendRichMessageDraft body.
+ * Prefers markdown (llblab's default assistant.rendering="rich" path), then html,
+ * then a shallow walk of rich blocks. Returns undefined when nothing extractable.
+ */
+export function extractRichMessageText(rich: unknown): string | undefined {
+  if (!rich || typeof rich !== "object") return undefined;
+  const r = rich as Record<string, unknown>;
+  if (typeof r.markdown === "string") return r.markdown;
+  if (typeof r.html === "string") return r.html;
+  if (Array.isArray(r.blocks)) {
+    const parts: string[] = [];
+    const walk = (node: unknown): void => {
+      if (node == null) return;
+      if (typeof node === "string") {
+        parts.push(node);
+        return;
+      }
+      if (Array.isArray(node)) {
+        for (const x of node) walk(x);
+        return;
+      }
+      if (typeof node !== "object") return;
+      const o = node as Record<string, unknown>;
+      if ("text" in o) walk(o.text);
+      if ("summary" in o) walk(o.summary);
+      if (Array.isArray(o.blocks)) walk(o.blocks);
+    };
+    walk(r.blocks);
+    const joined = parts.join("").trim();
+    return joined || undefined;
+  }
+  return undefined;
+}
+
+/** Body text for either plain sendMessage or rich sendRichMessage* calls. */
+export function telegramOutboundText(
+  method: string,
+  body: Record<string, unknown> | null,
+): string | undefined {
+  if (!body) return undefined;
+  if (
+    method === "sendMessage" ||
+    method === "sendMessageDraft" ||
+    method === "editMessageText"
+  ) {
+    if (typeof body.text === "string") return body.text;
+    if (method === "editMessageText" && body.rich_message) {
+      return extractRichMessageText(body.rich_message);
+    }
+    return undefined;
+  }
+  if (method === "sendRichMessage" || method === "sendRichMessageDraft") {
+    return extractRichMessageText(body.rich_message);
+  }
+  return undefined;
+}
+
+
 type FetchFn = typeof fetch;
 
 export interface MidTurnTelegramMessage {
@@ -297,6 +359,12 @@ export function createTelegramBubbleFetch(options?: {
     draftId: number;
     /** Set when one of our animation drafts failed: stop animating this chat. */
     animOff: boolean;
+    /**
+     * True once this chat has used sendRichMessage / sendRichMessageDraft
+     * (llblab assistant.rendering="rich"). Bubble sends and typing reveals then
+     * stay on the rich Bot API so formatting is preserved.
+     */
+    rich: boolean;
   }
   const draftChats = new Map<number, DraftChat>();
 
@@ -304,15 +372,20 @@ export function createTelegramBubbleFetch(options?: {
   const REVEAL_STEPS = 3;
   const REVEAL_STEP_MS = 110;
 
-  const draftChat = (token: string, chatId: number, draftId?: unknown): DraftChat => {
+  const draftChat = (token: string, chatId: number, draftId?: unknown, rich?: boolean): DraftChat => {
     let d = draftChats.get(chatId);
     if (!d) {
-      d = { token, draftId: 1, animOff: false };
+      d = { token, draftId: 1, animOff: false, rich: false };
       draftChats.set(chatId, d);
     }
     d.token = token;
     if (typeof draftId === "number" && Number.isInteger(draftId) && draftId !== 0) d.draftId = draftId;
+    if (rich) d.rich = true;
     return d;
+  };
+
+  const markRichChat = (token: string, chatId: number, draftId?: unknown): void => {
+    draftChat(token, chatId, draftId, true);
   };
 
   /** Send a non-empty draft for the animation. Returns false if it failed. */
@@ -321,10 +394,16 @@ export function createTelegramBubbleFetch(options?: {
     if (!text.trim() || /^(\.\.\.|…)$/.test(text.trim())) return true;
     const d = draftChat(token, chatId);
     try {
-      const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessageDraft`, {
+      const url = d.rich
+        ? `https://api.telegram.org/bot${token}/sendRichMessageDraft`
+        : `https://api.telegram.org/bot${token}/sendMessageDraft`;
+      const body = d.rich
+        ? { chat_id: chatId, draft_id: d.draftId || 1, rich_message: { markdown: text } }
+        : { chat_id: chatId, draft_id: d.draftId || 1, text };
+      const res = await baseFetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ chat_id: chatId, draft_id: d.draftId || 1, text }),
+        body: JSON.stringify(body),
       });
       const data = (await res.json()) as { ok?: boolean };
       return data.ok === true;
@@ -333,7 +412,6 @@ export function createTelegramBubbleFetch(options?: {
     }
   };
 
-  /** Growing prefixes of a bubble for the short typing reveal (code points, never empty). */
   const revealPrefixes = (text: string): string[] => {
     const chars = Array.from(text);
     if (chars.length <= 1) return [text];
@@ -370,17 +448,24 @@ export function createTelegramBubbleFetch(options?: {
   const isPrefixOf = (prefix: string[], all: string[]): boolean =>
     prefix.length <= all.length && prefix.every((b, i) => norm(b) === norm(all[i]!));
 
-  const sendOne = async (token: string, chatId: number, text: string): Promise<void> => {
-    const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const sendOne = async (token: string, chatId: number, text: string): Promise<void> => {
+    const rich = draftChats.get(chatId)?.rich === true;
+    const url = rich
+      ? `https://api.telegram.org/bot${token}/sendRichMessage`
+      : `https://api.telegram.org/bot${token}/sendMessage`;
+    const body = rich
+      ? { chat_id: chatId, rich_message: { markdown: text } }
+      : { chat_id: chatId, text };
+    const res = await baseFetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text }),
+      body: JSON.stringify(body),
     });
     const data = (await res.json()) as { ok?: boolean; description?: string };
-    if (!data.ok) throw new Error(data.description || "sendMessage failed");
+    if (!data.ok) throw new Error(data.description || (rich ? "sendRichMessage failed" : "sendMessage failed"));
   };
 
-  /** Handle one streaming draft update: commit finished bubbles, show only the tail. */
+/** Handle one streaming draft update: commit finished bubbles, show only the tail. */
   const handleDraft = async (
     token: string,
     chatId: number,
@@ -477,14 +562,8 @@ export function createTelegramBubbleFetch(options?: {
       noteVisible(chatId);
       await animateBeforeBubble(token, chatId, bubble);
       try {
-        const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, text: bubble }),
-        });
-        const data = (await res.json()) as { ok?: boolean; result?: unknown; description?: string };
-        if (!data.ok) throw new Error(data.description || "sendMessage failed");
-        if (!sentAny) firstResult = data.result;
+        await sendOne(token, chatId, bubble);
+        if (!sentAny) firstResult = { message_id: 0 };
         sentAny = true;
         if (armed) armed.bubblesSent++;
       } catch {
@@ -523,17 +602,24 @@ export function createTelegramBubbleFetch(options?: {
       async sendMessage(text: string) {
         if (ackSending) await awaitAckSettled();
         noteVisible(chatId);
-        const res = await baseFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        const rich = draftChats.get(chatId)?.rich === true;
+        const url = rich
+          ? `https://api.telegram.org/bot${token}/sendRichMessage`
+          : `https://api.telegram.org/bot${token}/sendMessage`;
+        const body = rich
+          ? { chat_id: chatId, rich_message: { markdown: text } }
+          : { chat_id: chatId, text };
+        const res = await baseFetch(url, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, text }),
+          body: JSON.stringify(body),
         });
         const data = (await res.json()) as {
           ok?: boolean;
           result?: { message_id?: number };
           description?: string;
         };
-        if (!data.ok) throw new Error(data.description || "sendMessage failed");
+        if (!data.ok) throw new Error(data.description || (rich ? "sendRichMessage failed" : "sendMessage failed"));
         if (sent === 0) {
           firstResult = data.result;
           if (data.result?.message_id !== undefined) {
@@ -995,9 +1081,19 @@ export function createTelegramBubbleFetch(options?: {
         (method === "sendChatAction" ||
           method === "sendMessage" ||
           method === "sendMessageDraft" ||
+          method === "sendRichMessage" ||
+          method === "sendRichMessageDraft" ||
           method === "editMessageText")
       ) {
         latchActiveChat(token, chatId);
+      }
+
+      // llblab rich path: remember so bubble delivery preserves markdown formatting.
+      if (
+        chatId !== undefined &&
+        (method === "sendRichMessage" || method === "sendRichMessageDraft")
+      ) {
+        markRichChat(token, chatId, body?.draft_id);
       }
 
       if (method === "getUpdates") {
@@ -1005,25 +1101,144 @@ export function createTelegramBubbleFetch(options?: {
         return await observeUpdates(token, body, res);
       }
 
-      // Visible reply text from pi-telegram (previews, bubbles, forwarded drafts)
+      // Visible reply text from pi-telegram (previews, bubbles, rich finals, drafts)
       // cancels a pending acknowledgement for that chat.
-      if (
-        chatId !== undefined &&
-        (method === "sendMessage" || method === "editMessageText") &&
-        typeof body?.text === "string" &&
-        body.text.trim()
-      ) {
-        noteVisible(chatId);
-        // Keep ordering: an acknowledgement already being sent lands before the reply.
-        if (ackSending) await awaitAckSettled();
+      {
+        const visibleText = telegramOutboundText(method, body);
+        if (
+          chatId !== undefined &&
+          (method === "sendMessage" ||
+            method === "editMessageText" ||
+            method === "sendRichMessage") &&
+          typeof visibleText === "string" &&
+          visibleText.trim()
+        ) {
+          noteVisible(chatId);
+          // Keep ordering: an acknowledgement already being sent lands before the reply.
+          if (ackSending) await awaitAckSettled();
+        }
       }
 
       // Draft streaming: commit finished paragraphs early and preview only the tail.
-      if (method === "sendMessageDraft" && body && chatId !== undefined && typeof body.text === "string") {
-        const prevChain = draftChains.get(chatId) ?? Promise.resolve();
-        const run = prevChain.catch(() => {}).then(() => handleDraft(token, chatId, body, init, input));
-        draftChains.set(chatId, run.then(() => undefined, () => undefined));
-        return await run;
+      // llblab rich mode uses sendRichMessageDraft with rich_message.markdown.
+      if (
+        (method === "sendMessageDraft" || method === "sendRichMessageDraft") &&
+        body &&
+        chatId !== undefined
+      ) {
+        const draftText =
+          method === "sendRichMessageDraft"
+            ? extractRichMessageText(body.rich_message)
+            : typeof body.text === "string"
+              ? body.text
+              : undefined;
+        if (typeof draftText === "string") {
+          if (method === "sendRichMessageDraft") markRichChat(token, chatId, body.draft_id);
+          const draftBody: Record<string, unknown> = { ...body, text: draftText };
+          const prevChain = draftChains.get(chatId) ?? Promise.resolve();
+          const run = prevChain.catch(() => {}).then(() => handleDraft(token, chatId, draftBody, init, input));
+          draftChains.set(chatId, run.then(() => undefined, () => undefined));
+          return await run;
+        }
+      }
+
+      // Rich final delivery (llblab assistant.rendering="rich"): same bubble
+      // rewrite as sendMessage, but keep sendRichMessage so markdown formatting stays.
+      if (method === "sendRichMessage" && body && chatId !== undefined) {
+        markRichChat(token, chatId);
+        const richRaw = extractRichMessageText(body.rich_message);
+        if (typeof richRaw === "string") {
+          // Streamed commits already out: finish remaining bubbles.
+          const st = draftStreams.get(chatId);
+          if (st && st.committed.length > 0 && armed) {
+            await (draftChains.get(chatId) ?? Promise.resolve()).catch(() => {});
+            const text = norm(richRaw);
+            const expected = norm(armed.text);
+            const isFinal = text === expected;
+            const isLongFirst =
+              !isFinal &&
+              expected.length > TELEGRAM_RICH_LIMIT &&
+              expected.startsWith(text) &&
+              text.length > 0;
+            if ((isFinal || isLongFirst) && armed.takeoverChatId === undefined) {
+              const long = expected.length > TELEGRAM_RICH_LIMIT;
+              if (claimTakeover(chatId, undefined, { long, consumesFirstChunk: isLongFirst })) {
+                if (long) {
+                  // Swallow further rich chunks of this reply (substring match).
+                  armed.swallowChatId = chatId;
+                  armed.chunks = undefined;
+                }
+                const res = await finishStreamed(token, chatId, st, expected);
+                if (armed) {
+                  if (long) finishTakeover(expected, chatId, true);
+                  else armed = undefined;
+                }
+                return res;
+              }
+            }
+          }
+
+          // Swallow residual rich chunks after a long takeover.
+          if (
+            armed &&
+            armed.swallowChatId !== undefined &&
+            chatId === armed.swallowChatId &&
+            armed.takeoverChatId !== undefined
+          ) {
+            const chunk = norm(richRaw);
+            const expected = norm(armed.text);
+            if (chunk && expected.includes(chunk)) {
+              return jsonResponse({
+                message_id: Date.now() % 1_000_000_000,
+                chat: { id: chatId, type: "private" },
+                date: Math.floor(Date.now() / 1000),
+                rich_message: body.rich_message,
+              });
+            }
+          }
+
+          // Exact final-text match: split into rich bubbles before the combined one goes out.
+          if (armed && armed.takeoverChatId === undefined) {
+            const text = norm(richRaw);
+            const expected = norm(armed.text);
+            if (expected && text === expected) {
+              const bubbles = computeBubbles(expected, maxBubbles);
+              if (bubbles.length <= 1) {
+                armed = undefined;
+                await animateBeforeBubble(token, chatId, text);
+                return baseFetch(input, init);
+              }
+              const long = expected.length > TELEGRAM_RICH_LIMIT;
+              if (!claimTakeover(chatId, undefined, { long })) return baseFetch(input, init);
+              if (long) {
+                armed.swallowChatId = chatId;
+                armed.chunks = undefined;
+              }
+              return await runTakeover(token, chatId, expected, bubbles, "sendMessage");
+            }
+
+            // First chunk of a long rich reply (prefix of armed text).
+            if (
+              expected &&
+              text &&
+              text !== expected &&
+              expected.startsWith(text) &&
+              expected.length > TELEGRAM_RICH_LIMIT
+            ) {
+              const bubbles = computeBubbles(expected, maxBubbles);
+              if (bubbles.length <= 1) {
+                armed = undefined;
+                return baseFetch(input, init);
+              }
+              if (!claimTakeover(chatId, undefined, { long: true, consumesFirstChunk: true })) {
+                return baseFetch(input, init);
+              }
+              armed.swallowChatId = chatId;
+              armed.chunks = undefined;
+              return await runTakeover(token, chatId, expected, bubbles, "sendMessage");
+            }
+          }
+        }
       }
 
       // Final draft-mode delivery (sendMessage of the full text) or the first

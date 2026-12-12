@@ -6,8 +6,11 @@ import {
   asChatId,
   previewMatchesFinal,
   telegramChunks,
+  extractRichMessageText,
+  TELEGRAM_RICH_LIMIT,
 } from "../src/telegram-bubbles-fetch.ts";
 import { TELEGRAM_LIMIT } from "../src/bubbles.ts";
+import { BUBBLE_PAUSE_MS } from "../src/delivery-core.ts";
 
 /**
  * Mock Bot API recorder. Optional per-call delay (ms) simulates in-flight previews.
@@ -609,3 +612,167 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     assert.deepEqual(m.visible(27), chunks, "fallback must deliver the original chunks");
   });
 });
+
+describe("extractRichMessageText", () => {
+  it("prefers markdown, then html, then blocks", () => {
+    assert.equal(extractRichMessageText({ markdown: "hi" }), "hi");
+    assert.equal(extractRichMessageText({ html: "<b>x</b>" }), "<b>x</b>");
+    assert.equal(
+      extractRichMessageText({ blocks: [{ type: "heading", text: "Title" }] }),
+      "Title",
+    );
+    assert.equal(extractRichMessageText(null), undefined);
+  });
+});
+
+describe("telegram bubble fetch wrap — llblab rich delivery", () => {
+  let ctrl;
+  afterEach(() => {
+    ctrl?.uninstall();
+  });
+
+  async function tgRich(method, body) {
+    return globalThis.fetch("https://api.telegram.org/botTOKEN/" + method, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it("sendRichMessage two-paragraph reply becomes two rich bubbles, never one combined", async () => {
+    const sleeps = [];
+    const { calls, fetchImpl } = mockFetchRecorder();
+    ctrl = createTelegramBubbleFetch({
+      fetchImpl,
+      sleepFn: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    ctrl.install();
+    const text = "你好，管理员。\n\n有什么要处理的，尽管说。";
+    ctrl.arm(text);
+
+    await tgRich("sendRichMessage", {
+      chat_id: 12,
+      rich_message: { markdown: text },
+    });
+
+    const richSends = calls.filter((c) => c.method === "sendRichMessage");
+    const plainSends = calls.filter((c) => c.method === "sendMessage");
+    assert.equal(plainSends.length, 0, "must not fall back to plain sendMessage");
+    assert.equal(richSends.length, 2, "two rich bubbles");
+    assert.deepEqual(
+      richSends.map((c) => c.body.rich_message.markdown),
+      ["你好，管理员。", "有什么要处理的，尽管说。"],
+    );
+    assert.ok(
+      richSends.every((c) => c.body.rich_message.markdown !== text),
+      "must not send the combined two-paragraph message",
+    );
+    assert.ok(
+      sleeps.filter((ms) => ms === BUBBLE_PAUSE_MS).length >= 2,
+      "expected >=2 pauses of " + BUBBLE_PAUSE_MS + "ms, got " + JSON.stringify(sleeps),
+    );
+  });
+
+  it("sendRichMessageDraft streams commits as rich bubbles; no empty or dots drafts", async () => {
+    const sleeps = [];
+    const { calls, fetchImpl } = mockFetchRecorder();
+    ctrl = createTelegramBubbleFetch({
+      fetchImpl,
+      sleepFn: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    ctrl.install();
+    const text = "第一段\n\n第二段";
+
+    await tgRich("sendRichMessageDraft", {
+      chat_id: 9,
+      draft_id: 1,
+      rich_message: { markdown: "第一段\n\n第二" },
+    });
+
+    const midRich = calls.filter((c) => c.method === "sendRichMessage");
+    assert.ok(
+      midRich.some((c) => c.body.rich_message.markdown === "第一段"),
+      "first paragraph committed as rich bubble while streaming",
+    );
+
+    ctrl.arm(text);
+    await tgRich("sendRichMessage", {
+      chat_id: 9,
+      rich_message: { markdown: text },
+    });
+
+    const allRich = calls.filter((c) => c.method === "sendRichMessage");
+    const bubbles = allRich.map((c) => c.body.rich_message.markdown);
+    assert.ok(bubbles.includes("第一段"));
+    assert.ok(bubbles.includes("第二段"));
+    assert.ok(!bubbles.includes(text), "no combined final");
+
+    const drafts = calls.filter(
+      (c) => c.method === "sendMessageDraft" || c.method === "sendRichMessageDraft",
+    );
+    for (const d of drafts) {
+      const t =
+        d.method === "sendRichMessageDraft"
+          ? d.body.rich_message?.markdown
+          : d.body.text;
+      if (t === undefined) continue;
+      assert.ok(String(t).trim().length > 0, "no empty draft");
+      assert.notEqual(String(t).trim(), "...");
+      assert.notEqual(String(t).trim(), "…");
+    }
+    assert.ok(sleeps.some((ms) => ms === BUBBLE_PAUSE_MS), "450ms pause used");
+  });
+
+  it("single-bubble rich reply passes through once", async () => {
+    const { calls, fetchImpl } = mockFetchRecorder();
+    ctrl = createTelegramBubbleFetch({ fetchImpl, sleepFn: async () => {} });
+    ctrl.install();
+    ctrl.arm("just one line");
+    await tgRich("sendRichMessage", {
+      chat_id: 3,
+      rich_message: { markdown: "just one line" },
+    });
+    const richSends = calls.filter((c) => c.method === "sendRichMessage");
+    assert.equal(richSends.length, 1);
+    assert.equal(richSends[0].body.rich_message.markdown, "just one line");
+  });
+
+  it("rich outbound latches active chat when inbound was not observed", async () => {
+    const { fetchImpl } = mockFetchRecorder();
+    const base = fetchImpl;
+    const fetch2 = async (url, init) => {
+      const method = String(url).split("/").pop();
+      if (method === "getUpdates") {
+        return {
+          ok: true,
+          json: async () => ({ ok: true, result: [] }),
+          clone() {
+            return this;
+          },
+        };
+      }
+      return base(url, init);
+    };
+    ctrl = createTelegramBubbleFetch({
+      fetchImpl: fetch2,
+      sleepFn: async () => {},
+    });
+    ctrl.install();
+    ctrl.beginTelegramTurn();
+    assert.equal(ctrl.getActiveChatId(), undefined);
+    await tgRich("sendRichMessage", {
+      chat_id: 55,
+      rich_message: { markdown: "hello" },
+    });
+    assert.equal(ctrl.getActiveChatId(), 55);
+  });
+
+  it("TELEGRAM_RICH_LIMIT is 32768", () => {
+    assert.equal(TELEGRAM_RICH_LIMIT, 32768);
+  });
+});
+
