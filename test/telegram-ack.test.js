@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTelegramBubbleFetch } from "../src/telegram-bubbles-fetch.ts";
 
-const ACK_ZH = ["我去看看", "我查一下", "稍等，我看看", "我看一下", "稍等，我查查"];
-const ACK_EN = ["Let me check", "One sec, I'll take a look", "Let me have a look"];
+const ACK_ZH = ["等我一下", "稍等我一下"];
+const ACK_EN = ["Give me a sec", "One sec"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function recorder() {
@@ -260,7 +260,7 @@ describe("slow-turn acknowledgement through the extension hooks", () => {
       await emit("before_agent_start", { prompt, systemPrompt: "x", systemPromptOptions: { sections: {} } });
       await emit("agent_start");
       await emit("tool_execution_start", { toolName: "bash", toolCallId: "1", args: {} });
-      await sleep(3300);
+      await sleep(10300);
       await emit("agent_end", { messages: [] });
       await emit("agent_settled", { aborted: false });
     };
