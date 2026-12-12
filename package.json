@@ -1,8 +1,8 @@
 {
   "name": "pi-poke-style",
-  "version": "0.1.16",
+  "version": "0.2.0",
   "private": false,
-  "description": "Poke-inspired chat tone for the Pi coding agent: style injection that coexists with pi-telegram, lint feedback, terminal bubbles, and optional Telegram multi-bubble via fetch wrap (no pi-telegram fork).",
+  "description": "Poke-inspired chat tone & pluggable persona layer for the Pi coding agent: multi-bubble delivery, mid-turn steer, slow-turn ack, and Chinese punctuation across Telegram and OneBot v11 bridges.",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -11,7 +11,10 @@
     "pi",
     "poke",
     "tone",
-    "telegram"
+    "telegram",
+    "onebot",
+    "onebot11",
+    "qq"
   ],
   "pi": {
     "extensions": [

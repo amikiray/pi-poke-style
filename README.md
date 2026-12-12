@@ -1,32 +1,42 @@
 # pi-poke-style
 
-给 Pi coding agent 加上原汁原味的 Poke 短信聊天风格与**可插拔外置人格系统**：基础风格层与角色人格彻底解耦，自带《明日方舟：终末地》佩丽卡（Perlica）外置人格，支持随时切换自定义人格或切回纯 Poke 模式；在**不修改**上游 Telegram 桥接源码的前提下，提供多气泡拆分、打字草稿揭示、慢轮次应答、进行中插话与中文标点整理。
+给 Pi coding agent 加上原汁原味的 Poke 短信聊天风格与**可插拔外置人格系统**：基础风格层与角色人格彻底解耦，自带《明日方舟：终末地》佩丽卡（Perlica）外置人格，支持随时切换自定义人格或切回纯 Poke 模式；在**不修改**上游 Telegram 或 OneBot v11 桥接扩展源码的前提下，同时兼容 **Telegram**（Bot API `fetch`）与 **OneBot v11**（正向 WebSocket `ws://` / `wss://` 及 HTTP Action），提供多气泡拆分、打字草稿揭示、慢轮次应答、进行中插话与中文标点整理。
 
 ## 架构概览
 
 ```text
 src/
-├── index.ts                      # Pi 扩展入口：钩子绑定、/poke 命令路由、防碰撞提示词合并
-├── config.ts                     # 正交化配置读写与旧版配置平滑迁移
+├── index.ts                      # Pi 扩展入口：多平台路由、/poke 命令、防碰撞提示词合并
+├── config.ts                     # Telegram / OneBot 独立开关、群聊 @ 与白名单配置及旧版平滑迁移
+├── envelope.ts                   # 跨平台提示词信封（[telegram] / [onebot] / [qq] / [napcat]）识别、剥离与墙钟时间提取
 ├── markdown-spans.ts             # CommonMark 围栏/多反引号行内代码扫描、UTF-16 代理对安全切分、Emoji 规范化
-├── style.ts                      # 外置人格层 + 纯 Poke 基础层 + 动态用户风格提示拼装（带 mtime 缓存）
+├── style.ts                      # 外置人格层 + 纯 Poke 基础层 + 平台投递提示拼装（带 mtime 缓存）
 ├── personas.ts                   # 外置人格发现、YAML frontmatter 解析与用户目录同名覆盖
 ├── analyze.ts                    # 用户消息风格特征提取（长度、大小写、语言、具体 Emoji）
 ├── lint.ts                       # 回复后 Poke 原生规则检查（客服套话、Emoji 先发/复用、短消息长度失衡）
 ├── bubbles.ts                    # 围栏感知的气泡切分与流式稳定段落识别
 ├── delivery-core.ts              # 平台无关气泡发送编排核心（停顿、可选打字动画/正在输入、逐条发送）
-├── punctuation.ts                # 出站中文标点改写与句末句号剥离（保护未闭合草稿代码块、HTML 与网址）
+├── punctuation.ts                # 出站中文标点改写与句末句号剥离（保护代码块、HTML、CQ 码与网址）
 ├── display.ts                    # 终端 TUI 气泡视觉分隔渲染器
+├── proxies/
+│   ├── fetch-proxy.ts            # 支持多控制器链式安装/任意顺序卸载的 globalThis.fetch 代理
+│   └── websocket-proxy.ts        # 非破坏性 globalThis.WebSocket 代理（自动识别 OneBot 帧，零入侵透传其他连接）
 ├── platforms/
-│   ├── types.ts                  # 聊天平台适配器接口
-│   └── telegram.ts               # Telegram 消息 Sink 与直连适配器
-└── telegram/
-    ├── delivery-controller.ts    # 按 chatId 会话隔离的 Bot API 投递控制器
-    ├── fetch-proxy.ts            # 非破坏性 globalThis.fetch 代理（卸载时不破坏其他扩展的包装链）
-    ├── ack-tracker.ts            # 慢轮次应答状态机（防斜杠命令/编辑消息/跨会话污染）
-    ├── metadata.ts               # 话题 message_thread_id / 引用 reply_parameters / 键盘等元数据透传
-    ├── rich-to-plain.ts          # llblab rich_message (Markdown/HTML) 转普通文本
-    └── chunks.ts                 # 上游超长分段重放识别与预览匹配
+│   ├── types.ts                  # 统一平台传输控制器与直连适配器接口
+│   ├── telegram.ts               # Telegram 消息 Sink 与直连适配器
+│   └── onebot.ts                 # OneBot v11 私聊/群聊消息 Sink 与直连适配器
+├── telegram/
+│   ├── delivery-controller.ts    # 按 chatId 会话隔离的 Telegram Bot API 投递控制器
+│   ├── ack-tracker.ts            # Telegram 慢轮次应答状态机
+│   ├── metadata.ts               # 话题 message_thread_id / 引用 reply_parameters / 键盘元数据透传
+│   ├── rich-to-plain.ts          # llblab rich_message (Markdown/HTML) 转普通文本
+│   └── chunks.ts                 # 上游超长分段重放识别与预览匹配
+└── onebot/
+    ├── delivery-controller.ts    # OneBot v11 正向 WebSocket（单连接及 /event+/api 双连接）与 HTTP 多气泡控制器
+    ├── ack-tracker.ts            # 按 private:<user_id> / group:<group_id> 隔离的慢轮次应答状态机
+    ├── segments.ts               # OneBot 消息段数组与 CQ 码双向解析、引用/@首泡保留及标点整理
+    ├── steer.ts                  # 私聊与群聊（默认 @机器人 触发、白名单、同发送者守卫）进行中插话
+    └── registry.ts               # 全局 OneBot 事件钩子注册表（__piOneBotEventHandlerRegistry__）
 ```
 
 ## 风格层与外置人格
@@ -74,6 +84,15 @@ pronouns: she/她
 		"steer": true,
 		"slowAck": true,
 		"normalizePunctuation": true
+	},
+	"onebot": {
+		"bubbles": true,
+		"steer": true,
+		"slowAck": true,
+		"normalizePunctuation": true,
+		"groupRequireAt": true,
+		"allowedUsers": [],
+		"allowedGroups": []
 	}
 }
 ```
@@ -87,27 +106,42 @@ pronouns: she/她
 | `telegram.steer` | `true` | Telegram 轮次进行中同私聊纯文本经 `deliverAs: "steer"` 插入当前轮次 |
 | `telegram.slowAck` | `true` | Telegram 轮次已调工具且约 10 秒无可见回复时先发一条「等我一下」/“Give me a sec” |
 | `telegram.normalizePunctuation` | `true` | Telegram 出站中文消息自动转中文标点并去掉气泡末尾单个句号 |
+| `onebot.bubbles` | `true` | OneBot v11 私聊/群聊多气泡拆分与 450ms 节奏停顿 |
+| `onebot.steer` | `true` | OneBot 轮次进行中同会话同发送者纯文本经 `deliverAs: "steer"` 插入当前轮次并拦截重复入队 |
+| `onebot.slowAck` | `true` | OneBot 轮次已调工具且约 10 秒无可见回复时向当前私聊或群聊发一条短应答 |
+| `onebot.normalizePunctuation` | `true` | OneBot 出站文本段自动转中文标点并去掉末句句号（保护 CQ 码与代码块） |
+| `onebot.groupRequireAt` | `true` | 群聊默认仅在 `@机器人`（不含 `@全体成员`）时触发慢轮次应答与进行中插话 |
+| `onebot.allowedUsers` | `[]` | OneBot 允许的 `user_id` 白名单；空数组表示不额外过滤（跟随上游桥接策略） |
+| `onebot.allowedGroups` | `[]` | OneBot 允许的 `group_id` 白名单；空数组表示不额外过滤（跟随上游桥接策略） |
 
 ## 命令
 
 | 命令 | 作用 |
 | --- | --- |
-| `/poke` 或 `/poke status` | 查看总开关、当前人格、TUI 气泡、Telegram 各子功能状态与待反馈 lint 数 |
+| `/poke` 或 `/poke status` | 查看总开关、当前人格、TUI 气泡、Telegram 与 OneBot 各子功能及白名单状态 |
 | `/poke on` / `/poke off` | 开启或关闭整个扩展 |
 | `/poke persona` 或 `/poke persona list` | 列出所有内置与用户自定义人格及目录路径 |
 | `/poke persona <name>` 或 `/poke use <name>` | 切换到指定外置人格（例如 `/poke use perlica`） |
 | `/poke persona none` | 卸载外置人格，切回纯 Poke 模式 |
-| `/poke tui [on\|off]` | 单独开关终端 TUI `····` 气泡分隔（不影响 Telegram） |
+| `/poke tui [on\|off]` | 单独开关终端 TUI `····` 气泡分隔 |
+| `/poke bubbles [on\|off]` | 同时开关终端 TUI、Telegram 与 OneBot 的多气泡拆分 |
 | `/poke telegram <on\|off>` | 一键开关全部 Telegram 增强特性 |
 | `/poke telegram <bubbles\|steer\|ack\|punct> [on\|off]` | 单独开关某项 Telegram 子特性 |
-| `/poke bubbles [on\|off]` | 同时开关终端 TUI 气泡与 Telegram 多气泡拆分（不影响插话、慢轮次应答与标点整理） |
+| `/poke onebot <on\|off>` | 一键开关全部 OneBot 增强特性 |
+| `/poke onebot <bubbles\|steer\|ack\|punct\|at> [on\|off]` | 单独开关某项 OneBot 子特性（`at` 对应群聊需 `@机器人` 触发） |
+| `/poke onebot allow-user [list\|clear\|add <id...>\|remove <id...>\|<id...>]` | 查看或增删 OneBot 用户白名单 |
+| `/poke onebot allow-group [list\|clear\|add <id...>\|remove <id...>\|<id...>]` | 查看或增删 OneBot 群聊白名单 |
 
-## Telegram 投递要点
+## 平台传输要点
 
+### Telegram
 - **兼容上游桥接**：同时支持 `@llblab/pi-telegram`（含默认 `rich` 模式转纯文本气泡）与原版 `badlogic/pi-telegram`，无需修改上游源码，且与扩展加载顺序无关。
 - **元数据完整保留**：拆分为多条气泡时自动保留 `message_thread_id`、`business_connection_id`、`link_preview_options`、`disable_notification`；`reply_parameters` 仅挂在首条气泡，`reply_markup` 仅挂在末条气泡。
-- **围栏与编码安全**：识别 CommonMark 嵌套反引号围栏、`~~~` 围栏、多反引号行内代码与流式未闭合代码块；超长文本切分保证不截断 UTF-16 代理对（Emoji / 扩展汉字）。
-- **精确插话与防串台**：按 `(chatId, message_id / update_id)` 跨钩子去重，既不双发同一条更新，也不会吞掉用户连续发送的「继续」「好」等重复短消息；慢轮次应答自动忽略斜杠命令、编辑消息与未匹配的跨会话消息。
+
+### OneBot v11（正向 WebSocket）
+- **无侵入帧级拦截**：通过 `globalThis.WebSocket` 安全代理自动识别 OneBot v11 事件与 Action 帧（兼容单连接 Universal WS、同源 `/event` + `/api` 双连接以及混合 HTTP Action 调用），对非 OneBot WebSocket 连接零干扰透传。
+- **协议与格式保真**：同时支持消息段数组（`[{ type, data }]`）与 CQ 码字符串；群聊引用（`reply`）与艾特（`at`）前缀仅保留在首条气泡，后续气泡以纯净文本发送；内部子气泡使用独立 `echo` 并在完成后向上游桥接回传对齐原 `echo` 的响应帧。
+- **群聊安全边界**：自动从生命周期事件、消息事件或 `get_login_info` 识别机器人 `self_id`；群聊默认要求明确 `@机器人` 且支持用户/群组白名单，进行中插话严格校验同一群组且同一发起人，避免群友发言串台劫持当前轮次。
 
 ## 本地测试
 

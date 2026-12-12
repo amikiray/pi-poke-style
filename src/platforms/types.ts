@@ -1,19 +1,37 @@
-/**
- * Boundary for chat platform adapters.
- *
- * A future WeChat / Discord / plain webhook adapter implements ChatPlatformAdapter
- * and reuses delivery-core for splitting, pacing, and acknowledgements. Only the
- * transport (how one message is pushed) and optional capabilities differ.
- */
-
 import type { ChatCapabilities, EnhancedMessageSink } from "../delivery-core.ts";
+
+export type ChatPlatformId = "telegram" | "onebot";
+
+export interface PlatformFeatureConfig {
+  bubbles: boolean;
+  steer: boolean;
+  slowAck: boolean;
+  normalizePunctuation: boolean;
+}
+
+export interface OneBotFeatureConfig extends PlatformFeatureConfig {
+  groupRequireAt: boolean;
+  allowedUsers: string[];
+  allowedGroups: string[];
+}
 
 export interface ChatPlatformAdapter {
   readonly id: string;
   readonly capabilities: ChatCapabilities;
-  /**
-   * Build a sink bound to one conversation. The core calls sendMessage once per
-   * bubble; drafts/typing are optional and must be no-ops when unsupported.
-   */
   createSink(conversationId: string): EnhancedMessageSink;
+}
+
+export interface PlatformTransportController {
+  readonly platform: ChatPlatformId;
+  readonly installed: boolean;
+  install(): void;
+  uninstall(): void;
+  arm(text: string): void;
+  disarm(): void;
+  beginTurn(promptHint?: string): void;
+  beginOtherTurn(): void;
+  noteToolStart(): void;
+  endTurn(): void;
+  noteSteered(key: string): void;
+  wasSteered(key: string): boolean;
 }
