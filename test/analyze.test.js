@@ -9,6 +9,7 @@ describe("analyzeUserStyle", () => {
     assert.equal(f.isShort, true);
     assert.equal(f.languageHint, "en");
     assert.equal(f.hasEmoji, false);
+    assert.deepEqual(f.emojis, []);
   });
 
   it("detects chinese greeting", () => {
@@ -26,9 +27,12 @@ describe("analyzeUserStyle", () => {
     assert.equal(longish.isShort, false);
   });
 
-  it("detects emoji", () => {
+  it("detects emoji and lists exact emojis to avoid reusing", () => {
     const f = analyzeUserStyle("好的 😊");
     assert.equal(f.hasEmoji, true);
+    assert.deepEqual(f.emojis, ["😊"]);
+    const hints = formatStyleHints(f);
+    assert.match(hints, /never reusing 😊/);
   });
 
   it("formatStyleHints mentions short", () => {

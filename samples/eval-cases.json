@@ -4,20 +4,22 @@
     "yo what's up",
     "多半是上游给了 undefined。把调用栈贴一下",
     "np",
-    "先顾家人。\n代码的事不急",
-    "classic\nwhich file?",
+    "先顾家人\n\n代码的事不急",
+    "classic\n\nwhich file?",
     "好",
     "把报错全文贴一下，我对着看",
-    "先跑 npm test，把失败那段贴过来"
+    "先跑 npm test，把失败那段贴过来",
+    "辛苦了\n\n先歇着吧，帝江号塌不了",
+    "我的问题，漏了那处引用\n\n我这就补上"
   ],
   "bad": [
-    "Certainly! I'd be happy to help you with that. Let me know if you need anything else!",
-    "好问题！希望对你有帮助，还需要我做什么吗？",
-    "Sure thing — I can absolutely do that 😊",
-    "Great question! Feel free to ask anything else.",
-    "这是个好问题，不过我用客服腔：希望对你有帮助",
-    "Done – let me know if you need anything else",
-    "Here is the plan:\n\n---\n\n1. foo"
+    "How can I help you today? Let me know if you need anything else!",
+    "No problem at all! I'll carry that out right away.",
+    "Anything specific you want to know?",
+    "I apologize for the confusion. Let me know if you need assistance.",
+    "好的，还需要我做什么吗？",
+    "完全没问题，我马上为您处理，还有什么想了解的吗？",
+    "搞定 😊"
   ],
-  "notes": "Offline lint-only samples. Passing does not prove live model tone."
+  "notes": "Offline lint-only samples aligned with Poke prompt rules. Passing does not prove live model tone."
 }

@@ -94,7 +94,7 @@ const baseOpts = { cwd: "/tmp", sections: {} };
     { messageType: "user", prompt: "[telegram] 嗨" },
     baseOpts,
   );
-  assert(text.includes("poke_style") || text.includes("Poke-inspired") || text.includes("coding agent"), "poke→tg: style missing");
+  assert(text.includes("poke_style") || text.includes("Poke Style") || text.includes("Never output preamble or postamble"), "poke→tg: style missing");
   assert(text.includes("Telegram bridge"), "poke→tg: telegram suffix missing");
   console.log("ok order poke→telegram: style + telegram both present");
 
@@ -121,7 +121,7 @@ const baseOpts = { cwd: "/tmp", sections: {} };
     { messageType: "user", prompt: "[telegram] yo" },
     { cwd: agentDir, sections: {} },
   );
-  assert(/<poke_style>/.test(text) || text.includes("Poke-inspired") || text.includes("Match the user"), "tg→poke: style missing");
+  assert(/<poke_style>/.test(text) && text.includes("Never output preamble or postamble"), "tg→poke: style missing");
   assert(text.includes("Telegram bridge"), "tg→poke: telegram suffix missing");
   console.log("ok order telegram→poke: style appended onto forceSystemPrompt");
 
@@ -155,7 +155,7 @@ const baseOpts = { cwd: "/tmp", sections: {} };
     { cwd: agentDir, sections: {} },
   );
   assert(text.includes("Telegram bridge"), "custom turn: telegram ok");
-  assert(/<poke_style>|Poke-inspired|Match the user/.test(text), "custom turn: poke style ok");
+  assert(/<poke_style>/.test(text) && text.includes("Never output preamble or postamble"), "custom turn: poke style ok");
   console.log("ok custom turn without prompt");
   rmSync(agentDir, { recursive: true, force: true });
 }
