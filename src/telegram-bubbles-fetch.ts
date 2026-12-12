@@ -30,6 +30,7 @@
  */
 
 import { toBubbles, streamingBubbles, TELEGRAM_LIMIT } from "./bubbles.ts";
+import { normalizeTelegramBody, telegramMethodFromUrl } from "./punctuation.ts";
 import {
   ACK_PHRASES_EN,
   ACK_PHRASES_ZH,
@@ -443,7 +444,16 @@ export function createTelegramBubbleFetch(options?: {
   randomFn?: () => number;
   onMidTurnMessage?: MidTurnTelegramHandler;
 }): TelegramBubbleController {
-  const baseFetch: FetchFn = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const baseFetchRaw: FetchFn = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const baseFetch: FetchFn = async (input, init) => {
+    if (init && typeof init.body === "string") {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = telegramMethodFromUrl(url);
+      const body = normalizeTelegramBody(method, init.body);
+      if (body !== init.body) init = { ...init, body };
+    }
+    return baseFetchRaw(input, init);
+  };
   const sleepFn = options?.sleepFn ?? sleep;
   const maxBubbles = options?.maxBubbles ?? 8;
 
