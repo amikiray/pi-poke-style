@@ -701,7 +701,7 @@ describe("telegram bubble fetch wrap — llblab rich delivery as ordinary text",
     assert.equal(plainSends.length, 2, "two plain bubbles");
     assert.deepEqual(
       plainSends.map((c) => c.body.text),
-      ["你好，管理员。", "有什么要处理的，尽管说。"],
+      ["你好，管理员", "有什么要处理的，尽管说"],
     );
     assert.ok(plainSends.every((c) => c.body.parse_mode === undefined), "plain text, no parse_mode");
     assert.ok(
@@ -720,7 +720,7 @@ describe("telegram bubble fetch wrap — llblab rich delivery as ordinary text",
     await tgRich("sendRichMessage", { chat_id: 12, rich_message: { markdown: text } });
     assert.equal(richCalls(calls).length, 0);
     const sends = calls.filter((c) => c.method === "sendMessage").map((c) => c.body.text);
-    assert.deepEqual(sends, ["结论：可行。", "详见 文档 （https://example.com/doc）。"]);
+    assert.deepEqual(sends, ["结论：可行", "详见 文档 （https://example.com/doc）"]);
     for (const d of calls.filter((c) => c.method === "sendMessageDraft")) {
       assert.ok(!String(d.body.text).includes("**"), "draft reveal has no raw bold markers");
     }

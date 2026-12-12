@@ -28,6 +28,12 @@ function protect(text: string): { text: string; spans: string[] } {
     return `\u0000${spans.length - 1}\u0000`;
   };
   let t = text.replace(/```[\s\S]*?```/g, (m) => hold(m));
+  // Telegram HTML mode: keep tags, entities, and the contents of code/pre unchanged.
+  // Do this before URL protection, otherwise a URL regex can swallow the closing quote of href.
+  t = t.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, (m) => hold(m));
+  t = t.replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, (m) => hold(m));
+  t = t.replace(/<\/?[a-zA-Z][^>]*>/g, (m) => hold(m));
+  t = t.replace(/&(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);/g, (m) => hold(m));
   t = t.replace(/`[^`\n]+`/g, (m) => hold(m));
   t = t.replace(/https?:\/\/[^\s\u0000)）]+/gi, (m) => hold(m));
   t = t.replace(/\bwww\.[^\s\u0000]+/gi, (m) => hold(m));
@@ -105,6 +111,85 @@ export function normalizeChinesePunctuation(text: string): string {
   const protectedText = protect(text);
   const converted = convertMarks(convertQuotes(protectedText.text));
   return restore(converted, protectedText.spans);
+}
+
+
+/**
+ * Casual chat usually drops the sentence period at the end of a message.
+ * Question marks, exclamation marks, and ellipses stay. Only the final
+ * period of this text is removed, so periods that separate sentences stay.
+ * A period inside inline code or a fenced block stays.
+ */
+export function stripTrailingChatPeriod(text: string): string {
+  if (!text || !HAN.test(text)) return text;
+  const trimmed = text.trimEnd();
+  const trailingWs = text.slice(trimmed.length);
+  if (/^```[\s\S]*```$/.test(trimmed)) return text;
+
+  const chars = Array.from(trimmed);
+  let i = chars.length - 1;
+  while (i >= 0 && isTrailingDecor(chars[i]!)) i--;
+  while (i >= 0 && TRAILING_CLOSERS.has(chars[i]!)) i--;
+  i = skipTrailingClosingTags(chars, i);
+  while (i >= 0 && (isTrailingDecor(chars[i]!) || TRAILING_CLOSERS.has(chars[i]!))) i--;
+  if (i < 0) return text;
+  const ch = chars[i]!;
+  if (ch !== "。" && ch !== ".") return text;
+  const prev = chars[i - 1];
+  if (prev === "." || prev === "。") return text;
+  if (insideCode(chars, i)) return text;
+  chars.splice(i, 1);
+  return chars.join("") + trailingWs;
+}
+
+const TRAILING_CLOSERS = new Set(["”", "’", "」", "』", "）", ")", "]", "】", "》", "〉", '"', "'", "`"]);
+
+function isTrailingDecor(ch: string): boolean {
+  return /\p{Extended_Pictographic}|\p{Emoji_Modifier}|\uFE0F|\u200D/u.test(ch);
+}
+
+
+/** Move left across trailing closing HTML tags such as </b>, without removing them. */
+function skipTrailingClosingTags(chars: string[], index: number): number {
+  let i = index;
+  while (i >= 0 && chars[i] === ">") {
+    let j = i - 1;
+    while (j >= 0 && chars[j] !== "<" && chars[j] !== ">") j--;
+    if (j < 0 || chars[j] !== "<" || chars[j + 1] !== "/") return i;
+    i = j - 1;
+    while (i >= 0 && (isTrailingDecor(chars[i]!) || TRAILING_CLOSERS.has(chars[i]!))) i--;
+  }
+  return i;
+}
+
+function insideCode(chars: string[], index: number): boolean {
+  let ticks = 0;
+  let fences = 0;
+  for (let i = 0; i < index; i++) {
+    if (chars[i] !== "`") continue;
+    if (chars[i + 1] === "`" && chars[i + 2] === "`") {
+      fences++;
+      i += 2;
+      continue;
+    }
+    ticks++;
+  }
+  return fences % 2 === 1 || ticks % 2 === 1;
+}
+
+/** Drop the final chat period from a completed outgoing message, not from a draft prefix. */
+export function stripTrailingPeriodFromBody(method: string, body: string): string {
+  if (method !== "sendMessage" && method !== "editMessageText") return body;
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (typeof parsed.text !== "string") return body;
+    const next = stripTrailingChatPeriod(parsed.text);
+    if (next === parsed.text) return body;
+    parsed.text = next;
+    return JSON.stringify(parsed);
+  } catch {
+    return body;
+  }
 }
 
 const TEXT_METHODS = new Set(["sendMessage", "sendMessageDraft", "editMessageText"]);

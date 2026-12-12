@@ -37,6 +37,16 @@ describe("telegram-steer helpers", () => {
     ];
     const found = findMidTurnSteerCandidates(updates, 7);
     assert.deepEqual(found.map((c) => c.text), ["换一家"]);
+  });
+
+  it("does not steer other slash commands seen in getUpdates", () => {
+    const updates = [
+      { update_id: 1, message: { message_id: 1, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "/new" } },
+      { update_id: 2, message: { message_id: 2, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "/continue" } },
+      { update_id: 3, message: { message_id: 3, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "/new@TyphonTyphonBot" } },
+      { update_id: 4, message: { message_id: 4, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "还在吗" } },
+    ];
+    assert.deepEqual(findMidTurnSteerCandidates(updates, 7).map((c) => c.text), ["还在吗"]);
     assert.equal(findMidTurnSteerCandidates(updates, undefined).length, 0);
   });
 

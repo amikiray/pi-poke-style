@@ -30,7 +30,7 @@
  */
 
 import { toBubbles, streamingBubbles, TELEGRAM_LIMIT } from "./bubbles.ts";
-import { normalizeTelegramBody, telegramMethodFromUrl } from "./punctuation.ts";
+import { normalizeTelegramBody, stripTrailingChatPeriod, stripTrailingPeriodFromBody, telegramMethodFromUrl } from "./punctuation.ts";
 import {
   ACK_PHRASES_EN,
   ACK_PHRASES_ZH,
@@ -449,7 +449,10 @@ export function createTelegramBubbleFetch(options?: {
     if (init && typeof init.body === "string") {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = telegramMethodFromUrl(url);
-      const body = normalizeTelegramBody(method, init.body);
+      let body = normalizeTelegramBody(method, init.body);
+      // Completed messages drop a final chat period. Drafts are prefixes, so a
+      // period at the end of a draft may still be in the middle of the bubble.
+      body = stripTrailingPeriodFromBody(method, body);
       if (body !== init.body) init = { ...init, body };
     }
     return baseFetchRaw(input, init);
@@ -566,7 +569,7 @@ export function createTelegramBubbleFetch(options?: {
     noteVisible(chatId);
     await sleepFn(DOTS_MS);
     // Reveal the text the user will actually receive (plain for rich chats).
-    for (const p of revealPrefixes(plainForChat(chatId, bubble))) {
+    for (const p of revealPrefixes(stripTrailingChatPeriod(plainForChat(chatId, bubble)))) {
       if (!(await animDraft(token, chatId, p))) {
         d.animOff = true;
         break;
@@ -730,7 +733,7 @@ export function createTelegramBubbleFetch(options?: {
     const useDrafts = !!(draft && !draft.animOff);
     // Convert rich markdown once, before the reveal prefixes are cut, so drafts
     // never show half-open markers; the sink then sends the plain text as-is.
-    bubbles = bubbles.map((b) => plainForChat(chatId, b));
+    bubbles = bubbles.map((b) => stripTrailingChatPeriod(plainForChat(chatId, b)));
     const sink: EnhancedMessageSink = {
       async sendMessage(text: string) {
         if (ackSending) await awaitAckSettled();
