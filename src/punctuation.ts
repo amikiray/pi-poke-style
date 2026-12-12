@@ -76,6 +76,8 @@ function convertMarks(text: string): string {
       if (isDigit(prev) && isDigit(next)) continue;
       chars[i] = "，";
     } else if (ch === ".") {
+      // "..." is an ellipsis in both Chinese and English, so a run of dots stays as written.
+      if (next === "." || prev === ".") continue;
       if (isDigit(prev) && isDigit(next)) continue;
       // Filename or domain-like dot between ASCII word characters.
       if (isAsciiWord(prev) && isAsciiWord(next) && !isHan(prev) && !isHan(next)) continue;
