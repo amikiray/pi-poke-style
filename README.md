@@ -18,6 +18,8 @@
 >
 > 0.1.9 Telegram 草稿模式：用户消息一到就显示「Thinking…」占位气泡（空白草稿），生成过程中草稿保持这个占位而不逐字显示；每发出一个气泡后，下一个气泡之前再显示一次占位，模拟人工输入前的停顿；回复全部发完后，原版 pi-telegram 用来清空草稿的空白草稿会被丢弃，最后不再留下占位气泡。
 
+> 0.1.16：llblab 默认用 rich 格式（`sendRichMessage` / `sendRichMessageDraft`）发回复。现在扩展拦下这类 rich 出站后，改用普通文字发出：气泡走 `sendMessage`，逐字输入的草稿走 `sendMessageDraft`，和接入 llblab 之前（0.1.11–0.1.12，badlogic/pi-telegram）的发送方式一致。之前那条路用 `sendMessage` 发送且不带 `parse_mode`，文字原样显示。rich 渲染会隐藏 markdown 标记，直接把 markdown 原文交给普通 `sendMessage` 则会把标记显示出来，所以转换时去掉 rich 会渲染掉的格式标记、保留文字：标题、加粗、斜体、删除线、行内代码、链接（显示为「文字 (网址)」）、引用符号，以及代码块前后的围栏行（代码内容保持原样）。列表符号保留。代码块和行内代码里的内容不改写。rich HTML 内容会去掉标签、还原实体。分气泡、每个气泡前 450 ms 停顿再逐字显示、不发空草稿或三点草稿等行为不变。用 blocks 构造的 rich 消息（例如工具活动）和带媒体的 rich 消息不改。不改 llblab 的 `assistant.rendering` 配置，也不改任一桥的源码。
+
 > 0.1.15：从根本上接住 llblab 默认的 rich 投递。`sendRichMessage` / `sendRichMessageDraft` 与 `sendMessage` 一样被拦截：取出 markdown，按武装回复拆成气泡，经共用 `deliverBubbles()` 发出，每条前停 450 ms；气泡本身仍用 `sendRichMessage`，保留用户本会看到的格式。rich 出站也计入慢轮次可见回复并锁定当前 chat。`agent_end` 只清 busy（避免空闲 steer 开出无投递上下文的新轮次），`endTurn` 推迟到 `agent_settled`，以免出站窗口丢掉 active chat。未改渲染配置，也未改任一桥源码。
 
 > 0.1.14：深度 review 修复。中途插话只有在成功 `steer` 之后才 `consume`/neuter，避免“吃掉消息却没交给模型”；`agent_end` 即清除 busy，防止空闲时 steer 开出没有 Telegram 投递上下文的新轮次；编辑消息不再插话；若 getUpdates 绕过 fetch，则从出站 typing/`sendMessage` 锁定当前 chat。`deliverBubbles()` 真正驱动 Telegram 的多气泡发送（草稿揭示仍为可选增强）。未改任一桥源码。
