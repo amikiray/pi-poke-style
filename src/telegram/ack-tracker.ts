@@ -1,4 +1,5 @@
 import { pickAckPhrase as pickAckPhraseCore } from "../delivery-core.ts";
+import { stripTelegramEnvelope } from "../style.ts";
 import { telegramMessageHasMedia } from "../telegram-steer.ts";
 import { asChatId, norm } from "./chunks.ts";
 import type { FetchFn } from "./fetch-proxy.ts";
@@ -140,7 +141,7 @@ export class AckTracker {
       this.incoming.length = 0;
       this.historyMerged = false;
     } else if (promptHint !== undefined) {
-      const cleanedHint = norm(promptHint.replace(/^\[telegram\]\s*/i, ""));
+      const cleanedHint = norm(stripTelegramEnvelope(promptHint));
       if (cleanedHint) {
         const idx = this.incoming.findIndex(
           (item) =>

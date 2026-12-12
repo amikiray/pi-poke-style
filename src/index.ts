@@ -17,6 +17,7 @@ import {
 import {
   buildStyleSection,
   featuresFromPrompt,
+  formatLocalTimeContext,
   isTelegramPrompt,
 } from "./style.ts";
 import {
@@ -134,6 +135,7 @@ export default function pokeStyleExtension(
   let lastUserFeatures: ReturnType<typeof featuresFromPrompt> | undefined;
   let lastTurnWasTelegram = false;
   let telegramTurnBusy = false;
+  let sessionTimeZone: string | undefined;
   let unregisterUpdateHandler: (() => void) | undefined;
 
   const telegramBubbles: TelegramBubbleController = createTelegramBubbleFetch({
@@ -247,6 +249,7 @@ export default function pokeStyleExtension(
     lastUserFeatures = undefined;
     lastTurnWasTelegram = false;
     telegramTurnBusy = false;
+    sessionTimeZone = undefined;
     telegramBubbles.disarm();
     refreshRuntime();
     setStatus(ctx, formatActiveStatus(config));
@@ -435,11 +438,18 @@ export default function pokeStyleExtension(
       telegramBubbles.beginOtherTurn();
     }
 
+    const timeCtx = formatLocalTimeContext({
+      prompt,
+      timeZone: sessionTimeZone,
+    });
+    sessionTimeZone = timeCtx.timeZone;
+
     const section = buildStyleSection({
       persona: config.persona,
       features: lastUserFeatures,
       previousIssues,
       telegram: lastTurnWasTelegram && config.telegram.bubbles,
+      localTime: timeCtx.line,
     });
 
     if (!options.sections) options.sections = {};
@@ -491,6 +501,7 @@ export default function pokeStyleExtension(
       userEmojis: lastUserFeatures?.emojis,
       userLength: lastUserFeatures?.length,
       userIsShort: lastUserFeatures?.isShort,
+      userText: lastUserFeatures?.text,
     });
     previousIssues = issues;
 

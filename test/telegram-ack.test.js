@@ -230,6 +230,22 @@ describe("slow-turn acknowledgement", () => {
     assert.equal(acks(r.calls).length, 4);
     for (let i = 1; i < phrases.length; i++) assert.notEqual(phrases[i], phrases[i - 1]);
   });
+
+  it("matches attributed prompts without false-matching [time] metadata", async () => {
+    const r = recorder();
+    ctrl = createTelegramBubbleFetch({ fetchImpl: r.fetchImpl, sleepFn: r.sleepFn, ackDelayMs: 60 });
+    ctrl.install();
+    r.queueUpdate(userUpdate("2026", 99, 1));
+    r.queueUpdate(userUpdate("查一下配置", 7, 2));
+    await tg("getUpdates", { offset: 5, timeout: 30 });
+    ctrl.beginTelegramTurn("[telegram|thread:main] 查一下配置\n\n[time] 2026-12-12 23:14:48 Asia/Hong_Kong");
+    ctrl.noteToolStart();
+    await sleep(90);
+    const ackCall = r.calls.find((c) => c.method === "sendMessage");
+    assert.ok(ackCall);
+    assert.equal(ackCall.body.chat_id, 7);
+    ctrl.endTurn();
+  });
 });
 
 describe("slow-turn acknowledgement through the extension hooks", () => {

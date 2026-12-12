@@ -15,7 +15,13 @@ export interface LintOptions {
   userEmojis?: string[];
   userLength?: number;
   userIsShort?: boolean;
+  userText?: string;
 }
+
+const HAN_RE = /\p{Script=Han}/u;
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
+const WRITTEN_ZH_RE = /以上建议|上述建议|总而言之|综上所述|具体而言/;
+const LIST_LINE_RE = /^\s*(?:[-*•]|\d+[.)])\s+/;
 
 const BANNED: Array<{ code: string; re: RegExp; message: string }> = [
   { code: "bot_help_today", re: /\bhow can i help you(?: today)?\b/i, message: "客服开场白" },
@@ -36,11 +42,54 @@ const BANNED: Array<{ code: string; re: RegExp; message: string }> = [
 export function lintReply(text: string, options: LintOptions = {}): LintIssue[] {
   const issues: LintIssue[] = [];
   const withoutFences = stripFencedCode(text ?? "");
+  const hasCodeBlock = withoutFences !== (text ?? "");
   const conversationalProse = stripAllCodeAndUrls(text ?? "");
 
   for (const rule of BANNED) {
     if (rule.re.test(conversationalProse)) {
       issues.push({ code: rule.code, message: rule.message });
+    }
+  }
+
+  const userRaw = options.userText ?? "";
+  if (HAN_RE.test(conversationalProse)) {
+    const unquotedNin = conversationalProse.replace(/["'“‘]您["'”’]/g, "");
+    if (!userRaw.includes("您") && unquotedNin.includes("您")) {
+      issues.push({
+        code: "formal_nin",
+        message: "使用了疏远拘谨的敬语“您”，日常聊天平视用“你”",
+      });
+    }
+    if (
+      !userRaw.includes("——") &&
+      (conversationalProse.includes("——") ||
+        /[\u4e00-\u9fff]\s*—\s*[\u4e00-\u9fff]/.test(conversationalProse))
+    ) {
+      issues.push({
+        code: "literary_dash",
+        message: "聊天里用了书面语破折号“——”，改成自然短句直接说",
+      });
+    }
+    if (
+      !/[「」『』]/.test(userRaw) &&
+      /[「」『』]/.test(conversationalProse)
+    ) {
+      issues.push({
+        code: "corner_quotes",
+        message: "日常简体聊天少用直角引号「」，普通名词直接写",
+      });
+    }
+    if (WRITTEN_ZH_RE.test(conversationalProse)) {
+      issues.push({
+        code: "written_prose",
+        message: "聊天里用了“以上建议/综上所述”等书面公文词，改成自然口语",
+      });
+    }
+    if (/\b(?:Administrator|Endministrator)\b/.test(conversationalProse) && !/[A-Za-z]/.test(userRaw)) {
+      issues.push({
+        code: "mixed_en_title",
+        message: "纯中文对话里夹杂了英文称呼 Administrator，中文里用“你”或自然称“管理员”",
+      });
     }
   }
 
@@ -55,14 +104,35 @@ export function lintReply(text: string, options: LintOptions = {}): LintIssue[] 
   }
 
   const userLen = options.userLength ?? 0;
-  if (options.userIsShort) {
-    const replyLen = conversationalProse.replace(/\s+/g, " ").trim().length;
-    const hasCodeBlock = withoutFences !== (text ?? "");
-    if (!hasCodeBlock && replyLen > Math.max(120, userLen * 8)) {
+  if (options.userIsShort && !hasCodeBlock) {
+    const compact = conversationalProse.replace(/\s+/g, " ").trim();
+    const replyLen = compact.length;
+    const cjkChars = compact.match(CJK_CHAR_RE)?.length ?? 0;
+    const isCjkReply = cjkChars > 0 && cjkChars >= replyLen * 0.3;
+    const maxLen = isCjkReply ? Math.max(75, userLen * 9) : Math.max(120, userLen * 8);
+    if (replyLen > maxLen) {
       issues.push({
         code: "length_mismatch",
         message: `用户很短（${userLen}），回复却很长（${replyLen}）`,
       });
+    }
+    if (isCjkReply) {
+      if (!userRaw.includes("；") && !userRaw.includes(";") && conversationalProse.includes("；")) {
+        issues.push({
+          code: "casual_semicolon",
+          message: "短句闲聊用了分号“；”排比长句，改成简短大白话",
+        });
+      }
+      const bubbles = conversationalProse
+        .split(/\n\s*\n+/)
+        .map((b) => b.trim())
+        .filter((b) => b && !b.split("\n").some((line) => LIST_LINE_RE.test(line)));
+      if (bubbles.some((b) => (b.match(CJK_CHAR_RE)?.length ?? 0) > 40)) {
+        issues.push({
+          code: "bubble_too_long",
+          message: "单条闲聊气泡过长（超过40个汉字），每条气泡只留一句二十来字的短口语",
+        });
+      }
     }
   }
 
