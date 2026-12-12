@@ -1,49 +1,76 @@
-import { readFileSync, existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { analyzeUserStyle, formatStyleHints, type UserStyleFeatures } from "./analyze.ts";
 import { formatLintFeedback, type LintIssue } from "./lint.ts";
+import {
+  formatPersonaBlock,
+  resolvePersona,
+  type Persona,
+  type PersonaLookupOptions,
+} from "./personas.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
 
-function readNearby(name: string): string {
-  const candidates = [
-    join(PKG_ROOT, name),
-    join(HERE, name),
-    join(process.cwd(), name),
-  ];
+let cachedGuide: { path: string; mtimeMs: number; size: number; content: string } | null = null;
+
+function readPackageFileCached(name: string): string {
+  const candidates = [join(PKG_ROOT, name), join(HERE, name)];
   for (const path of candidates) {
-    if (existsSync(path)) return readFileSync(path, "utf8").trim();
+    if (!existsSync(path)) continue;
+    try {
+      const st = statSync(path);
+      if (
+        cachedGuide &&
+        cachedGuide.path === path &&
+        cachedGuide.mtimeMs === st.mtimeMs &&
+        cachedGuide.size === st.size
+      ) {
+        return cachedGuide.content;
+      }
+      const content = readFileSync(path, "utf8").trim();
+      cachedGuide = { path, mtimeMs: st.mtimeMs, size: st.size, content };
+      return content;
+    } catch {
+      continue;
+    }
   }
   return "";
 }
 
 export function loadStyleGuide(): string {
-  return readNearby("poke-style.md");
-}
-
-export function loadFewShots(): string {
-  return readNearby("examples/few-shots.md") || readNearby("few-shots.md");
+  return readPackageFileCached("poke-style.md");
 }
 
 export function buildStyleSection(opts: {
+  persona?: string | Persona | null;
+  personaLookup?: PersonaLookupOptions;
   features?: UserStyleFeatures;
   previousIssues?: LintIssue[];
   telegram?: boolean;
 }): string {
   const guide = loadStyleGuide();
-  const few = loadFewShots();
   const parts: string[] = [];
+
+  const resolvedPersona: Persona | null =
+    opts.persona && typeof opts.persona === "object"
+      ? opts.persona
+      : typeof opts.persona === "string"
+        ? resolvePersona(opts.persona, opts.personaLookup)
+        : null;
+
+  if (resolvedPersona) {
+    parts.push(formatPersonaBlock(resolvedPersona));
+    parts.push("");
+  }
 
   if (guide) {
     parts.push(guide);
   } else {
-    parts.push("Speak like a concise, witty friend texting. No customer-support phrasing.");
-  }
-
-  if (few) {
-    parts.push("\n## Examples\n\n" + few);
+    parts.push(
+      "Sound like a witty, warm friend texting rather than a traditional chatbot. Never output preamble or postamble.",
+    );
   }
 
   if (opts.features) {
@@ -61,7 +88,6 @@ export function buildStyleSection(opts: {
         "Telegram delivery notes:",
         "- Separate short conversational thoughts with a blank line; each blank-line block may become its own message bubble.",
         "- Keep fenced code blocks and tight lists in one block (no blank line inside them that would split the fence).",
-        "- Prefer plain text over heavy markdown in casual chat.",
       ].join("\n"),
     );
   }
@@ -71,7 +97,6 @@ export function buildStyleSection(opts: {
 
 export function featuresFromPrompt(prompt: string | undefined): UserStyleFeatures | undefined {
   if (!prompt) return undefined;
-  // Strip telegram bridge prefix if present
   const cleaned = prompt.replace(/^\[telegram\]\s*/i, "").trim();
   if (!cleaned) return undefined;
   return analyzeUserStyle(cleaned);

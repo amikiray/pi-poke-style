@@ -240,12 +240,13 @@ describe("slow-turn acknowledgement through the extension hooks", () => {
     globalThis.fetch = savedFetch;
   });
 
-  it("acknowledges a Telegram tool turn, not a terminal turn, and respects /poke bubbles off", async () => {
+  it("acknowledges a Telegram tool turn, not a terminal turn, keeps ack independent of /poke bubbles off, and respects /poke telegram ack off", async () => {
     const agentDir = mkdtempSync(join(tmpdir(), "poke-ack-"));
     process.env.PI_CODING_AGENT_DIR = agentDir;
     const r = recorder();
     globalThis.fetch = r.fetchImpl;
     ext = (await import("../src/index.ts")).default;
+    handlers.clear();
     const pi = {
       on(ev, h) { if (!handlers.has(ev)) handlers.set(ev, []); handlers.get(ev).push(h); },
       registerCommand(name, o) { handlers.set(`cmd:${name}`, [o.handler]); },
@@ -253,14 +254,14 @@ describe("slow-turn acknowledgement through the extension hooks", () => {
     };
     const ctx = { ui: { notify() {}, setStatus() {} } };
     const emit = async (ev, e = {}) => { for (const h of handlers.get(ev) || []) await h(e, ctx); };
-    await ext(pi);
+    await ext(pi, { ackDelayMs: 50 });
     await emit("session_start");
 
     const turn = async (prompt) => {
       await emit("before_agent_start", { prompt, systemPrompt: "x", systemPromptOptions: { sections: {} } });
       await emit("agent_start");
       await emit("tool_execution_start", { toolName: "bash", toolCallId: "1", args: {} });
-      await sleep(10300);
+      await sleep(90);
       await emit("agent_end", { messages: [] });
       await emit("agent_settled", { aborted: false });
     };
@@ -277,7 +278,13 @@ describe("slow-turn acknowledgement through the extension hooks", () => {
     r.queueUpdate(userUpdate("再看看", 7, 2));
     await tg("getUpdates", { offset: 2 });
     await turn("[telegram] 再看看");
-    assert.equal(acks(r.calls).length, 1, "bubbles off: none");
+    assert.equal(acks(r.calls).length, 2, "bubbles off only disables bubble splitting, not slow ack");
+
+    for (const h of handlers.get("cmd:poke")) await h("telegram ack off", ctx);
+    r.queueUpdate(userUpdate("第三次", 7, 3));
+    await tg("getUpdates", { offset: 3 });
+    await turn("[telegram] 第三次");
+    assert.equal(acks(r.calls).length, 2, "telegram ack off disables slow ack");
 
     await emit("session_shutdown");
     rmSync(agentDir, { recursive: true, force: true });

@@ -253,7 +253,7 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     const { toBubbles } = await import("../src/bubbles.ts");
     assert.deepEqual(
       sentTexts,
-      toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false }),
+      toBubbles(text, { limit: TELEGRAM_LIMIT, splitSingleNewlines: false }),
     );
   });
 
@@ -493,7 +493,7 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     // draft mode agent_end: clearPreview clears the draft, then sendTextReply chunks
     for (const c of chunks) await tg("sendMessage", { chat_id: 21, text: c });
 
-    const bubbles = toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
+    const bubbles = toBubbles(text, { limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
     assert.deepEqual(m.visible(21), bubbles, "chat should show exactly the bubbles");
     assert.equal(squash(m.visible(21).join("")), squash(text), "content complete and not duplicated");
   });
@@ -516,7 +516,7 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     // agent_end: clearPreview does not delete message-mode preview; sendTextReply chunks
     for (const c of telegramChunks(text)) await tg("sendMessage", { chat_id: 22, text: c });
 
-    const bubbles = toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
+    const bubbles = toBubbles(text, { limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
     assert.deepEqual(m.visible(22), bubbles, "chat should show exactly the bubbles");
     assert.equal(squash(m.visible(22).join("")), squash(text), "content complete and not duplicated");
   });
@@ -534,7 +534,7 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     for (const c of telegramChunks(text)) await tg("sendMessage", { chat_id: 23, text: c });
     await new Promise((r) => setTimeout(r, 60));
 
-    const bubbles = toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
+    const bubbles = toBubbles(text, { limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
     assert.deepEqual(m.visible(23), bubbles);
   });
 
@@ -549,7 +549,7 @@ describe("telegram bubble fetch wrap — pi-telegram sequences", () => {
     ctrl.arm(text);
     for (const c of telegramChunks(text)) await tg("sendMessage", { chat_id: 24, text: c });
     await new Promise((r) => setTimeout(r, 60));
-    const bubbles = toBubbles(text, { maxBubbles: 8, limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
+    const bubbles = toBubbles(text, { limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
     // Known limitation: a message-mode preview that never reached the final text is
     // left in place by pi-telegram (clearPreview does not delete it) and we cannot
     // safely tell it apart from an earlier delivered message, so it stays above the bubbles.

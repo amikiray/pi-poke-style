@@ -138,12 +138,44 @@ if (!transformer) throw new Error("markdown transformer not registered");
 const shown = transformer("a\n\nb", { messageType: "assistant", isStreaming: false });
 if (!shown.includes("····")) throw new Error("terminal bubbles not applied");
 
+// default persona is perlica
+if (!event.systemPromptOptions.sections.poke_style.includes("Perlica")) {
+  throw new Error("expected default perlica persona in style section");
+}
+
+// switch to pure Poke (none)
+for (const h of handlers.get("cmd:poke") || []) await h("persona none", ctx);
+const event5 = {
+  messageType: "user",
+  prompt: "yo",
+  systemPrompt: "You are Pi.",
+  systemPromptOptions: { sections: {} },
+};
+for (const h of handlers.get("before_agent_start") || []) await h(event5, ctx);
+if (event5.systemPromptOptions.sections.poke_style.includes("Perlica")) {
+  throw new Error("expected perlica persona removed after /poke persona none");
+}
+
+// switch back to perlica
+for (const h of handlers.get("cmd:poke") || []) await h("use perlica", ctx);
+const event6 = {
+  messageType: "user",
+  prompt: "嗨",
+  systemPrompt: "You are Pi.",
+  systemPromptOptions: { sections: {} },
+};
+for (const h of handlers.get("before_agent_start") || []) await h(event6, ctx);
+if (!event6.systemPromptOptions.sections.poke_style.includes("Perlica")) {
+  throw new Error("expected perlica persona restored after /poke use perlica");
+}
+
 console.log("harness ok");
-console.log("- injected style section");
+console.log("- injected style section (default perlica + pure Poke)");
 console.log("- forceSystemPrompt path appends <poke_style>");
 console.log("- custom turn without prompt works");
 console.log("- lint feedback carried to next turn");
 console.log("- /poke off clears section");
+console.log("- /poke persona none & /poke use perlica switch cleanly");
 console.log("- telegram prompt gets delivery notes");
 console.log("- terminal bubble transformer works");
 

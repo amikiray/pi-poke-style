@@ -1,17 +1,3 @@
-/**
- * Telegram platform adapter (badlogic/pi-telegram and @llblab/pi-telegram).
- *
- * Live delivery still observes Bot API traffic in telegram-bubbles-fetch.ts so we
- * do not fork either bridge. That wrap now drives bubble sends through
- * delivery-core.deliverBubbles() — plain HTTP sendMessage with BUBBLE_PAUSE_MS,
- * plus optional draft reveal / typing when the client supports them.
- *
- * createSink() is for a future direct-HTTP Telegram client (or tests) that does
- * not sit behind a bridge fetch wrap.
- *
- * Mid-turn steering (no reaction/emoji) lives in telegram-steer.ts / telegram-llblab.ts.
- */
-
 import {
   BUBBLE_PAUSE_MS,
   type ChatCapabilities,
@@ -25,47 +11,69 @@ export const TELEGRAM_CAPABILITIES: ChatCapabilities = {
 };
 
 export interface TelegramSinkOptions {
-  /** POST one Bot API method. */
   call: (method: string, body: Record<string, unknown>) => Promise<void>;
-  /** Optional draft reveal; return false to stop animating. */
   showDraft?: (text: string) => Promise<boolean>;
+  extraFields?: Record<string, unknown>;
 }
 
-/** Build a sink that pushes one Telegram message per sendMessage call. */
 export function createTelegramMessageSink(
   chatId: string | number,
   options: TelegramSinkOptions,
 ): EnhancedMessageSink {
   const id = typeof chatId === "number" ? chatId : Number(chatId);
+  const extra = options.extraFields ?? {};
   return {
     async sendMessage(text: string) {
-      await options.call("sendMessage", { chat_id: id, text });
+      await options.call("sendMessage", { ...extra, chat_id: id, text });
     },
     async showDraft(text: string) {
       if (!options.showDraft) return false;
       return options.showDraft(text);
     },
     async showTyping() {
-      await options.call("sendChatAction", { chat_id: id, action: "typing" });
+      const draftExtra: Record<string, unknown> = {};
+      if (extra.message_thread_id !== undefined) {
+        draftExtra.message_thread_id = extra.message_thread_id;
+      }
+      if (extra.business_connection_id !== undefined) {
+        draftExtra.business_connection_id = extra.business_connection_id;
+      }
+      await options.call("sendChatAction", { ...draftExtra, chat_id: id, action: "typing" });
     },
   };
 }
 
-/**
- * Logical adapter. Live Bot API interception uses createTelegramBubbleFetch();
- * createSink builds a real EnhancedMessageSink for direct HTTP / tests.
- */
+export function createDirectTelegramPlatform(
+  botToken: string,
+  fetchFn: typeof fetch = fetch,
+): ChatPlatformAdapter {
+  return {
+    id: "telegram",
+    capabilities: TELEGRAM_CAPABILITIES,
+    createSink(conversationId: string) {
+      return createTelegramMessageSink(conversationId, {
+        async call(method, body) {
+          const res = await fetchFn(`https://api.telegram.org/bot${botToken}/${method}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const data = (await res.json()) as { ok?: boolean; description?: string };
+          if (!data.ok) throw new Error(data.description || `${method} failed`);
+        },
+      });
+    },
+  };
+}
+
 export const telegramPlatform: ChatPlatformAdapter = {
   id: "telegram",
   capabilities: TELEGRAM_CAPABILITIES,
   createSink(conversationId: string) {
-    // Placeholder transport: callers that need a live sink should use
-    // createTelegramMessageSink with their own call(). This keeps the adapter
-    // boundary real without inventing a second Bot API client beside the wrap.
     return createTelegramMessageSink(conversationId, {
       async call() {
         throw new Error(
-          `telegramPlatform.createSink(${conversationId}) needs createTelegramMessageSink({ call }); ` +
+          `telegramPlatform.createSink(${conversationId}) requires createDirectTelegramPlatform(token) or createTelegramMessageSink({ call }); ` +
             `live bridge delivery uses createTelegramBubbleFetch() + deliverBubbles (pause ${BUBBLE_PAUSE_MS}ms).`,
         );
       },

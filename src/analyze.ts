@@ -1,4 +1,4 @@
-/** Analyze a user message for style features we can mirror. */
+import { extractEmojis, stripFencedCode } from "./markdown-spans.ts";
 
 export interface UserStyleFeatures {
   text: string;
@@ -6,6 +6,7 @@ export interface UserStyleFeatures {
   wordCount: number;
   mostlyLowercase: boolean;
   hasEmoji: boolean;
+  emojis: string[];
   hasCjk: boolean;
   hasLatin: boolean;
   languageHint: "zh" | "en" | "mixed" | "other";
@@ -13,8 +14,6 @@ export interface UserStyleFeatures {
   isGreeting: boolean;
 }
 
-const EMOJI_RE =
-  /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/u;
 const CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/;
 const LATIN_RE = /[A-Za-z]/;
 const GREETING_RE =
@@ -22,16 +21,12 @@ const GREETING_RE =
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
 const LATIN_WORD_RE = /[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*/g;
 
-function stripCodeFences(text: string): string {
-  return text.replace(/```[\s\S]*?```/g, " ").trim();
-}
+export { extractEmojis };
 
-/** Latin whitespace-words + each CJK ideograph as one unit (so 中文 isn't always "1 word"). */
 export function countWords(prose: string): number {
   const latin = prose.match(LATIN_WORD_RE)?.length ?? 0;
   const cjk = prose.match(CJK_CHAR_RE)?.length ?? 0;
   if (latin === 0 && cjk === 0) {
-    // Fallback: any non-space token (emoji-only, etc.)
     return prose.split(/\s+/).map((w) => w.trim()).filter(Boolean).length;
   }
   return latin + cjk;
@@ -39,12 +34,13 @@ export function countWords(prose: string): number {
 
 export function analyzeUserStyle(raw: string): UserStyleFeatures {
   const text = (raw ?? "").trim();
-  const prose = stripCodeFences(text);
+  const prose = stripFencedCode(text).trim();
   const letters = prose.replace(/[^A-Za-z]/g, "");
   const lower = letters.replace(/[^a-z]/g, "").length;
   const mostlyLowercase =
     letters.length >= 3 ? lower / letters.length >= 0.85 : false;
-  const hasEmoji = EMOJI_RE.test(prose);
+  const emojis = extractEmojis(prose);
+  const hasEmoji = emojis.length > 0;
   const hasCjk = CJK_RE.test(prose);
   const hasLatin = LATIN_RE.test(prose);
   let languageHint: UserStyleFeatures["languageHint"] = "other";
@@ -60,6 +56,7 @@ export function analyzeUserStyle(raw: string): UserStyleFeatures {
     wordCount,
     mostlyLowercase,
     hasEmoji,
+    emojis,
     hasCjk,
     hasLatin,
     languageHint,
@@ -68,18 +65,22 @@ export function analyzeUserStyle(raw: string): UserStyleFeatures {
   };
 }
 
-/** Human-readable block injected into the style section each turn. */
 export function formatStyleHints(features: UserStyleFeatures): string {
+  const emojiHint = features.hasEmoji
+    ? features.emojis.length > 0
+      ? `present — you may use at most one common emoji, never reusing ${features.emojis.join(" ")}`
+      : "present — you may use at most one common emoji, different from theirs"
+    : "none — do not use emoji";
   const lines: string[] = [
     "Current user message style (computed, follow it):",
     `- length: ${features.length} chars, ~${features.wordCount} words` +
-      (features.isShort ? " (short — keep your reply short)" : ""),
+      (features.isShort ? " (short — keep your reply to a few words or one short line unless they asked for info)" : ""),
     `- casing: ${features.mostlyLowercase ? "mostly lowercase" : "mixed/normal"}`,
-    `- emoji: ${features.hasEmoji ? "present — you may use at most one, different from theirs" : "none — do not lead with emoji"}`,
+    `- emoji: ${emojiHint}`,
     `- language hint: ${features.languageHint}`,
   ];
   if (features.isGreeting) {
-    lines.push("- this looks like a greeting — reply briefly, do not pitch help");
+    lines.push("- this looks like a greeting — reply briefly like a friend texting, do not pitch help");
   }
   return lines.join("\n");
 }

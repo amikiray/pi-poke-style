@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { toBubbles, formatTerminalBubbles, typingDelayMs, utf16Length, TELEGRAM_LIMIT } from "../src/bubbles.ts";
+import { toBubbles, formatTerminalBubbles, utf16Length, TELEGRAM_LIMIT } from "../src/bubbles.ts";
 
 describe("toBubbles", () => {
   it("splits on blank lines", () => {
@@ -38,7 +38,7 @@ describe("toBubbles", () => {
     const body = Array.from({ length: 50 }, () => line).join("\n");
     const fence = "```" + lang + "\n" + body + "\n```";
     const limit = 400;
-    const bubbles = toBubbles(fence, { maxBubbles: 20, limit });
+    const bubbles = toBubbles(fence, { limit });
     assert.ok(bubbles.length >= 2, "expected multiple parts");
     for (const b of bubbles) {
       assert.ok(b.startsWith("```ts\n"), `missing open fence: ${b.slice(0, 20)}`);
@@ -50,7 +50,7 @@ describe("toBubbles", () => {
   it("utf16Length matches JS string length (Telegram units)", () => {
     assert.equal(utf16Length("hi"), 2);
     assert.equal(utf16Length("嗨"), 1);
-    assert.equal(utf16Length("🙂"), 2); // surrogate pair
+    assert.equal(utf16Length("🙂"), 2);
     assert.equal(TELEGRAM_LIMIT, 4096);
   });
 
@@ -58,17 +58,12 @@ describe("toBubbles", () => {
     const parts = Array.from({ length: 41 }, (_, i) => `第 ${i} 段，` + "内容".repeat(30));
     const text = parts.join("\n\n");
     assert.ok(text.length < 4096);
-    const bubbles = toBubbles(text, { maxBubbles: 8, limit: 4096 });
+    const bubbles = toBubbles(text, { limit: 4096 });
     assert.deepEqual(bubbles, parts);
   });
 
   it("formatTerminalBubbles inserts separators", () => {
     const out = formatTerminalBubbles("a\n\nb");
     assert.match(out, /····/);
-  });
-
-  it("typingDelayMs scales with length", () => {
-    assert.ok(typingDelayMs("hi") < typingDelayMs("x".repeat(100)));
-    assert.ok(typingDelayMs("x".repeat(10000)) <= 1200);
   });
 });
