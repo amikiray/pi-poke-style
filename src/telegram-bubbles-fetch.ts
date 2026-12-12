@@ -87,6 +87,122 @@ export function extractRichMessageText(rich: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Rich (markdown) content -> the ordinary text the plain sendMessage path delivers.
+ *
+ * Before llblab, badlogic/pi-telegram sent the assistant text with sendMessage /
+ * sendMessageDraft and no parse_mode, so whatever the model wrote was shown as-is.
+ * The style asks for plain text in chat, so normally nothing changes here. When the
+ * model did write markdown, rich rendering would have hidden the markers; sending
+ * them through plain sendMessage would show them raw. So formatting markers that
+ * rich rendering consumes are removed and their text kept: headings, bold, italic,
+ * strikethrough, inline code, links ("label (url)"), blockquote markers, and the
+ * fence lines around code blocks (code itself stays exact). List markers stay, as
+ * plain text lists always showed them. Fenced and inline code are never rewritten.
+ */
+export function richMarkdownToPlainText(markdown: string): string {
+  const lines = (markdown ?? "").replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let fence: { marker: string; length: number } | undefined;
+  for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (
+        fenceMatch &&
+        fenceMatch[1]![0] === fence.marker &&
+        fenceMatch[1]!.length >= fence.length &&
+        fenceMatch[2]!.trim() === ""
+      ) {
+        fence = undefined;
+        continue; // drop closing fence line
+      }
+      out.push(line); // code stays exact
+      continue;
+    }
+    if (fenceMatch) {
+      fence = { marker: fenceMatch[1]![0]!, length: fenceMatch[1]!.length };
+      continue; // drop opening fence line (and language tag)
+    }
+    out.push(plainMarkdownLine(line));
+  }
+  return out.join("\n");
+}
+
+function plainInline(text: string): string {
+  // Protect inline code spans first; their content is kept verbatim.
+  const spans: string[] = [];
+  let t = text.replace(/(`+)([^`]*?)\1/g, (_m, _ticks, code: string) => {
+    spans.push(code);
+    return `\u0000${spans.length - 1}\u0000`;
+  });
+  // Images and links.
+  t = t.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, alt: string) => alt);
+  t = t.replace(
+    /\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
+    (_m, label: string, url: string) => {
+      const clean = url.replace(/^<|>$/g, "");
+      return label.trim() === clean ? label : `${label} (${clean})`;
+    },
+  );
+  // Bold / italic / strikethrough. Delimiters must hug non-space content.
+  t = t.replace(/\*\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*\*/g, "$1");
+  t = t.replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, "$1");
+  t = t.replace(/__(?=\S)([\s\S]+?)(?<=\S)__/g, "$1");
+  t = t.replace(/~~(?=\S)([\s\S]+?)(?<=\S)~~/g, "$1");
+  t = t.replace(/(^|[^\p{L}\p{N}*\\])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\p{L}\p{N}*])/gu, "$1$2");
+  t = t.replace(/(^|[^\p{L}\p{N}_\\])_(?=\S)([^_\n]+?)(?<=\S)_(?![\p{L}\p{N}_])/gu, "$1$2");
+  // Markdown escapes of punctuation.
+  t = t.replace(/\\([\\`*_{}\[\]()#+\-.!>~|])/g, "$1");
+  return t.replace(/\u0000(\d+)\u0000/g, (_m, i: string) => spans[Number(i)] ?? "");
+}
+
+function plainMarkdownLine(line: string): string {
+  let l = line;
+  // Blockquote markers (possibly nested).
+  l = l.replace(/^(\s{0,3})(?:> ?)+/, "$1");
+  // Headings: "## Title" -> "Title"; closing hashes dropped too.
+  const h = /^(\s{0,3})#{1,6}\s+(.*?)\s*#*\s*$/.exec(l);
+  if (h) l = h[1]! + h[2]!;
+  return plainInline(l);
+}
+
+const HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  "#39": "'",
+  apos: "'",
+  nbsp: " ",
+};
+
+/** Rich HTML content -> ordinary text: tags removed, entities decoded. */
+export function richHtmlToPlainText(html: string): string {
+  return (html ?? "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/?[a-zA-Z][^>]*>/g, "")
+    .replace(/&(#39|amp|lt|gt|quot|apos|nbsp);/g, (_m, e: string) => HTML_ENTITIES[e] ?? _m);
+}
+
+interface RichPlain {
+  text: string;
+  /** parse_mode for the plain send, when the conversion produced Telegram HTML. */
+  parseMode?: "HTML";
+}
+
+/**
+ * Convert a rich_message payload to ordinary text delivery. Markdown and HTML
+ * become plain text (no parse_mode), the same as the plain sendMessage path.
+ */
+export function richMessageToPlain(rich: unknown): RichPlain | undefined {
+  if (!rich || typeof rich !== "object") return undefined;
+  const r = rich as Record<string, unknown>;
+  if (typeof r.markdown === "string") return { text: richMarkdownToPlainText(r.markdown) };
+  if (typeof r.html === "string") return { text: richHtmlToPlainText(r.html) };
+  // Block-built rich messages (tool activity, media) are not assistant text: leave them.
+  return undefined;
+}
+
 /** Body text for either plain sendMessage or rich sendRichMessage* calls. */
 export function telegramOutboundText(
   method: string,
@@ -388,18 +504,22 @@ export function createTelegramBubbleFetch(options?: {
     draftChat(token, chatId, draftId, true);
   };
 
+  /**
+   * Text to deliver for a bubble. Chats fed by llblab rich calls get the rich
+   * markdown converted to ordinary text; plain chats are unchanged.
+   */
+  const plainForChat = (chatId: number, text: string): string =>
+    draftChats.get(chatId)?.rich === true ? richMarkdownToPlainText(text) : text;
+
   /** Send a non-empty draft for the animation. Returns false if it failed. */
   const animDraft = async (token: string, chatId: number, text: string): Promise<boolean> => {
     // Never send an empty draft ("Thinking…" placeholder) or a dots-only draft (six dots).
     if (!text.trim() || /^(\.\.\.|…)$/.test(text.trim())) return true;
     const d = draftChat(token, chatId);
     try {
-      const url = d.rich
-        ? `https://api.telegram.org/bot${token}/sendRichMessageDraft`
-        : `https://api.telegram.org/bot${token}/sendMessageDraft`;
-      const body = d.rich
-        ? { chat_id: chatId, draft_id: d.draftId || 1, rich_message: { markdown: text } }
-        : { chat_id: chatId, draft_id: d.draftId || 1, text };
+      // Always the plain draft path, even when llblab delivered rich drafts.
+      const url = `https://api.telegram.org/bot${token}/sendMessageDraft`;
+      const body = { chat_id: chatId, draft_id: d.draftId || 1, text };
       const res = await baseFetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -435,7 +555,8 @@ export function createTelegramBubbleFetch(options?: {
     if (!d || d.animOff) return false;
     noteVisible(chatId);
     await sleepFn(DOTS_MS);
-    for (const p of revealPrefixes(bubble)) {
+    // Reveal the text the user will actually receive (plain for rich chats).
+    for (const p of revealPrefixes(plainForChat(chatId, bubble))) {
       if (!(await animDraft(token, chatId, p))) {
         d.animOff = true;
         break;
@@ -448,21 +569,17 @@ export function createTelegramBubbleFetch(options?: {
   const isPrefixOf = (prefix: string[], all: string[]): boolean =>
     prefix.length <= all.length && prefix.every((b, i) => norm(b) === norm(all[i]!));
 
-    const sendOne = async (token: string, chatId: number, text: string): Promise<void> => {
-    const rich = draftChats.get(chatId)?.rich === true;
-    const url = rich
-      ? `https://api.telegram.org/bot${token}/sendRichMessage`
-      : `https://api.telegram.org/bot${token}/sendMessage`;
-    const body = rich
-      ? { chat_id: chatId, rich_message: { markdown: text } }
-      : { chat_id: chatId, text };
+  const sendOne = async (token: string, chatId: number, text: string): Promise<void> => {
+    // Always ordinary sendMessage (rich content is converted to plain text).
+    const url = `https://api.telegram.org/bot${token}/sendMessage`;
+    const body: Record<string, unknown> = { chat_id: chatId, text: plainForChat(chatId, text) };
     const res = await baseFetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     });
     const data = (await res.json()) as { ok?: boolean; description?: string };
-    if (!data.ok) throw new Error(data.description || (rich ? "sendRichMessage failed" : "sendMessage failed"));
+    if (!data.ok) throw new Error(data.description || "sendMessage failed");
   };
 
 /** Handle one streaming draft update: commit finished bubbles, show only the tail. */
@@ -516,6 +633,9 @@ export function createTelegramBubbleFetch(options?: {
     if (st.committed.length > 0 && !isPrefixOf(st.committed, complete)) {
       // Already-sent bubbles no longer match; stop committing and show the draft as-is.
       noteVisible(chatId);
+      if (body.__richDraft === true) {
+        return forwardRichAsPlain(token, "sendRichMessageDraft", body, init, input);
+      }
       return baseFetch(input, init);
     }
     for (let i = st.committed.length; i < complete.length; i++) {
@@ -598,17 +718,15 @@ export function createTelegramBubbleFetch(options?: {
     let sent = 0;
     const draft = draftChats.get(chatId);
     const useDrafts = !!(draft && !draft.animOff);
+    // Convert rich markdown once, before the reveal prefixes are cut, so drafts
+    // never show half-open markers; the sink then sends the plain text as-is.
+    bubbles = bubbles.map((b) => plainForChat(chatId, b));
     const sink: EnhancedMessageSink = {
       async sendMessage(text: string) {
         if (ackSending) await awaitAckSettled();
         noteVisible(chatId);
-        const rich = draftChats.get(chatId)?.rich === true;
-        const url = rich
-          ? `https://api.telegram.org/bot${token}/sendRichMessage`
-          : `https://api.telegram.org/bot${token}/sendMessage`;
-        const body = rich
-          ? { chat_id: chatId, rich_message: { markdown: text } }
-          : { chat_id: chatId, text };
+        const url = `https://api.telegram.org/bot${token}/sendMessage`;
+        const body: Record<string, unknown> = { chat_id: chatId, text };
         const res = await baseFetch(url, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -619,7 +737,7 @@ export function createTelegramBubbleFetch(options?: {
           result?: { message_id?: number };
           description?: string;
         };
-        if (!data.ok) throw new Error(data.description || (rich ? "sendRichMessage failed" : "sendMessage failed"));
+        if (!data.ok) throw new Error(data.description || "sendMessage failed");
         if (sent === 0) {
           firstResult = data.result;
           if (data.result?.message_id !== undefined) {
@@ -1063,7 +1181,53 @@ export function createTelegramBubbleFetch(options?: {
     }
   };
 
+  /**
+   * Deliver an intercepted llblab rich call as ordinary text: sendRichMessage ->
+   * sendMessage, sendRichMessageDraft -> sendMessageDraft. Markdown/HTML markers
+   * are converted to the plain text the plain path would show. Other fields
+   * (thread, reply parameters, keyboard, link preview) are kept. Rich payloads
+   * without markdown/html text (e.g. block-built activity or media) pass through.
+   */
+  const forwardRichAsPlain = async (
+    token: string,
+    method: string,
+    body: Record<string, unknown>,
+    init: RequestInit | undefined,
+    input: RequestInfo | URL,
+  ): Promise<Response> => {
+    const rich = body.rich_message;
+    const plain =
+      rich && typeof rich === "object" && !Array.isArray(rich)
+        ? richMessageToPlain(rich)
+        : undefined;
+    if (!plain) return baseFetch(input, init);
+    const draft = method === "sendRichMessageDraft";
+    if (draft && (!plain.text.trim() || /^(\.\.\.|…)$/.test(plain.text.trim()))) {
+      // Never forward an empty or dots-only draft.
+      return jsonResponse(true);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(body)) {
+      if (k !== "rich_message" && k !== "__richDraft") out[k] = v;
+    }
+    out.text = plain.text;
+    if (plain.parseMode) out.parse_mode = plain.parseMode;
+    return baseFetch(
+      `https://api.telegram.org/bot${token}/${draft ? "sendMessageDraft" : "sendMessage"}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(out),
+        ...(init?.signal ? { signal: init.signal } : {}),
+      },
+    );
+  };
+
   const wrapped: FetchFn = async (input: RequestInfo | URL, init?: RequestInit) => {
+    let token = "";
+    let method = "";
+    let body: Record<string, unknown> | null = null;
+    let chatId: number | undefined;
     try {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const match = BOT_API_RE.exec(url);
@@ -1071,10 +1235,10 @@ export function createTelegramBubbleFetch(options?: {
         return baseFetch(input, init);
       }
 
-      const token = match[1]!;
-      const method = match[2]!;
-      const body = parseBody(init);
-      const chatId = body ? asChatId(body.chat_id) : undefined;
+      token = match[1]!;
+      method = match[2]!;
+      body = parseBody(init);
+      chatId = body ? asChatId(body.chat_id) : undefined;
 
       if (
         chatId !== undefined &&
@@ -1135,6 +1299,7 @@ export function createTelegramBubbleFetch(options?: {
         if (typeof draftText === "string") {
           if (method === "sendRichMessageDraft") markRichChat(token, chatId, body.draft_id);
           const draftBody: Record<string, unknown> = { ...body, text: draftText };
+          if (method === "sendRichMessageDraft") draftBody.__richDraft = true;
           const prevChain = draftChains.get(chatId) ?? Promise.resolve();
           const run = prevChain.catch(() => {}).then(() => handleDraft(token, chatId, draftBody, init, input));
           draftChains.set(chatId, run.then(() => undefined, () => undefined));
@@ -1206,10 +1371,12 @@ export function createTelegramBubbleFetch(options?: {
               if (bubbles.length <= 1) {
                 armed = undefined;
                 await animateBeforeBubble(token, chatId, text);
-                return baseFetch(input, init);
+                return forwardRichAsPlain(token, method, body, init, input);
               }
               const long = expected.length > TELEGRAM_RICH_LIMIT;
-              if (!claimTakeover(chatId, undefined, { long })) return baseFetch(input, init);
+              if (!claimTakeover(chatId, undefined, { long })) {
+                return forwardRichAsPlain(token, method, body, init, input);
+              }
               if (long) {
                 armed.swallowChatId = chatId;
                 armed.chunks = undefined;
@@ -1228,10 +1395,10 @@ export function createTelegramBubbleFetch(options?: {
               const bubbles = computeBubbles(expected, maxBubbles);
               if (bubbles.length <= 1) {
                 armed = undefined;
-                return baseFetch(input, init);
+                return forwardRichAsPlain(token, method, body, init, input);
               }
               if (!claimTakeover(chatId, undefined, { long: true, consumesFirstChunk: true })) {
-                return baseFetch(input, init);
+                return forwardRichAsPlain(token, method, body, init, input);
               }
               armed.swallowChatId = chatId;
               armed.chunks = undefined;
@@ -1239,6 +1406,9 @@ export function createTelegramBubbleFetch(options?: {
             }
           }
         }
+        // Any other text rich send for this chat (unarmed reply, formatting that
+        // differs from the armed text, ...) still goes out as ordinary text.
+        return forwardRichAsPlain(token, method, body, init, input);
       }
 
       // Final draft-mode delivery (sendMessage of the full text) or the first
@@ -1411,6 +1581,13 @@ export function createTelegramBubbleFetch(options?: {
         return res;
       }
 
+      if (method === "sendRichMessageDraft" && body) {
+        return forwardRichAsPlain(token, method, body, init, input);
+      }
+      if (method === "sendRichMessage" && body && chatId !== undefined) {
+        return forwardRichAsPlain(token, method, body, init, input);
+      }
+
       return baseFetch(input, init);
     } catch {
       // Never break pi-telegram with a full-text resend after partial bubble delivery.
@@ -1418,6 +1595,13 @@ export function createTelegramBubbleFetch(options?: {
         return jsonResponse({ message_id: 0, partial: true });
       }
       try {
+        if (
+          (method === "sendRichMessage" || method === "sendRichMessageDraft") &&
+          body &&
+          chatId !== undefined
+        ) {
+          return await forwardRichAsPlain(token, method, body, init, input);
+        }
         return await baseFetch(input, init);
       } catch (err) {
         throw err;
