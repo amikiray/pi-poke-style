@@ -30,7 +30,7 @@ describe("style section", () => {
       persona: "perlica",
       features: featuresFromPrompt("嗨"),
       telegram: true,
-      localTime: "2026-12-12 23:14 (Saturday, late night / 深夜熬夜时段（宵夜点）)",
+      localTime: "2026-12-12 23:14 (Saturday, late night / 深夜)",
       previousIssues: [{ code: "bot_let_me_know", message: "客服收尾" }],
     });
     assert.match(withPerlica, /<persona name="Perlica \(佩丽卡\)">/);
@@ -118,7 +118,7 @@ describe("style section", () => {
 
     const turn1 = formatLocalTimeContext({ prompt: promptWithTime });
     assert.equal(turn1.timeZone, "Asia/Hong_Kong");
-    assert.equal(turn1.line, "2026-12-13 00:07 (Sunday, late night / 深夜熬夜时段（宵夜点）)");
+    assert.equal(turn1.line, "2026-12-13 00:07 (Sunday, late night / 深夜)");
     assert.ok(!turn1.line.includes("Hong_Kong"));
 
     const turn2 = formatLocalTimeContext({
@@ -126,6 +126,6 @@ describe("style section", () => {
       now: new Date("2026-12-12T16:08:00Z"),
       timeZone: turn1.timeZone,
     });
-    assert.equal(turn2.line, "2026-12-13 00:08 (Sunday, late night / 深夜熬夜时段（宵夜点）)");
+    assert.equal(turn2.line, "2026-12-13 00:08 (Sunday, late night / 深夜)");
   });
 });
