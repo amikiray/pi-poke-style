@@ -80,7 +80,7 @@ describe("delivery-core", () => {
     const a = pickAckPhrase("看看天气", { randomFn: () => 0 });
     const b = pickAckPhrase("看看天气", { lastPhrase: a, randomFn: () => 0 });
     assert.notEqual(a, b);
-    assert.ok(["Let me check", "One sec, I'll take a look", "Let me have a look"].includes(pickAckPhrase("check hangzhou", { randomFn: () => 0 })));
+    assert.ok(["Give me a sec", "One sec"].includes(pickAckPhrase("check hangzhou", { randomFn: () => 0 })));
   });
 });
 

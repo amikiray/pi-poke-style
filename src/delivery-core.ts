@@ -15,8 +15,9 @@ import { toBubbles, type BubbleOptions } from "./bubbles.ts";
 /** Pause before each bubble on every platform (Telegram and plain HTTP alike). */
 export const BUBBLE_PAUSE_MS = 450;
 
-export const ACK_PHRASES_ZH = ["我去看看", "我查一下", "稍等，我看看", "我看一下", "稍等，我查查"] as const;
-export const ACK_PHRASES_EN = ["Let me check", "One sec, I'll take a look", "Let me have a look"] as const;
+/** A pause, not a claim that something is being looked up. */
+export const ACK_PHRASES_ZH = ["等我一下", "稍等我一下"] as const;
+export const ACK_PHRASES_EN = ["Give me a sec", "One sec"] as const;
 
 export interface ChatCapabilities {
   /** Platform can show a live draft / partial message the user sees. */

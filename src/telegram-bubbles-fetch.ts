@@ -936,16 +936,18 @@ export function createTelegramBubbleFetch(options?: {
 
 
   // ---------------------------------------------------------------------------
-  // Slow-turn acknowledgement ("我去看看").
+  // Slow-turn acknowledgement ("等我一下").
   //
-  // When a Telegram turn starts calling tools and about 3 s have passed since
+  // When a Telegram turn starts calling tools and about 10 s have passed since
   // the user's message arrived, and nothing of the reply is visible yet, send
-  // one short real bubble so the user knows the message was picked up. At most
+  // one short real bubble so the user knows the message was picked up.
+  // The wait is long enough that a brief tool detour before a casual reply
+  // finishes first, and the phrase is a pause rather than "I'm checking". At most
   // one per turn. Never a draft, so the empty-draft and dots-draft guards are
   // untouched. The acknowledgement goes through baseFetch directly, so it is
   // never mistaken for pi-telegram's delivery.
   // ---------------------------------------------------------------------------
-  const ackDelayMs = options?.ackDelayMs ?? 3000;
+  const ackDelayMs = options?.ackDelayMs ?? 10000;
   const ackFetchTimeoutMs = options?.ackFetchTimeoutMs ?? 8000;
   const ackWaitCapMs = options?.ackWaitCapMs ?? 8000;
   const nowFn = options?.nowFn ?? Date.now;
