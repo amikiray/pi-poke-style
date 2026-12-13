@@ -57,6 +57,7 @@ import {
 import type { ChatPlatformId, PlatformTransportController } from "./platforms/types.ts";
 import {
   deleteMatchingScopeEntries,
+  getExternalMemoryProvider,
   registerStyleModule,
   resetStyleScopesAcrossModules,
   type StyleRuntimeModule,
@@ -404,6 +405,7 @@ export default function pokeStyleExtension(
   let lastCtx: ExtensionContext | undefined;
   const convStates = new Map<string, ConversationTurnState>();
   let lastConvKey = "local:default";
+  let lastRawPrompt: string | undefined;
   let lastTurnGroupId: string | undefined;
   let lastUserFeatures: ReturnType<typeof featuresFromPrompt> | undefined;
   let lastTurnPlatform: ChatPlatformId | undefined;
@@ -832,7 +834,7 @@ export default function pokeStyleExtension(
 
   let unregisterModule = registerStyleModule(moduleEntry);
 
-  if (typeof pi.registerTool === "function") {
+  if (typeof pi.registerTool === "function" && !getExternalMemoryProvider(resolvedAgentDir())) {
     pi.registerTool({
       name: "remember_chat_fact",
       label: "Update Workspace Chat Memory (USER.md / MEMORY.md)",
@@ -878,6 +880,19 @@ export default function pokeStyleExtension(
         }
         const target: MemoryTarget = params.target === "user" ? "user" : "memory";
         const action = params.action === "remove" ? "remove" : "save";
+        const extMem = getExternalMemoryProvider(resolvedAgentDir());
+        if (extMem) {
+          const delegated = await extMem.rememberFact({
+            target,
+            action,
+            fact,
+            prompt: lastRawPrompt,
+          });
+          return {
+            content: [{ type: "text", text: delegated.message }],
+            details: delegated,
+          };
+        }
 
         if (lastTurnGroupId && target === "user") {
           return {
@@ -996,6 +1011,7 @@ export default function pokeStyleExtension(
     configLoaded = true;
     convStates.clear();
     lastConvKey = "local:default";
+    lastRawPrompt = undefined;
     lastTurnGroupId = undefined;
     lastUserFeatures = undefined;
     lastTurnPlatform = undefined;
@@ -1083,7 +1099,8 @@ export default function pokeStyleExtension(
         const ob = config.onebot;
         const usersLabel = ob.allowedUsers.length > 0 ? ob.allowedUsers.length : "all";
         const groupsLabel = ob.allowedGroups.length > 0 ? ob.allowedGroups.length : "all";
-        const mem = inspectWorkspaceMemory(extOptions?.agentDir);
+        const extMem = getExternalMemoryProvider(resolvedAgentDir());
+        const mem = extMem ? extMem.inspectMemory({ prompt: lastRawPrompt }) : inspectWorkspaceMemory(extOptions?.agentDir);
         const pendingLint = convStates.get(lastConvKey)?.previousIssues.length ?? 0;
         const mState = modelRouter.getActiveState(
           ctx as unknown as {
@@ -1551,10 +1568,16 @@ export default function pokeStyleExtension(
         const subTokens = rest ? rest.split(/\s+/) : [];
         const sub = (subTokens[0] ?? "show").toLowerCase();
         const subRest = subTokens.slice(1).join(" ").trim();
+        const extMem = getExternalMemoryProvider(resolvedAgentDir());
 
         if (sub === "show" || sub === "list") {
-          const info = inspectWorkspaceMemory(extOptions?.agentDir);
-          const lines = [`Workspace memory (${info.dir}):`];
+          const info = extMem
+            ? extMem.inspectMemory({ prompt: lastRawPrompt })
+            : inspectWorkspaceMemory(extOptions?.agentDir);
+          const header = extMem
+            ? `Scoped AMR memory (${info.dir}, scope=${info.scopeKey ?? lastConvKey}, episodes=${info.episodeCount ?? 0}):`
+            : `Workspace memory (${info.dir}):`;
+          const lines = [header];
           lines.push(
             info.userItems.length > 0
               ? `USER.md (${info.userItems.length}):\n${info.userItems.map((i) => `- ${i}`).join("\n")}`
@@ -1571,6 +1594,17 @@ export default function pokeStyleExtension(
 
         if ((sub === "user" || sub === "add") && subRest) {
           const target: MemoryTarget = sub === "user" ? "user" : "memory";
+          if (extMem) {
+            const res = await extMem.rememberFact({
+              target,
+              action: "save",
+              fact: subRest,
+              prompt: lastRawPrompt,
+              refreshSnapshot: true,
+            });
+            ctx.ui.notify(res.message, res.ok ? "info" : "warning");
+            return;
+          }
           const res = upsertWorkspaceMemoryFact({
             target,
             fact: subRest,
@@ -1584,6 +1618,17 @@ export default function pokeStyleExtension(
         }
 
         if ((sub === "del" || sub === "rm" || sub === "remove") && subRest) {
+          if (extMem) {
+            const res = await extMem.rememberFact({
+              target: "memory",
+              action: "remove",
+              fact: subRest,
+              prompt: lastRawPrompt,
+              refreshSnapshot: true,
+            });
+            ctx.ui.notify(res.message, res.ok ? "info" : "warning");
+            return;
+          }
           const removed = removeWorkspaceMemoryFact({
             query: subRest,
             agentDir: extOptions?.agentDir,
@@ -1595,6 +1640,11 @@ export default function pokeStyleExtension(
         if (sub === "clear") {
           const target =
             subRest === "user" || subRest === "memory" ? subRest : "all";
+          if (extMem) {
+            const res = await extMem.clearMemory({ target, prompt: lastRawPrompt });
+            ctx.ui.notify(`cleared ${target} scoped memory (${res.removed} item(s))`, "info");
+            return;
+          }
           clearWorkspaceMemory({ target, agentDir: extOptions?.agentDir });
           ctx.ui.notify(`cleared ${target} workspace memory`, "info");
           return;
@@ -1620,6 +1670,7 @@ export default function pokeStyleExtension(
       "prompt" in event && typeof (event as { prompt?: unknown }).prompt === "string"
         ? (event as { prompt: string }).prompt
         : undefined;
+    lastRawPrompt = prompt;
 
     const turnConfig = await applyTurnModelForPrompt(prompt, ctx);
     lastConvKey = turnConfig.scopeKey;
@@ -1674,6 +1725,7 @@ export default function pokeStyleExtension(
     const deliveryPlatform: ChatPlatformId | null =
       lastTurnPlatform && turnConfig[lastTurnPlatform].bubbles ? lastTurnPlatform : null;
 
+    const hasExternalMemory = Boolean(getExternalMemoryProvider(resolvedAgentDir()));
     const section = buildStyleSection({
       persona: turnConfig.persona,
       personaLookup: { agentDir: extOptions?.agentDir },
@@ -1683,9 +1735,9 @@ export default function pokeStyleExtension(
       recentUserTexts: convState.recentUserTexts,
       platform: deliveryPlatform,
       localTime: timeCtx.bucketLine,
-      includeMemory: true,
+      includeMemory: !hasExternalMemory,
       includeUserMemory: !lastTurnGroupId,
-      memoryDir: extOptions?.agentDir,
+      memoryDir: hasExternalMemory ? undefined : extOptions?.agentDir,
     });
 
     if (lastUserFeatures?.text) {

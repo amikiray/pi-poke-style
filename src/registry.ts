@@ -1,6 +1,40 @@
+export interface ExternalMemoryInspectResult {
+  dir: string;
+  scopeKey?: string;
+  userItems: string[];
+  memoryItems: string[];
+  episodeCount?: number;
+}
+
+export interface ExternalMemoryProvider {
+  inspectMemory: (opts?: { prompt?: string; cwd?: string }) => ExternalMemoryInspectResult;
+  rememberFact: (input: {
+    target?: "user" | "memory" | "topic";
+    topic?: string;
+    action?: "save" | "remove" | "stale";
+    fact: string;
+    prompt?: string;
+    cwd?: string;
+    refreshSnapshot?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    total?: number;
+    appliedCount?: number;
+    blocked?: string;
+    message: string;
+  }>;
+  clearMemory: (opts?: {
+    target?: "user" | "memory" | "all";
+    prompt?: string;
+    cwd?: string;
+  }) => Promise<{ removed: number }>;
+  reloadSnapshots?: () => void;
+}
+
 export interface StyleRuntimeModule {
   id: string;
   agentDir?: string;
+  externalMemory?: ExternalMemoryProvider;
   getState: (scope?: string) => Record<string, unknown>;
   patchConfig: (
     patch: Record<string, unknown>,
@@ -23,6 +57,20 @@ export function getStyleModuleRegistry(): Map<string, StyleRuntimeModule> {
 
 export function scopedRegistryKey(id: string, agentDir: string): string {
   return `${id}@${agentDir}`;
+}
+
+export function getExternalMemoryProvider(agentDir?: string): ExternalMemoryProvider | undefined {
+  const reg = getStyleModuleRegistry();
+  if (agentDir) {
+    const exact = reg.get(scopedRegistryKey("scoped-memory", agentDir));
+    if (exact?.externalMemory) return exact.externalMemory;
+    const unScoped = reg.get("scoped-memory");
+    if (unScoped?.externalMemory && (!unScoped.agentDir || unScoped.agentDir === agentDir)) {
+      return unScoped.externalMemory;
+    }
+    return undefined;
+  }
+  return reg.get("scoped-memory")?.externalMemory;
 }
 
 export function registerStyleModule(entry: StyleRuntimeModule): () => void {
