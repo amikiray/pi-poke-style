@@ -1,78 +1,60 @@
 # pi-poke-style
 
-给 Pi coding agent 加上原汁原味的 Poke 短信聊天风格与**可插拔外置人格系统**：基础风格层与角色人格彻底解耦，自带《明日方舟：终末地》佩丽卡（Perlica）外置人格，支持随时切换自定义人格或切回纯 Poke 模式；在**不修改**上游 Telegram 或 OneBot v11 桥接扩展源码的前提下，同时兼容 **Telegram**（Bot API `fetch`）与 **OneBot v11**（正向 WebSocket `ws://` / `wss://` 及 HTTP Action），提供多气泡拆分、打字草稿揭示、慢轮次应答、进行中插话与中文标点整理。
+给 Pi coding agent 加上原汁原味的 Poke 短信聊天风格、**可插拔外置人格系统**与**统一实时控制面**：基础风格层与角色人格彻底解耦，自带佩丽卡（Perlica）外置人格，支持随时切换自定义人格、按会话作用域（Scope）路由不同模型或切回纯 Poke 模式；在**不修改**上游桥接源码的前提下，同时支持 **Telegram**、**OneBot v11** 与 **Web Studio（`pi-poke-web`）**，提供多气泡拆分、打字草稿揭示、慢轮次应答、进行中插话、KV 提示词缓存稳态优化与中文标点整理。
 
 ## 架构概览
 
 ```text
 src/
-├── index.ts                      # Pi 扩展入口：多平台路由、/poke 命令、防碰撞提示词合并
-├── config.ts                     # Telegram / OneBot 独立开关、群聊 @ 与白名单配置及旧版平滑迁移
-├── envelope.ts                   # 跨平台提示词信封（[telegram] / [onebot] / [qq] / [napcat]）识别、剥离与墙钟时间提取
+├── index.ts                      # Pi 扩展入口：多平台路由、/poke 命令、模型切换守卫与外部记忆握手
+├── control.ts                    # Slim v2 统一控制门面（配置/人设/模型/词库原子热更新 API）
+├── config.ts                     # Telegram / OneBot / Web 独立开关、作用域覆盖（scopes）与平滑迁移
+├── models.ts                     # 会话级模型路由器（scope > persona > baseline 自动切模与基线恢复）
+├── registry.ts                   # 跨扩展运行时模块注册表与 ExternalMemoryProvider 记忆委派协议
+├── memory.ts                     # 内置轻量文件记忆（挂载 pi-scoped-memory 时自动礼让）
+├── envelope.ts                   # 跨平台信封（[telegram] / [onebot] / [qq] / [napcat] / [web]）解析、折叠历史剥离与时间提取
 ├── markdown-spans.ts             # CommonMark 围栏/多反引号行内代码扫描、UTF-16 代理对安全切分、Emoji 规范化
-├── style.ts                      # 外置人格层 + 纯 Poke 基础层 + 平台投递提示拼装（带 mtime 缓存）
-├── personas.ts                   # 外置人格发现、YAML frontmatter 解析与用户目录同名覆盖
-├── analyze.ts                    # 用户消息风格特征提取（长度、大小写、语言、具体 Emoji）
-├── lint.ts                       # 回复后 Poke 原生规则检查（客服套话、Emoji 先发/复用、短消息长度失衡）
-├── bubbles.ts                    # 围栏感知的气泡切分与流式稳定段落识别
-├── delivery-core.ts              # 平台无关气泡发送编排核心（停顿、可选打字动画/正在输入、逐条发送）
-├── punctuation.ts                # 出站中文标点改写与句末句号剥离（保护代码块、HTML、CQ 码与网址）
+├── style.ts                      # 外置人格 + 纯 Poke 基础层 + 小时级稳态时间桶 + 平台投递提示拼装
+├── personas.ts                   # 外置人格发现、YAML frontmatter（含 model/thinking）解析与同名覆盖
+├── analyze.ts                    # 用户消息风格特征提取（离散长度档位、语言、具体 Emoji）
+├── lint.ts                       # 回复后规则检查（客服套话、Emoji 先发/复用、短消息失衡、句式自重复检测）
+├── bubbles.ts                    # 围栏感知的气泡切分、流式稳定段落识别与出站内部标签净化
+├── delivery-core.ts              # 平台无关气泡发送编排核心（停顿、草稿揭示/正在输入、逐条发送）
+├── punctuation.ts                # 出站中文标点改写与句末句号剥离（保护代码块、HTML、CQ 码与链接）
 ├── display.ts                    # 终端 TUI 气泡视觉分隔渲染器
-├── proxies/
-│   ├── fetch-proxy.ts            # 支持多控制器链式安装/任意顺序卸载的 globalThis.fetch 代理
-│   └── websocket-proxy.ts        # 非破坏性 globalThis.WebSocket 代理（自动识别 OneBot 帧，零入侵透传其他连接）
-├── platforms/
-│   ├── types.ts                  # 统一平台传输控制器与直连适配器接口
-│   ├── telegram.ts               # Telegram 消息 Sink 与直连适配器
-│   └── onebot.ts                 # OneBot v11 私聊/群聊消息 Sink 与直连适配器
-├── telegram/
-│   ├── delivery-controller.ts    # 按 chatId 会话隔离的 Telegram Bot API 投递控制器
-│   ├── ack-tracker.ts            # Telegram 慢轮次应答状态机
-│   ├── metadata.ts               # 话题 message_thread_id / 引用 reply_parameters / 键盘元数据透传
-│   ├── rich-to-plain.ts          # llblab rich_message (Markdown/HTML) 转普通文本
-│   └── chunks.ts                 # 上游超长分段重放识别与预览匹配
-└── onebot/
-    ├── delivery-controller.ts    # OneBot v11 正向 WebSocket（单连接及 /event+/api 双连接）与 HTTP 多气泡控制器
-    ├── ack-tracker.ts            # 按 private:<user_id> / group:<group_id> 隔离的慢轮次应答状态机
-    ├── segments.ts               # OneBot 消息段数组与 CQ 码双向解析、引用/@首泡保留及标点整理
-    ├── steer.ts                  # 私聊与群聊（默认 @机器人 触发、白名单、同发送者守卫）进行中插话
-    └── registry.ts               # 全局 OneBot 事件钩子注册表（__piOneBotEventHandlerRegistry__）
+├── proxies/                      # 支持链式安装/任意顺序卸载的 fetch 与 WebSocket 代理
+├── platforms/                    # 统一平台传输控制器接口与直连适配器
+├── telegram/                     # Telegram Bot API 多气泡投递、慢轮次应答与元数据透传
+└── onebot/                       # OneBot v11 正向 WebSocket / HTTP 多气泡投递、群聊 @ 守卫与同发送者插话
 ```
 
-## 风格层与外置人格
+## 核心特性
 
-### 1. 纯净 Poke 基础层（`poke-style.md`）
+### 1. 纯净 Poke 基础层与可插拔人格
+- **纯净基础层（`poke-style.md`）**：统一第一人称实体表达，零客服套话、零铺垫收尾；严格镜像用户句长与 Emoji 习惯（用户未发 Emoji 时不主动先发，不复用刚出现过的同一表情）。
+- **可切换外置人格（`personas/*.md` 与 `$PI_CODING_AGENT_DIR/personas/*.md`）**：支持可选 YAML frontmatter（`name`、`displayName`、`description`、`pronouns`、`model`、`thinking`），修改后下一轮自动按 `mtime` 热生效；设为 `none` 即切回纯 Poke 模式。
+- **KV Prompt Cache 稳态优化**：本地时间注入采用小时桶（`YYYY-MM-DD HH:00–HH:59`），消息长度归并为离散档位，近轮句式防重复提示仅在触发 `self_repeat` 时按需挂载，最大化多轮连续对话的 KV 缓存命中率。
 
-`poke-style.md` 仅包含原汁原味的 Poke 对话与短信语气准则，不含任何特定角色背景：
+### 2. 跨平台信封与 `[web|...]` 统一作用域
 
-- **统一实体**：把所有工具操作表述为自己直接采取的行动，绝不向用户暴露工具名、代理或内部流程；出错时站在用户视角交代问题并改进。
-- **自然温度与冷幽默**：像享受聊天的朋友，不谄媚，克制抖机灵（不强行讲段子、不连发笑话、不讲老梗、不堆砌 `lol`）。
-- **简洁与短信节奏**：零铺垫、零收尾；闲聊时不主动推销帮忙，不追问“还需要什么/想了解什么”，不复读用户的请求；禁用客服套话。
-- **风格镜像**：跟随用户的大小写与句长；用户没发 Emoji 时绝不先发，用户发了也只用常见 Emoji 且不复用刚出现过的同一个。
+`src/envelope.ts` 对 Telegram、OneBot 与 Web 会话采用统一作用域键（`scopeKey`），与 `pi-scoped-memory`、`pi-memewiki`、`pi-moegirl` 保持一致：
 
-### 2. 可切换外置人格（`personas/*.md` 与 `~/.pi/agent/poke-personas/*.md`）
+| 信封头示例 | 解析 `scopeKey` | 群组 / 访客隐私边界 |
+| --- | --- | --- |
+| `[telegram] 你好` | `telegram:default` | 私聊（可访问主人 `USER.md`） |
+| `[onebot\|group=888001\|user=10001] 嗨` | `onebot:group:888001` | 群聊隔离（屏蔽主人 `USER.md`） |
+| `[web] 你好` | `web:default` | Web 默认私聊 |
+| `[web\|thread=alpha] 你好` | `web:alpha` | Web 指定私聊线程 |
+| `[web\|group=room1] 你好` | `web:group:room1` | Web 群聊沙盒（屏蔽主人 `USER.md`） |
+| `[web\|guest=bob\|thread=t1] 你好` | `web:guest:bob:t1` | Web 访客隔离（屏蔽主人 `USER.md`） |
 
-每个 `.md` 文件即一个独立人格，支持可选 YAML frontmatter（无 frontmatter 的纯 Markdown 同样可用），文件修改后下一轮对话自动热更新：
+### 3. `pi-scoped-memory` 双端记忆自动握手
 
-```markdown
----
-name: perlica
-displayName: Perlica (佩丽卡)
-description: 终末地工业监督佩丽卡，将用户视为管理员
-pronouns: she/她
----
-<identity>
-...
-</identity>
-```
+当同一 `agentDir` 同时挂载 `pi-scoped-memory` 时，`pi-poke-style` 会通过 `ExternalMemoryProvider` 自动完成双向握手（与加载顺序无关）：
+- 自动让出内置文件记忆提示词注入与 `remember_chat_fact` 工具注册，避免双份记忆重复注入。
+- `/poke memory` 系列命令自动透明委派至 `pi-scoped-memory` 的 AMR Git 仓库与 SQLite FTS5 归档层。
 
-- **内置人格**：仓库自带 `personas/perlica.md`（默认激活）。
-- **自定义与覆写**：将 `.md` 放入 `~/.pi/agent/poke-personas/`（遵循 `PI_CODING_AGENT_DIR`）。同名文件会自动覆盖内置人格。
-- **纯 Poke 模式**：将人格设为 `none`（`/poke persona none`）即可完全关闭角色设定，仅使用纯 Poke 基础层。
-
-## 配置（`~/.pi/agent/poke-style.json`）
-
-旧版配置文件会在加载时自动平滑迁移：
+## 配置（`$PI_CODING_AGENT_DIR/poke-style.json`）
 
 ```json
 {
@@ -93,6 +75,21 @@ pronouns: she/她
 		"groupRequireAt": true,
 		"allowedUsers": [],
 		"allowedGroups": []
+	},
+	"web": {
+		"bubbles": true,
+		"steer": true,
+		"slowAck": true,
+		"normalizePunctuation": true
+	},
+	"personaModels": {
+		"perlica": "magpie/opencode-go/step-5:high"
+	},
+	"scopes": {
+		"web:group:*": {
+			"persona": null,
+			"steer": false
+		}
 	}
 }
 ```
@@ -100,101 +97,49 @@ pronouns: she/她
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 扩展总开关 |
-| `persona` | `"perlica"` | 当前外置人格 ID；`null` 表示纯 Poke 模式 |
-| `terminalBubbles` | `true` | 仅控制终端 TUI 回复段落间的 `····` 视觉分隔 |
-| `telegram.bubbles` | `true` | Telegram 多气泡拆分、流式分段提前提交与草稿逐字揭示 |
-| `telegram.steer` | `true` | Telegram 轮次进行中同私聊纯文本经 `deliverAs: "steer"` 插入当前轮次 |
-| `telegram.slowAck` | `true` | Telegram 轮次已调工具且约 10 秒无可见回复时先发一条「等我一下」/“Give me a sec” |
-| `telegram.normalizePunctuation` | `true` | Telegram 出站中文消息自动转中文标点并去掉气泡末尾单个句号 |
-| `onebot.bubbles` | `true` | OneBot v11 私聊/群聊多气泡拆分与 450ms 节奏停顿 |
-| `onebot.steer` | `true` | OneBot 轮次进行中同会话同发送者纯文本经 `deliverAs: "steer"` 插入当前轮次并拦截重复入队 |
-| `onebot.slowAck` | `true` | OneBot 轮次已调工具且约 10 秒无可见回复时向当前私聊或群聊发一条短应答 |
-| `onebot.normalizePunctuation` | `true` | OneBot 出站文本段自动转中文标点并去掉末句句号（保护 CQ 码与代码块） |
-| `onebot.groupRequireAt` | `true` | 群聊默认仅在 `@机器人`（不含 `@全体成员`）时触发慢轮次应答与进行中插话 |
-| `onebot.allowedUsers` | `[]` | OneBot 允许的 `user_id` 白名单；空数组表示不额外过滤（跟随上游桥接策略） |
-| `onebot.allowedGroups` | `[]` | OneBot 允许的 `group_id` 白名单；空数组表示不额外过滤（跟随上游桥接策略） |
+| `persona` | `"perlica"` | 全局默认外置人格 ID；`null` 表示纯 Poke 模式 |
+| `terminalBubbles` | `true` | 终端 TUI 回复段落间的 `····` 视觉分隔 |
+| `telegram.*` | `true` | Telegram 多气泡（`bubbles`）、中途插话（`steer`）、慢工具应答（`slowAck`）、中文标点整理（`normalizePunctuation`） |
+| `onebot.*` | `true` | OneBot v11 多气泡、中途插话、慢工具应答、中文标点整理，以及 `groupRequireAt`、`allowedUsers`、`allowedGroups` |
+| `web.*` | `true` | Web Studio（`pi-poke-web`）流式多气泡、中途插话、慢工具应答与中文标点整理 |
+| `personaModels` | `{}` | 为内置或自定义人格绑定专属偏好模型（如 `"provider/model:high"`） |
+| `scopes` | `{}` | 按精确 `scopeKey` 或通配前缀（如 `web:*`、`onebot:group:*`）覆盖 `enabled`、`persona`、`model`、`bubbles`、`steer`、`slowAck`、`normalizePunctuation` |
 
-## 命令
+## 命令（`/poke`）
 
 | 命令 | 作用 |
 | --- | --- |
-| `/poke` 或 `/poke status` | 查看总开关、当前人格、TUI 气泡、Telegram 与 OneBot 各子功能及白名单状态 |
+| `/poke` 或 `/poke status` | 查看总开关、当前人格、模型路由、作用域数、记忆条数以及 Telegram / OneBot / Web 子功能状态 |
 | `/poke on` / `/poke off` | 开启或关闭整个扩展 |
-| `/poke persona` 或 `/poke persona list` | 列出所有内置与用户自定义人格、绑定模型及作用域覆盖 |
-| `/poke persona <name>` 或 `/poke use <name>` | 切换全局或指定作用域人格（支持 `--scope <scopeKey>`） |
-| `/poke persona none` | 卸载外置人格，切回纯 Poke 模式（支持 `--scope <scopeKey>`） |
-| `/poke model [list\|<spec>\|clear]` | 查看或切换宿主 Pi 模型（支持 `--scope <scopeKey>` 或 `--persona <id>` 绑定偏好模型，语法 `provider/id[:thinking]`） |
-| `/poke scope [list\|set <k> <field=val>...\|clear [k\|all]]` | 按会话或通配前缀（如 `onebot:group:*`）覆盖 `persona`、`model`、`enabled`、`bubbles` 等配置 |
-| `/poke memory [show\|user <fact>\|add <fact>\|del <q>\|clear]` | 查看或管理跨会话文件记忆（`USER.md` / `MEMORY.md`） |
+| `/poke persona [list\|<name>\|none] [--scope <k>]` | 列出或切换全局/指定作用域人格 |
+| `/poke model [list\|<spec>\|clear] [--scope <k>\|--persona <id>]` | 查看或切换宿主模型、按作用域或按人格绑定偏好模型 |
+| `/poke scope [list\|set <k> <field=val>...\|clear [k\|all]]` | 管理会话作用域覆盖规则 |
+| `/poke memory [show\|user <fact>\|add <fact>\|del <q>\|clear]` | 查看或增删记忆（挂载 `pi-scoped-memory` 时自动委派至分域 AMR 仓库） |
 | `/poke tui [on\|off]` | 单独开关终端 TUI `····` 气泡分隔 |
-| `/poke bubbles [on\|off]` | 同时开关终端 TUI、Telegram 与 OneBot 的多气泡拆分 |
-| `/poke telegram <on\|off>` | 一键开关全部 Telegram 增强特性 |
-| `/poke telegram <bubbles\|steer\|ack\|punct> [on\|off]` | 单独开关某项 Telegram 子特性 |
-| `/poke onebot <on\|off>` | 一键开关全部 OneBot 增强特性 |
-| `/poke onebot <bubbles\|steer\|ack\|punct\|at> [on\|off]` | 单独开关某项 OneBot 子特性（`at` 对应群聊需 `@机器人` 触发） |
-| `/poke onebot allow-user [list\|clear\|add <id...>\|remove <id...>\|<id...>]` | 查看或增删 OneBot 用户白名单 |
-| `/poke onebot allow-group [list\|clear\|add <id...>\|remove <id...>\|<id...>]` | 查看或增删 OneBot 群聊白名单 |
+| `/poke bubbles [on\|off]` | 同时开关终端 TUI、Telegram、OneBot 与 Web 的多气泡拆分 |
+| `/poke telegram <on\|off\|bubbles\|steer\|ack\|punct> [on\|off]` | 开关全部或单项 Telegram 特性 |
+| `/poke onebot <on\|off\|bubbles\|steer\|ack\|punct\|at\|allow-user\|allow-group>` | 开关 OneBot 特性或维护用户/群组白名单 |
+| `/poke web <on\|off\|bubbles\|steer\|ack\|punct> [on\|off]` | 开关全部或单项 Web 端流式气泡与标点特性 |
 
-## 实时控制 API（`pi-poke-style/control` 与 `poke-ctl`）
+## 模块导出与实时控制 API
 
-无需启动额外 HTTP/Socket 守护进程：进程内调用时直接驱动扩展运行时与宿主 `pi.setModel()`；跨进程或离线调用时通过 `tmp + rename` 原子落盘，运行中的 Pi 进程会在下一轮回合入口通过 `statSync`（约 `0.015ms`）零重启热生效，并在切换人格时联动清理已注册词库扩展（`globalThis.__piStyleModules__`）的会话状态。
+`package.json` 提供多子路径导出，供命令行 `poke-ctl` 与 `pi-poke-web` 控制面直接进程内复用：
 
-```ts
-import {
-	getControlSnapshot,
-	patchModuleConfig,
-	patchPokeConfig,
-	switchModel,
-	switchPersona,
-	upsertPersona,
-} from "pi-poke-style/control";
+- `pi-poke-style`：Pi 扩展主入口
+- `pi-poke-style/control`：`getControlSnapshot`、`patchPokeConfig`、`patchModuleConfig`、`clearPokeScope`、`switchPersona`、`upsertPersona`、`deletePersona`、`listModels`、`switchModel`
+- `pi-poke-style/bubbles`：`toBubbles`、`streamingBubbles`、`sanitizeOutboundReply`、`cleanSanitizedOutboundText`
+- `pi-poke-style/punctuation`：`normalizeChinesePunctuation`、`stripTrailingChatPeriod`
+- `pi-poke-style/envelope`：`detectEnvelopePlatform`、`extractConversationScopeKey`、`parseWebEnvelopeRoute`、`stripChatEnvelope`、`extractPromptTime`
 
-// 1. 切换全局或指定会话 scope 的人格
-await switchPersona("perlica");
-await switchPersona(null, { scope: "onebot:group:*" });
-
-// 2. 统一控制门面：切换宿主默认模型，或按 scope / 按人格绑定偏好模型（回合前自动切模并恢复基线）
-await switchModel("gateway/step-model:high");
-await switchModel("gateway/flash-model:low", { scope: "onebot:group:*" });
-await switchModel("gateway/pro-model:high", { persona: "perlica" });
-
-// 3. 动态新增/更新自定义人格并立即激活
-await upsertPersona(
-	{
-		id: "strategist",
-		displayName: "Strategist",
-		model: "gateway/pro-model",
-		thinking: "medium",
-		body: "保持冷静、简洁、直接。",
-	},
-	{ activate: true },
-);
-
-// 4. 修改风格开关或联动词库模块（poke / memewiki / moegirl）
-await patchPokeConfig({ bubbles: false }, { scope: "onebot:group:10001" });
-await patchModuleConfig("memewiki", { maxInject: 3 }, { scope: "onebot:group:*" });
-
-const snapshot = getControlSnapshot({ scope: "onebot:group:10001" });
-```
-
-也可直接通过命令行工具 `poke-ctl`（或 `npm run ctl --`）操作指定 `agentDir`：
+命令行快捷管理：
 
 ```bash
-node --experimental-strip-types scripts/poke-ctl.mjs status --agent-dir ~/.pi/agent
-node --experimental-strip-types scripts/poke-ctl.mjs persona perlica
-node --experimental-strip-types scripts/poke-ctl.mjs model gateway/flash-model:low --scope "onebot:group:*"
+node --experimental-strip-types scripts/poke-ctl.mjs status --agent-dir ~/.pi-lacus
+node --experimental-strip-types scripts/poke-ctl.mjs persona perlica --scope "web:main"
+node --experimental-strip-types scripts/poke-ctl.mjs model magpie/auto/glm-5.3-flash:medium --scope "web:group:*"
 ```
 
-## 平台传输要点
-
-### Telegram
-- **兼容上游桥接**：同时支持 `@llblab/pi-telegram`（含默认 `rich` 模式转纯文本气泡）与原版 `badlogic/pi-telegram`，无需修改上游源码，且与扩展加载顺序无关。
-- **元数据完整保留**：拆分为多条气泡时自动保留 `message_thread_id`、`business_connection_id`、`link_preview_options`、`disable_notification`；`reply_parameters` 仅挂在首条气泡，`reply_markup` 仅挂在末条气泡。
-
-### OneBot v11（正向 WebSocket）
-- **无侵入帧级拦截**：通过 `globalThis.WebSocket` 安全代理自动识别 OneBot v11 事件与 Action 帧（兼容单连接 Universal WS、同源 `/event` + `/api` 双连接以及混合 HTTP Action 调用），对非 OneBot WebSocket 连接零干扰透传。
-- **协议与格式保真**：同时支持消息段数组（`[{ type, data }]`）与 CQ 码字符串；群聊引用（`reply`）与艾特（`at`）前缀仅保留在首条气泡，后续气泡以纯净文本发送；内部子气泡使用独立 `echo` 并在完成后向上游桥接回传对齐原 `echo` 的响应帧。
-- **群聊安全边界**：自动从生命周期事件、消息事件或 `get_login_info` 识别机器人 `self_id`；群聊默认要求明确 `@机器人` 且支持用户/群组白名单，进行中插话严格校验同一群组且同一发起人，避免群友发言串台劫持当前轮次。
+如需可视化网页工作台与流式多气泡网页聊天，可配合 `~/.pi/packages/pi-poke-web`（`poke-web-ctl start`）使用。
 
 ## 本地测试
 
