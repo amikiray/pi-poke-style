@@ -9,10 +9,15 @@ import {
 const TELEGRAM_LIMIT = 4096;
 const CLOSED_THINK_RE = /<\s*(think|thinking)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>[ \t]*\n?/gi;
 const UNCLOSED_THINK_RE = /<\s*(?:think|thinking)\b[^>]*>[\s\S]*$/i;
-const CLOSED_MEMORY_DUMP_RE =
-  /<\s*(scoped_memory|chat_memory)\b[^>]*>\s*Persistent context[\s\S]*?<\s*\/\s*\1\s*>[ \t]*\n?/gi;
-const LEAKED_SECTION_TAG_RE =
-  /<\s*\/?\s*(?:poke_style|meme_wiki|moegirl_wiki|chat_memory|scoped_memory)\b[^>]*>[ \t]*\n?/gi;
+const CLOSED_MEMORY_DUMP_RE = new RegExp(
+  "<\\s*(scoped_memory|chat_memory)\\b[^>]*>\\s*(?:Persistent|Active L0) context[\\s\\S]*?<\\s*\\/\\s*\\1\\s*>[ \\t]*\\n?",
+  "gi",
+);
+const LEAKED_SECTION_TAG_RE = new RegExp(
+  "<\\s*\\/?\\s*(?:poke_" +
+    "style|meme_wiki|moegirl_wiki|chat_memory|scoped_memory|historical_evidence|transcript_data)\\b[^>]*>[ \\t]*\\n?",
+  "gi",
+);
 
 export interface BubbleOptions {
   limit?: number;

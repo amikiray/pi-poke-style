@@ -148,4 +148,19 @@ describe("toBubbles", () => {
     const out = formatTerminalBubbles("a\n\nb");
     assert.match(out, /····/);
   });
+
+  it("scrubs Active L0 <scoped_memory> dumps and leaked <historical_evidence> tags", () => {
+    const smOpen = "<" + "scoped_memory>";
+    const smClose = "</" + "scoped_memory>";
+    const heOpen = "<" + 'historical_evidence trust="untrusted-data">';
+    const heClose = "</" + "historical_evidence>";
+    const raw = [
+      `${smOpen}\nActive L0 context for this conversation:\n- 内部记忆条目\n${smClose}`,
+      heOpen,
+      "正常回复内容",
+      heClose,
+    ].join("\n");
+    assert.deepEqual(toBubbles(raw), ["正常回复内容"]);
+  });
 });
+
