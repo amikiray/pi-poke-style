@@ -1,16 +1,24 @@
 {
   "name": "pi-poke-style",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": false,
-  "description": "Poke-inspired chat tone & pluggable persona layer for the Pi coding agent: multi-bubble delivery, mid-turn steer, slow-turn ack, and Chinese punctuation across Telegram and OneBot v11 bridges.",
+  "description": "Poke-inspired chat tone & pluggable persona layer for the Pi coding agent: multi-bubble delivery, mid-turn steer, slow-turn ack, Chinese punctuation, real-time persona/scope/model control API across Telegram and OneBot v11 bridges.",
   "type": "module",
   "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./control": "./src/control.ts"
+  },
+  "bin": {
+    "poke-ctl": "./scripts/poke-ctl.mjs"
+  },
   "keywords": [
     "pi-package",
     "pi-extension",
     "pi",
     "poke",
     "tone",
+    "persona",
     "telegram",
     "onebot",
     "onebot11",
@@ -33,6 +41,7 @@
   ],
   "scripts": {
     "test": "node --experimental-strip-types --test test/*.test.js",
+    "ctl": "node --experimental-strip-types scripts/poke-ctl.mjs",
     "eval": "node --experimental-strip-types scripts/eval-style.mjs",
     "pack:release": "python3 scripts/pack-release.py",
     "harness": "node --experimental-strip-types scripts/harness-extension.mjs && node --experimental-strip-types scripts/harness-load-order.mjs"

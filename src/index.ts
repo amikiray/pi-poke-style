@@ -1,12 +1,22 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { cleanSanitizedOutboundText } from "./bubbles.ts";
 import {
+  canPlatformBeActiveInAnyScope,
+  clonePokeConfig,
   DEFAULT_POKE_CONFIG,
+  diffChangedPersonaScopes,
+  hasRuntimeTransportConfigChanged,
   loadConfig,
+  loadConfigSync,
+  normalizeLoadedConfig,
+  resolveAgentDir,
+  resolveEffectivePokeConfig,
   saveConfig,
+  type EffectivePokeConfig,
   type OneBotFeatureConfig,
   type PlatformFeatureConfig,
   type PokeConfig,
+  type PokeScopeOverride,
 } from "./config.ts";
 import { terminalBubbleTransform } from "./display.ts";
 import { lintReply, type LintIssue } from "./lint.ts";
@@ -17,6 +27,14 @@ import {
   upsertWorkspaceMemoryFact,
   type MemoryTarget,
 } from "./memory.ts";
+import {
+  canonicalModelId,
+  createSessionModelRouter,
+  formatModelSpec,
+  resolveModelFromAvailable,
+  writeHostModelDefaults,
+  type RuntimeModelLike,
+} from "./models.ts";
 import {
   canSteerOneBotMidTurn,
   createOneBotBubbleController,
@@ -30,9 +48,16 @@ import {
   isPersonaDisabled,
   listPersonas,
   resolvePersona,
+  upsertUserPersona,
   userPersonasDir,
 } from "./personas.ts";
 import type { ChatPlatformId, PlatformTransportController } from "./platforms/types.ts";
+import {
+  deleteMatchingScopeEntries,
+  registerStyleModule,
+  resetStyleScopesAcrossModules,
+  type StyleRuntimeModule,
+} from "./registry.ts";
 import {
   buildStyleSection,
   detectChatPlatform,
@@ -119,7 +144,8 @@ function assistantText(message: { role?: string; content?: unknown }): string {
     .join("");
 }
 
-function setStatus(ctx: ExtensionContext, text: string): void {
+function setStatus(ctx: ExtensionContext | undefined, text: string): void {
+  if (!ctx) return;
   try {
     ctx.ui.setStatus?.("poke-style", text);
   } catch {}
@@ -129,18 +155,22 @@ function anyPlatformFeatureEnabled(cfg: PlatformFeatureConfig): boolean {
   return cfg.bubbles || cfg.steer || cfg.slowAck || cfg.normalizePunctuation;
 }
 
-function formatActiveStatus(config: PokeConfig): string {
+function formatActiveStatus(
+  config: Pick<PokeConfig, "enabled" | "persona">,
+  agentDir?: string,
+): string {
   if (!config.enabled) return "poke off";
   if (config.persona && !isPersonaDisabled(config.persona)) {
-    const resolved = resolvePersona(config.persona);
+    const resolved = resolvePersona(config.persona, { agentDir });
     return resolved ? `poke: ${resolved.id}` : `poke: ${config.persona} (missing)`;
   }
   return "poke on";
 }
 
-function formatPersonaList(activeId: string | null): string {
-  const personas = listPersonas();
-  const resolved = activeId ? resolvePersona(activeId) : null;
+function formatPersonaList(config: PokeConfig, agentDir?: string): string {
+  const activeId = config.persona;
+  const personas = listPersonas({ agentDir });
+  const resolved = activeId ? resolvePersona(activeId, { agentDir }) : null;
   const activeLabel = !activeId
     ? "none (pure Poke)"
     : resolved
@@ -149,7 +179,7 @@ function formatPersonaList(activeId: string | null): string {
 
   const lines = [
     `Active persona: ${activeLabel}`,
-    `Custom personas folder: ${userPersonasDir()}`,
+    `Custom personas folder: ${userPersonasDir(agentDir)}`,
   ];
   if (personas.length === 0) {
     lines.push("Available personas: (none found)");
@@ -157,12 +187,133 @@ function formatPersonaList(activeId: string | null): string {
     lines.push("Available personas:");
     for (const p of personas) {
       const marker = activeId === p.id ? "*" : " ";
+      const modelHint = p.model
+        ? ` [model=${p.thinking ? `${p.model}:${p.thinking}` : p.model}]`
+        : "";
       const desc = p.description ? ` — ${p.description}` : "";
-      lines.push(`${marker} ${p.id} (${p.displayName}, ${p.source})${desc}`);
+      lines.push(`${marker} ${p.id} (${p.displayName}, ${p.source})${modelHint}${desc}`);
     }
   }
-  lines.push("Use `/poke persona <name>` to switch, or `/poke persona none` for pure Poke.");
+  const scopedPersonas = Object.entries(config.scopes ?? {}).filter(
+    ([, ov]) => ov.persona !== undefined,
+  );
+  if (scopedPersonas.length > 0) {
+    lines.push(
+      `Scoped personas: ${scopedPersonas
+        .map(([k, ov]) => `${k}=${ov.persona ?? "none"}`)
+        .join(", ")}`,
+    );
+  }
+  lines.push(
+    "Use `/poke persona <name> [--scope <scopeKey>]` to switch, or `/poke persona none` for pure Poke.",
+  );
   return lines.join("\n");
+}
+
+function extractFlagOption(
+  raw: string,
+  flagNames: readonly string[],
+): { value?: string; rest: string } {
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  const kept: string[] = [];
+  let extracted: string | undefined;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const lower = tok.toLowerCase();
+    let matched = false;
+    for (const flag of flagNames) {
+      if (lower === flag && i + 1 < tokens.length) {
+        extracted = tokens[++i];
+        matched = true;
+        break;
+      }
+      if (lower.startsWith(`${flag}=`)) {
+        extracted = tok.slice(flag.length + 1);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) kept.push(tok);
+  }
+
+  return { value: extracted?.trim() || undefined, rest: kept.join(" ").trim() };
+}
+
+function parseBoolToken(raw: string): boolean | undefined {
+  const lower = raw.toLowerCase();
+  if (lower === "on" || lower === "true" || lower === "1") return true;
+  if (lower === "off" || lower === "false" || lower === "0") return false;
+  return undefined;
+}
+
+function parsePokeScopeAssignments(
+  tokens: string[],
+  agentDir?: string,
+): { patch?: Record<string, unknown>; error?: string } {
+  const out: Record<string, unknown> = {};
+  for (const tok of tokens) {
+    const eq = tok.indexOf("=");
+    if (eq <= 0) {
+      return { error: `Invalid token "${tok}". Expected key=value.` };
+    }
+    const key = tok.slice(0, eq).trim().toLowerCase();
+    const val = tok.slice(eq + 1).trim();
+
+    if (key === "persona") {
+      if (val.toLowerCase() === "inherit" || val.toLowerCase() === "clear") {
+        out.persona = undefined;
+      } else if (isPersonaDisabled(val)) {
+        out.persona = null;
+      } else {
+        const found = resolvePersona(val, { agentDir });
+        if (!found) return { error: `Persona not found: "${val}".` };
+        out.persona = found.id;
+      }
+    } else if (key === "model") {
+      const lower = val.toLowerCase();
+      if (!val || lower === "clear" || lower === "inherit") {
+        out.model = undefined;
+      } else if (lower === "baseline" || lower === "default" || lower === "none") {
+        out.model = null;
+      } else {
+        out.model = val;
+      }
+    } else if (
+      key === "enabled" ||
+      key === "bubbles" ||
+      key === "steer" ||
+      key === "ack" ||
+      key === "slowack" ||
+      key === "punct" ||
+      key === "normalizepunctuation"
+    ) {
+      if (val.toLowerCase() === "clear" || val.toLowerCase() === "inherit") {
+        const mapped =
+          key === "ack" || key === "slowack"
+            ? "slowAck"
+            : key === "punct" || key === "normalizepunctuation"
+              ? "normalizePunctuation"
+              : key;
+        out[mapped] = undefined;
+      } else {
+        const b = parseBoolToken(val);
+        if (b === undefined) return { error: `Expected on|off for "${key}", got "${val}".` };
+        const mapped =
+          key === "ack" || key === "slowack"
+            ? "slowAck"
+            : key === "punct" || key === "normalizepunctuation"
+              ? "normalizePunctuation"
+              : key;
+        out[mapped] = b;
+      }
+    } else {
+      return {
+        error: `Unknown scope field "${key}". Supported: persona, model, enabled, bubbles, steer, ack, punct.`,
+      };
+    }
+  }
+  return { patch: out };
 }
 
 function mutateWhitelist(list: string[], rawRest: string): { next: string[]; summary: string } | null {
@@ -210,21 +361,17 @@ export default function pokeStyleExtension(
   pi: ExtensionAPI,
   extOptions?: PokeExtensionOptions,
 ): void {
-  let config: PokeConfig = {
-    ...DEFAULT_POKE_CONFIG,
-    telegram: { ...DEFAULT_POKE_CONFIG.telegram },
-    onebot: {
-      ...DEFAULT_POKE_CONFIG.onebot,
-      allowedUsers: [...DEFAULT_POKE_CONFIG.onebot.allowedUsers],
-      allowedGroups: [...DEFAULT_POKE_CONFIG.onebot.allowedGroups],
-    },
-  };
+  let config: PokeConfig = clonePokeConfig(DEFAULT_POKE_CONFIG);
+  let configLoaded = false;
+  let lastCtx: ExtensionContext | undefined;
   const convStates = new Map<string, ConversationTurnState>();
   let lastConvKey = "local:default";
   let lastTurnGroupId: string | undefined;
   let lastUserFeatures: ReturnType<typeof featuresFromPrompt> | undefined;
   let lastTurnPlatform: ChatPlatformId | undefined;
   let activeBusyPlatform: ChatPlatformId | undefined;
+  let activeTurnConfig: EffectivePokeConfig | undefined;
+  let pendingRuntimeRefresh = false;
   let sessionTimeZone: string | undefined;
   let unregisterTgUpdateHandler: (() => void) | undefined;
   let unregisterObEventHandler: (() => void) | undefined;
@@ -240,6 +387,380 @@ export default function pokeStyleExtension(
     telegram: telegramCtrl,
     onebot: onebotCtrl,
   };
+
+  const modelRouter = createSessionModelRouter({
+    pi: pi as unknown as {
+      setModel?: (model: never) => Promise<boolean>;
+      getThinkingLevel?: () => string;
+      setThinkingLevel?: (level: never) => void;
+    },
+    getAgentDir: () => extOptions?.agentDir,
+  });
+
+  const currentTurnOrGlobalConfig = (): Pick<
+    EffectivePokeConfig,
+    "enabled" | "persona" | "telegram" | "onebot"
+  > => activeTurnConfig ?? config;
+
+  const steerTelegramMidTurn = (opts: {
+    chatId: number;
+    text: string;
+    updateId?: number;
+    messageId?: number;
+  }): boolean => {
+    const idKey = steerIdentityKey(opts);
+    if (telegramCtrl.wasSteered(idKey)) return true;
+    const snap = currentTurnOrGlobalConfig();
+    if (activeBusyPlatform !== "telegram" || !snap.enabled || !snap.telegram.steer) return false;
+    try {
+      const content = formatTelegramSteerPrompt(opts.text);
+      pi.sendUserMessage(content, { deliverAs: "steer" });
+      telegramCtrl.noteSteered(idKey);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const steerOneBotMidTurn = (opts: {
+    conversationKey: string;
+    route: { chatType: "private" | "group"; userId?: string; groupId?: string };
+    senderId: string;
+    text: string;
+    messageId?: string;
+    tag?: string;
+  }): boolean => {
+    const idKey = oneBotSteerIdentityKey({
+      conversationKey: opts.conversationKey,
+      messageId: opts.messageId,
+      text: opts.text,
+    });
+    if (onebotCtrl.wasSteered(idKey)) return true;
+    const snap = currentTurnOrGlobalConfig();
+    if (activeBusyPlatform !== "onebot" || !snap.enabled || !snap.onebot.steer) return false;
+    try {
+      const content = formatOneBotSteerPrompt(opts.text, {
+        tag: opts.tag,
+        route: opts.route,
+        senderId: opts.senderId,
+      });
+      pi.sendUserMessage(content, { deliverAs: "steer" });
+      onebotCtrl.noteSteered(idKey);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const canTelegramSteerInAnyScope = (): boolean =>
+    config.telegram.steer ||
+    Object.values(config.scopes ?? {}).some((ov) => ov.steer === true);
+
+  const canOneBotSteerInAnyScope = (): boolean =>
+    config.onebot.steer ||
+    Object.values(config.scopes ?? {}).some((ov) => ov.steer === true);
+
+  const syncTelegramTransport = (): void => {
+    telegramCtrl.configure(config.telegram);
+    unregisterTgUpdateHandler?.();
+    unregisterTgUpdateHandler = undefined;
+
+    if (canPlatformBeActiveInAnyScope(config, "telegram")) {
+      telegramCtrl.install();
+      if (canTelegramSteerInAnyScope()) {
+        telegramCtrl.setMidTurnHandler((msg) => steerTelegramMidTurn(msg));
+        unregisterTgUpdateHandler = registerLlblabUpdateHandler((update) => {
+          const snap = currentTurnOrGlobalConfig();
+          if (activeBusyPlatform !== "telegram" || !snap.enabled || !snap.telegram.steer) {
+            return "pass";
+          }
+          const extracted = extractPrivateUserText(update);
+          if (!extracted) return "pass";
+          const activeChat = telegramCtrl.getActiveChatId();
+          if (activeChat === undefined || extracted.chatId !== activeChat) return "pass";
+          if (telegramMessageHasMedia(extracted.message)) return "pass";
+          if (extracted.text.toLowerCase() === "stop" || extracted.text.startsWith("/")) {
+            return "pass";
+          }
+
+          const idKey = steerIdentityKey(extracted);
+          if (telegramCtrl.wasSteered(idKey)) return "consume";
+          return steerTelegramMidTurn(extracted) ? "consume" : "pass";
+        });
+      } else {
+        telegramCtrl.setMidTurnHandler(undefined);
+      }
+    } else {
+      telegramCtrl.setMidTurnHandler(undefined);
+      telegramCtrl.uninstall();
+    }
+  };
+
+  const syncOneBotTransport = (): void => {
+    onebotCtrl.configure(config.onebot);
+    unregisterObEventHandler?.();
+    unregisterObEventHandler = undefined;
+
+    if (canPlatformBeActiveInAnyScope(config, "onebot")) {
+      onebotCtrl.install();
+      if (canOneBotSteerInAnyScope()) {
+        onebotCtrl.setMidTurnHandler((msg) => steerOneBotMidTurn(msg));
+        unregisterObEventHandler = registerOneBotEventHandler((event) => {
+          const snap = currentTurnOrGlobalConfig();
+          if (activeBusyPlatform !== "onebot" || !snap.enabled || !snap.onebot.steer) {
+            return "pass";
+          }
+          const extracted = extractOneBotInboundMessage(event);
+          if (!extracted) return "pass";
+          const active = onebotCtrl.getActiveTarget();
+          if (!canSteerOneBotMidTurn(extracted, active, snap.onebot)) return "pass";
+
+          const idKey = oneBotSteerIdentityKey({
+            conversationKey: extracted.conversationKey,
+            messageId: extracted.messageId,
+            text: extracted.text,
+          });
+          if (onebotCtrl.wasSteered(idKey)) return "consume";
+          return steerOneBotMidTurn({
+            conversationKey: extracted.conversationKey,
+            route: extracted.route,
+            senderId: extracted.senderId,
+            text: extracted.text,
+            messageId: extracted.messageId,
+            tag: active?.tag,
+          })
+            ? "consume"
+            : "pass";
+        });
+      } else {
+        onebotCtrl.setMidTurnHandler(undefined);
+      }
+    } else {
+      onebotCtrl.setMidTurnHandler(undefined);
+      onebotCtrl.uninstall();
+    }
+  };
+
+  const disarmAll = (): void => {
+    for (const id of PLATFORM_IDS) controllers[id].disarm();
+  };
+
+  const refreshRuntime = (): void => {
+    if (config.enabled && config.terminalBubbles) {
+      pi.registerMarkdownTransformer(terminalBubbleTransform, {
+        messageTypes: ["assistant"],
+      });
+    } else {
+      pi.registerMarkdownTransformer((md) => md, { messageTypes: ["assistant"] });
+    }
+    syncTelegramTransport();
+    syncOneBotTransport();
+  };
+
+  const endAllTurns = (): void => {
+    activeBusyPlatform = undefined;
+    activeTurnConfig = undefined;
+    for (const id of PLATFORM_IDS) controllers[id].endTurn();
+    if (pendingRuntimeRefresh) {
+      pendingRuntimeRefresh = false;
+      refreshRuntime();
+    } else {
+      telegramCtrl.configure(config.telegram);
+      onebotCtrl.configure(config.onebot);
+    }
+  };
+
+  const refreshConfigFromDisk = (): boolean => {
+    const loaded = loadConfigSync(extOptions?.agentDir);
+    if (!configLoaded || loaded.changed) {
+      const prev = config;
+      const hadPrior = configLoaded;
+      config = loaded.config;
+      configLoaded = true;
+
+      if (hadPrior) {
+        const changedPersonaScopes = diffChangedPersonaScopes(prev, config);
+        if (changedPersonaScopes.length > 0) {
+          resetStyleScopesAcrossModules(changedPersonaScopes);
+        }
+        if (hasRuntimeTransportConfigChanged(prev, config)) {
+          if (activeBusyPlatform !== undefined) pendingRuntimeRefresh = true;
+          else refreshRuntime();
+        }
+      }
+      setStatus(lastCtx, formatActiveStatus(config, extOptions?.agentDir));
+      return true;
+    }
+    return false;
+  };
+
+  const applyTurnModelForPrompt = async (
+    rawPrompt: string | undefined,
+    ctx: ExtensionContext | undefined,
+  ): Promise<EffectivePokeConfig> => {
+    refreshConfigFromDisk();
+    const scopeKey = extractConversationScopeKey(rawPrompt);
+    const effective = resolveEffectivePokeConfig(config, scopeKey);
+    const resolvedP =
+      effective.enabled && effective.persona && !isPersonaDisabled(effective.persona)
+        ? resolvePersona(effective.persona, { agentDir: extOptions?.agentDir })
+        : null;
+    const modelRes = await modelRouter.ensureTurnModel({
+      scopeModel: effective.enabled ? effective.model : undefined,
+      personaModel: resolvedP?.model,
+      personaThinking: resolvedP?.thinking,
+      ctx: ctx as unknown as {
+        model?: RuntimeModelLike;
+        modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+      },
+    });
+    if (modelRes.warning) {
+      setStatus(ctx ?? lastCtx, `poke model warn: ${modelRes.warning}`);
+    }
+    return effective;
+  };
+
+  const moduleEntry: StyleRuntimeModule = {
+    id: "poke",
+    get agentDir() {
+      return resolveAgentDir(extOptions?.agentDir);
+    },
+    getState(scope?: string) {
+      refreshConfigFromDisk();
+      return {
+        config: clonePokeConfig(config),
+        effective: resolveEffectivePokeConfig(config, scope),
+        model: modelRouter.getActiveState(
+          lastCtx as unknown as {
+            model?: RuntimeModelLike;
+            modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+          },
+        ),
+      };
+    },
+    async patchConfig(patch: Record<string, unknown>, opts?: { scope?: string }) {
+      refreshConfigFromDisk();
+      const prev = clonePokeConfig(config);
+      const targetScope = opts?.scope?.trim();
+
+      if (targetScope && targetScope.toLowerCase() !== "global") {
+        if (
+          (targetScope.toLowerCase() === "all" || targetScope === "*") &&
+          Object.keys(patch).length === 0
+        ) {
+          delete config.scopes;
+        } else {
+          const nextScopes = { ...(config.scopes ?? {}) };
+          if (Object.keys(patch).length === 0) {
+            delete nextScopes[targetScope];
+          } else {
+            const merged: Record<string, unknown> = {
+              ...(nextScopes[targetScope] ?? {}),
+              ...patch,
+            };
+            for (const [k, v] of Object.entries(merged)) {
+              if (v === undefined) delete merged[k];
+            }
+            if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
+            else nextScopes[targetScope] = merged as PokeScopeOverride;
+          }
+          config = normalizeLoadedConfig({
+            ...config,
+            scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
+          });
+        }
+      } else {
+        const nextTg =
+          patch.telegram && typeof patch.telegram === "object"
+            ? { ...config.telegram, ...(patch.telegram as Partial<PlatformFeatureConfig>) }
+            : config.telegram;
+        const nextOb =
+          patch.onebot && typeof patch.onebot === "object"
+            ? { ...config.onebot, ...(patch.onebot as Partial<OneBotFeatureConfig>) }
+            : config.onebot;
+        config = normalizeLoadedConfig({
+          ...config,
+          ...patch,
+          telegram: nextTg,
+          onebot: nextOb,
+        });
+      }
+
+      configLoaded = true;
+      await saveConfig(config, extOptions?.agentDir);
+
+      const changedScopes = diffChangedPersonaScopes(prev, config);
+      if (changedScopes.length > 0) {
+        resetStyleScopesAcrossModules(changedScopes);
+      }
+      if (hasRuntimeTransportConfigChanged(prev, config)) {
+        activeTurnConfig = undefined;
+        pendingRuntimeRefresh = false;
+        refreshRuntime();
+      }
+      setStatus(lastCtx, formatActiveStatus(config, extOptions?.agentDir));
+      return moduleEntry.getState(targetScope);
+    },
+    resetScope(scope?: string) {
+      deleteMatchingScopeEntries(convStates, scope);
+    },
+    async switchHostModel(
+      spec: string | null,
+      opts?: { persistDefault?: boolean; allowUnlisted?: boolean },
+    ) {
+      if (!spec || !spec.trim()) {
+        return { ok: false, error: "Model spec must not be empty." };
+      }
+      const isBusy =
+        activeBusyPlatform !== undefined ||
+        (typeof (lastCtx as { isIdle?: () => boolean } | undefined)?.isIdle === "function" &&
+          !(lastCtx as { isIdle: () => boolean }).isIdle());
+
+      if (isBusy) {
+        const available = modelRouter.getAvailableModels(
+          lastCtx as unknown as {
+            model?: RuntimeModelLike;
+            modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+          },
+        );
+        const match = resolveModelFromAvailable(spec, available);
+        if (match.status !== "matched") {
+          return {
+            ok: false,
+            error:
+              match.status === "ambiguous"
+                ? `Ambiguous model "${match.query}" (${match.candidates.join(", ")})`
+                : `Model not found: "${match.query}"`,
+          };
+        }
+        await writeHostModelDefaults(
+          {
+            provider: match.model.provider,
+            id: match.model.id,
+            thinking: match.thinking,
+          },
+          extOptions?.agentDir,
+        );
+        return {
+          ok: true,
+          stagedForNextTurn: true,
+          model: match.model,
+          thinking: match.thinking,
+        };
+      }
+
+      return modelRouter.switchGlobalModel(
+        spec,
+        lastCtx as unknown as {
+          model?: RuntimeModelLike;
+          modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+        },
+        opts,
+      );
+    },
+  };
+
+  let unregisterModule = registerStyleModule(moduleEntry);
 
   if (typeof pi.registerTool === "function") {
     pi.registerTool({
@@ -346,195 +867,86 @@ export default function pokeStyleExtension(
     });
   }
 
-  const steerTelegramMidTurn = (opts: {
-    chatId: number;
-    text: string;
-    updateId?: number;
-    messageId?: number;
-  }): boolean => {
-    const idKey = steerIdentityKey(opts);
-    if (telegramCtrl.wasSteered(idKey)) return true;
-    if (activeBusyPlatform !== "telegram" || !config.telegram.steer) return false;
-    try {
-      const content = formatTelegramSteerPrompt(opts.text);
-      pi.sendUserMessage(content, { deliverAs: "steer" });
-      telegramCtrl.noteSteered(idKey);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  const steerOneBotMidTurn = (opts: {
-    conversationKey: string;
-    route: { chatType: "private" | "group"; userId?: string; groupId?: string };
-    senderId: string;
-    text: string;
-    messageId?: string;
-    tag?: string;
-  }): boolean => {
-    const idKey = oneBotSteerIdentityKey({
-      conversationKey: opts.conversationKey,
-      messageId: opts.messageId,
-      text: opts.text,
-    });
-    if (onebotCtrl.wasSteered(idKey)) return true;
-    if (activeBusyPlatform !== "onebot" || !config.onebot.steer) return false;
-    try {
-      const content = formatOneBotSteerPrompt(opts.text, {
-        tag: opts.tag,
-        route: opts.route,
-        senderId: opts.senderId,
-      });
-      pi.sendUserMessage(content, { deliverAs: "steer" });
-      onebotCtrl.noteSteered(idKey);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  const syncTelegramTransport = (): void => {
-    telegramCtrl.configure(config.telegram);
-    unregisterTgUpdateHandler?.();
-    unregisterTgUpdateHandler = undefined;
-
-    if (config.enabled && anyPlatformFeatureEnabled(config.telegram)) {
-      telegramCtrl.install();
-      if (config.telegram.steer) {
-        telegramCtrl.setMidTurnHandler((msg) => steerTelegramMidTurn(msg));
-        unregisterTgUpdateHandler = registerLlblabUpdateHandler((update) => {
-          if (activeBusyPlatform !== "telegram" || !config.enabled || !config.telegram.steer) {
-            return "pass";
-          }
-          const extracted = extractPrivateUserText(update);
-          if (!extracted) return "pass";
-          const activeChat = telegramCtrl.getActiveChatId();
-          if (activeChat === undefined || extracted.chatId !== activeChat) return "pass";
-          if (telegramMessageHasMedia(extracted.message)) return "pass";
-          if (extracted.text.toLowerCase() === "stop" || extracted.text.startsWith("/")) {
-            return "pass";
-          }
-
-          const idKey = steerIdentityKey(extracted);
-          if (telegramCtrl.wasSteered(idKey)) return "consume";
-          return steerTelegramMidTurn(extracted) ? "consume" : "pass";
-        });
-      } else {
-        telegramCtrl.setMidTurnHandler(undefined);
-      }
-    } else {
-      telegramCtrl.setMidTurnHandler(undefined);
-      telegramCtrl.uninstall();
-    }
-  };
-
-  const syncOneBotTransport = (): void => {
-    onebotCtrl.configure(config.onebot);
-    unregisterObEventHandler?.();
-    unregisterObEventHandler = undefined;
-
-    if (config.enabled && anyPlatformFeatureEnabled(config.onebot)) {
-      onebotCtrl.install();
-      if (config.onebot.steer) {
-        onebotCtrl.setMidTurnHandler((msg) => steerOneBotMidTurn(msg));
-        unregisterObEventHandler = registerOneBotEventHandler((event) => {
-          if (activeBusyPlatform !== "onebot" || !config.enabled || !config.onebot.steer) {
-            return "pass";
-          }
-          const extracted = extractOneBotInboundMessage(event);
-          if (!extracted) return "pass";
-          const active = onebotCtrl.getActiveTarget();
-          if (!canSteerOneBotMidTurn(extracted, active, config.onebot)) return "pass";
-
-          const idKey = oneBotSteerIdentityKey({
-            conversationKey: extracted.conversationKey,
-            messageId: extracted.messageId,
-            text: extracted.text,
-          });
-          if (onebotCtrl.wasSteered(idKey)) return "consume";
-          return steerOneBotMidTurn({
-            conversationKey: extracted.conversationKey,
-            route: extracted.route,
-            senderId: extracted.senderId,
-            text: extracted.text,
-            messageId: extracted.messageId,
-            tag: active?.tag,
-          })
-            ? "consume"
-            : "pass";
-        });
-      } else {
-        onebotCtrl.setMidTurnHandler(undefined);
-      }
-    } else {
-      onebotCtrl.setMidTurnHandler(undefined);
-      onebotCtrl.uninstall();
-    }
-  };
-
-  const disarmAll = (): void => {
-    for (const id of PLATFORM_IDS) controllers[id].disarm();
-  };
-
-  const endAllTurns = (): void => {
-    activeBusyPlatform = undefined;
-    for (const id of PLATFORM_IDS) controllers[id].endTurn();
-  };
-
-  const refreshRuntime = (): void => {
-    if (config.enabled && config.terminalBubbles) {
-      pi.registerMarkdownTransformer(terminalBubbleTransform, {
-        messageTypes: ["assistant"],
-      });
-    } else {
-      pi.registerMarkdownTransformer((md) => md, { messageTypes: ["assistant"] });
-    }
-    syncTelegramTransport();
-    syncOneBotTransport();
-  };
-
-  const switchPersona = async (rawTarget: string, ctx: ExtensionContext): Promise<void> => {
-    if (isPersonaDisabled(rawTarget)) {
-      config.persona = null;
-      await saveConfig(config, extOptions?.agentDir);
-      setStatus(ctx, formatActiveStatus(config));
-      ctx.ui.notify("persona cleared (pure Poke style)", "info");
+  const switchPersonaCmd = async (
+    rawTarget: string,
+    ctx: ExtensionContext,
+    scopeKey?: string,
+  ): Promise<void> => {
+    const isScoped = Boolean(scopeKey && scopeKey.toLowerCase() !== "global");
+    if (isScoped && (rawTarget.toLowerCase() === "clear" || rawTarget.toLowerCase() === "inherit")) {
+      await moduleEntry.patchConfig({ persona: undefined }, { scope: scopeKey });
+      ctx.ui.notify(`persona override cleared for scope "${scopeKey}"`, "info");
       return;
     }
 
-    const found = resolvePersona(rawTarget);
+    if (isPersonaDisabled(rawTarget)) {
+      await moduleEntry.patchConfig(
+        { persona: null },
+        isScoped ? { scope: scopeKey } : undefined,
+      );
+      ctx.ui.notify(
+        isScoped
+          ? `persona cleared (pure Poke) for scope "${scopeKey}"`
+          : "persona cleared (pure Poke style)",
+        "info",
+      );
+      return;
+    }
+
+    const found = resolvePersona(rawTarget, { agentDir: extOptions?.agentDir });
     if (!found) {
-      const names = listPersonas().map((p) => p.id);
+      const names = listPersonas({ agentDir: extOptions?.agentDir }).map((p) => p.id);
       const hint = names.length > 0 ? ` Available: ${names.join(", ")}, none` : "";
       ctx.ui.notify(`persona not found: ${rawTarget}.${hint}`, "warning");
       return;
     }
 
-    config.persona = found.id;
-    await saveConfig(config, extOptions?.agentDir);
-    setStatus(ctx, formatActiveStatus(config));
-    ctx.ui.notify(`persona switched to ${found.displayName} (${found.id}, ${found.source})`, "info");
+    await moduleEntry.patchConfig(
+      { persona: found.id },
+      isScoped ? { scope: scopeKey } : undefined,
+    );
+    ctx.ui.notify(
+      isScoped
+        ? `scope "${scopeKey}" persona switched to ${found.displayName} (${found.id})`
+        : `persona switched to ${found.displayName} (${found.id}, ${found.source})`,
+      "info",
+    );
   };
 
   onebotCtrl.install();
 
   pi.on("session_start", async (_event, ctx) => {
+    lastCtx = ctx;
+    unregisterModule();
+    unregisterModule = registerStyleModule(moduleEntry);
     config = await loadConfig(extOptions?.agentDir);
+    configLoaded = true;
     convStates.clear();
     lastConvKey = "local:default";
     lastTurnGroupId = undefined;
     lastUserFeatures = undefined;
     lastTurnPlatform = undefined;
     activeBusyPlatform = undefined;
+    activeTurnConfig = undefined;
+    pendingRuntimeRefresh = false;
     sessionTimeZone = undefined;
+    modelRouter.syncOnSessionStart(
+      ctx as unknown as {
+        model?: RuntimeModelLike;
+        modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+      },
+    );
     disarmAll();
     refreshRuntime();
-    setStatus(ctx, formatActiveStatus(config));
+    setStatus(ctx, formatActiveStatus(config, extOptions?.agentDir));
   });
 
   pi.on("session_shutdown", async () => {
+    unregisterModule();
+    lastCtx = undefined;
     activeBusyPlatform = undefined;
+    activeTurnConfig = undefined;
+    pendingRuntimeRefresh = false;
     convStates.clear();
     unregisterObEventHandler?.();
     unregisterObEventHandler = undefined;
@@ -546,17 +958,43 @@ export default function pokeStyleExtension(
     telegramCtrl.uninstall();
   });
 
+  pi.on("model_select", async (event, ctx) => {
+    if (ctx) lastCtx = ctx;
+    const selected = (event as { model?: RuntimeModelLike }).model;
+    modelRouter.onExternalModelSelect(
+      selected,
+      ctx as unknown as {
+        model?: RuntimeModelLike;
+        modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+      },
+    );
+  });
+
+  pi.on("input", async (event, ctx) => {
+    if (ctx) lastCtx = ctx;
+    const text =
+      event && typeof (event as { text?: unknown }).text === "string"
+        ? (event as { text: string }).text
+        : undefined;
+    if (!text || text.trimStart().startsWith("/")) return;
+    await applyTurnModelForPrompt(text, ctx);
+  });
+
   pi.registerCommand("poke", {
     description:
-      "Poke-style tone & persona: /poke on|off|status|bubbles|tui|telegram|onebot|persona [list|<name>|none]|memory [show|user <fact>|add <fact>|del <q>|clear]",
+      "Poke-style tone, persona & model routing: /poke on|off|status|bubbles|tui|telegram|onebot|persona [list|<name>|none] [--scope <k>]|model [list|<spec>|clear] [--scope <k>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
     handler: async (args, ctx) => {
+      lastCtx = ctx;
+      refreshConfigFromDisk();
       const trimmed = (args ?? "").trim();
       const parts = trimmed ? trimmed.split(/\s+/) : [];
       const cmd = (parts[0] ?? "").toLowerCase();
       const rest = parts.slice(1).join(" ").trim();
 
       if (!cmd || cmd === "status") {
-        const resolved = config.persona ? resolvePersona(config.persona) : null;
+        const resolved = config.persona
+          ? resolvePersona(config.persona, { agentDir: extOptions?.agentDir })
+          : null;
         const personaLabel = !config.persona
           ? "none (pure Poke)"
           : resolved
@@ -568,8 +1006,20 @@ export default function pokeStyleExtension(
         const groupsLabel = ob.allowedGroups.length > 0 ? ob.allowedGroups.length : "all";
         const mem = inspectWorkspaceMemory(extOptions?.agentDir);
         const pendingLint = convStates.get(lastConvKey)?.previousIssues.length ?? 0;
+        const mState = modelRouter.getActiveState(
+          ctx as unknown as {
+            model?: RuntimeModelLike;
+            modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+          },
+        );
+        const modelLabel = mState.activeModel
+          ? `${formatModelSpec(mState.activeModel, mState.activeThinking)}${
+              mState.overrideActive ? ` (${mState.overrideSource} override)` : ""
+            }`
+          : "host-default";
+        const scopeCount = Object.keys(config.scopes ?? {}).length;
         ctx.ui.notify(
-          `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; tui bubbles: ${
+          `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; model: ${modelLabel}; scopes: ${scopeCount}; tui bubbles: ${
             config.terminalBubbles ? "on" : "off"
           }; memory: user=${mem.userItems.length}, notes=${mem.memoryItems.length}; telegram (bubbles=${tg.bubbles ? "on" : "off"}, steer=${tg.steer ? "on" : "off"}, ack=${
             tg.slowAck ? "on" : "off"
@@ -584,21 +1034,15 @@ export default function pokeStyleExtension(
       }
 
       if (cmd === "on") {
-        config.enabled = true;
-        await saveConfig(config, extOptions?.agentDir);
-        refreshRuntime();
-        setStatus(ctx, formatActiveStatus(config));
+        await moduleEntry.patchConfig({ enabled: true });
         ctx.ui.notify("poke-style enabled", "info");
         return;
       }
 
       if (cmd === "off") {
-        config.enabled = false;
         endAllTurns();
-        await saveConfig(config, extOptions?.agentDir);
+        await moduleEntry.patchConfig({ enabled: false });
         disarmAll();
-        refreshRuntime();
-        setStatus(ctx, "poke off");
         ctx.ui.notify("poke-style disabled", "info");
         return;
       }
@@ -606,21 +1050,21 @@ export default function pokeStyleExtension(
       if (cmd === "bubbles") {
         const sub = rest.toLowerCase();
         if (!sub || sub === "on") {
-          config.terminalBubbles = true;
-          config.telegram.bubbles = true;
-          config.onebot.bubbles = true;
-          await saveConfig(config, extOptions?.agentDir);
-          refreshRuntime();
+          await moduleEntry.patchConfig({
+            terminalBubbles: true,
+            telegram: { bubbles: true },
+            onebot: { bubbles: true },
+          });
           ctx.ui.notify("bubbles on (terminal + telegram + onebot)", "info");
           return;
         }
         if (sub === "off") {
-          config.terminalBubbles = false;
-          config.telegram.bubbles = false;
-          config.onebot.bubbles = false;
-          await saveConfig(config, extOptions?.agentDir);
+          await moduleEntry.patchConfig({
+            terminalBubbles: false,
+            telegram: { bubbles: false },
+            onebot: { bubbles: false },
+          });
           disarmAll();
-          refreshRuntime();
           ctx.ui.notify("bubbles off (terminal + telegram + onebot)", "info");
           return;
         }
@@ -629,10 +1073,9 @@ export default function pokeStyleExtension(
       if (cmd === "tui") {
         const sub = rest.toLowerCase();
         if (!sub || sub === "on" || sub === "off") {
-          config.terminalBubbles = sub !== "off";
-          await saveConfig(config, extOptions?.agentDir);
-          refreshRuntime();
-          ctx.ui.notify(`terminal bubbles ${config.terminalBubbles ? "on" : "off"}`, "info");
+          const on = sub !== "off";
+          await moduleEntry.patchConfig({ terminalBubbles: on });
+          ctx.ui.notify(`terminal bubbles ${on ? "on" : "off"}`, "info");
           return;
         }
       }
@@ -643,19 +1086,19 @@ export default function pokeStyleExtension(
         const val = subParts[1] ?? "";
         if (feature === "on" || feature === "off") {
           const on = feature === "on";
-          config.telegram = {
-            bubbles: on,
-            steer: on,
-            slowAck: on,
-            normalizePunctuation: on,
-          };
           if (!on) {
             if (activeBusyPlatform === "telegram") activeBusyPlatform = undefined;
             telegramCtrl.endTurn();
             telegramCtrl.disarm();
           }
-          await saveConfig(config, extOptions?.agentDir);
-          refreshRuntime();
+          await moduleEntry.patchConfig({
+            telegram: {
+              bubbles: on,
+              steer: on,
+              slowAck: on,
+              normalizePunctuation: on,
+            },
+          });
           ctx.ui.notify(`telegram features ${on ? "on" : "off"}`, "info");
           return;
         }
@@ -668,10 +1111,8 @@ export default function pokeStyleExtension(
         const targetKey = keyMap[feature];
         if (targetKey && (!val || val === "on" || val === "off")) {
           const on = val ? val === "on" : !config.telegram[targetKey];
-          config.telegram[targetKey] = on;
           if (targetKey === "bubbles" && !on) telegramCtrl.disarm();
-          await saveConfig(config, extOptions?.agentDir);
-          refreshRuntime();
+          await moduleEntry.patchConfig({ telegram: { [targetKey]: on } });
           ctx.ui.notify(`telegram.${feature} ${on ? "on" : "off"}`, "info");
           return;
         }
@@ -685,20 +1126,19 @@ export default function pokeStyleExtension(
 
         if (feature === "on" || feature === "off") {
           const on = feature === "on";
-          config.onebot = {
-            ...config.onebot,
-            bubbles: on,
-            steer: on,
-            slowAck: on,
-            normalizePunctuation: on,
-          };
           if (!on) {
             if (activeBusyPlatform === "onebot") activeBusyPlatform = undefined;
             onebotCtrl.endTurn();
             onebotCtrl.disarm();
           }
-          await saveConfig(config, extOptions?.agentDir);
-          refreshRuntime();
+          await moduleEntry.patchConfig({
+            onebot: {
+              bubbles: on,
+              steer: on,
+              slowAck: on,
+              normalizePunctuation: on,
+            },
+          });
           ctx.ui.notify(`onebot features ${on ? "on" : "off"}`, "info");
           return;
         }
@@ -706,9 +1146,7 @@ export default function pokeStyleExtension(
         if (feature === "allow-user" || feature === "allow-users") {
           const updated = mutateWhitelist(config.onebot.allowedUsers, subRest);
           if (updated) {
-            config.onebot.allowedUsers = updated.next;
-            await saveConfig(config, extOptions?.agentDir);
-            refreshRuntime();
+            await moduleEntry.patchConfig({ onebot: { allowedUsers: updated.next } });
             ctx.ui.notify(`onebot.allowedUsers: ${updated.summary}`, "info");
             return;
           }
@@ -717,9 +1155,7 @@ export default function pokeStyleExtension(
         if (feature === "allow-group" || feature === "allow-groups") {
           const updated = mutateWhitelist(config.onebot.allowedGroups, subRest);
           if (updated) {
-            config.onebot.allowedGroups = updated.next;
-            await saveConfig(config, extOptions?.agentDir);
-            refreshRuntime();
+            await moduleEntry.patchConfig({ onebot: { allowedGroups: updated.next } });
             ctx.ui.notify(`onebot.allowedGroups: ${updated.summary}`, "info");
             return;
           }
@@ -741,26 +1177,274 @@ export default function pokeStyleExtension(
         const targetKey = keyMap[feature];
         if (targetKey && (!val || val === "on" || val === "off")) {
           const on = val ? val === "on" : !config.onebot[targetKey];
-          config.onebot[targetKey] = on;
           if (targetKey === "bubbles" && !on) onebotCtrl.disarm();
-          await saveConfig(config, extOptions?.agentDir);
-          refreshRuntime();
+          await moduleEntry.patchConfig({ onebot: { [targetKey]: on } });
           ctx.ui.notify(`onebot.${feature} ${on ? "on" : "off"}`, "info");
           return;
         }
       }
 
       if (cmd === "persona" || cmd === "personas") {
-        if (!rest || rest.toLowerCase() === "list") {
-          ctx.ui.notify(formatPersonaList(config.persona), "info");
+        const { value: scopeOpt, rest: targetArg } = extractFlagOption(rest, [
+          "--scope",
+          "-s",
+        ]);
+        if (!targetArg || targetArg.toLowerCase() === "list") {
+          ctx.ui.notify(formatPersonaList(config, extOptions?.agentDir), "info");
           return;
         }
-        await switchPersona(rest, ctx);
+        await switchPersonaCmd(targetArg, ctx, scopeOpt);
         return;
       }
 
       if (cmd === "use" && rest) {
-        await switchPersona(rest, ctx);
+        const { value: scopeOpt, rest: targetArg } = extractFlagOption(rest, [
+          "--scope",
+          "-s",
+        ]);
+        if (targetArg) {
+          await switchPersonaCmd(targetArg, ctx, scopeOpt);
+          return;
+        }
+      }
+
+      if (cmd === "model" || cmd === "models") {
+        const { value: scopeOpt, rest: afterScope } = extractFlagOption(rest, [
+          "--scope",
+          "-s",
+        ]);
+        const { value: personaOpt, rest: modelArg } = extractFlagOption(afterScope, [
+          "--persona",
+          "-p",
+        ]);
+        const modelCtx = ctx as unknown as {
+          model?: RuntimeModelLike;
+          modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+        };
+        const available = modelRouter.getAvailableModels(modelCtx);
+
+        if (!modelArg || modelArg.toLowerCase() === "list" || modelArg.toLowerCase() === "status") {
+          const st = modelRouter.getActiveState(modelCtx);
+          const activeLabel = st.activeModel
+            ? formatModelSpec(st.activeModel, st.activeThinking)
+            : "none";
+          const baseLabel = st.baseline
+            ? formatModelSpec(st.baseline.model, st.baseline.thinking)
+            : "none";
+          const lines = [
+            `Active model: ${activeLabel}${
+              st.overrideActive ? ` (${st.overrideSource} override)` : ""
+            }`,
+            `Baseline model: ${baseLabel}`,
+          ];
+          if (available.length > 0) {
+            lines.push("Available models:");
+            for (const m of available) {
+              const cid = canonicalModelId(m);
+              const marker =
+                st.activeModel &&
+                st.activeModel.provider === m.provider &&
+                st.activeModel.id === m.id
+                  ? "*"
+                  : " ";
+              lines.push(`${marker} ${cid}${m.name ? ` (${m.name})` : ""}`);
+            }
+          }
+          const scopedModels = Object.entries(config.scopes ?? {}).filter(
+            ([, ov]) => ov.model !== undefined,
+          );
+          if (scopedModels.length > 0) {
+            lines.push(
+              `Scoped models: ${scopedModels
+                .map(([k, ov]) => `${k}=${ov.model ?? "baseline"}`)
+                .join(", ")}`,
+            );
+          }
+          lines.push(
+            "Use `/poke model <provider/id[:thinking]>` globally, or add `--scope <key>` / `--persona <id>`.",
+          );
+          ctx.ui.notify(lines.join("\n"), "info");
+          return;
+        }
+
+        if (personaOpt) {
+          const p = resolvePersona(personaOpt, { agentDir: extOptions?.agentDir });
+          if (!p) {
+            ctx.ui.notify(`persona not found: "${personaOpt}"`, "warning");
+            return;
+          }
+          const lower = modelArg.toLowerCase();
+          if (lower === "clear" || lower === "none") {
+            await upsertUserPersona(
+              {
+                id: p.id,
+                displayName: p.displayName,
+                description: p.description,
+                pronouns: p.pronouns,
+                model: null,
+                thinking: null,
+                body: p.body,
+              },
+              { agentDir: extOptions?.agentDir },
+            );
+            ctx.ui.notify(`cleared preferred model on persona "${p.id}"`, "info");
+            return;
+          }
+          const match = resolveModelFromAvailable(modelArg, available);
+          if (match.status !== "matched") {
+            ctx.ui.notify(
+              match.status === "ambiguous"
+                ? `ambiguous model "${match.query}": ${match.candidates.join(", ")}`
+                : `model not found: "${match.query}"`,
+              "warning",
+            );
+            return;
+          }
+          await upsertUserPersona(
+            {
+              id: p.id,
+              displayName: p.displayName,
+              description: p.description,
+              pronouns: p.pronouns,
+              model: match.canonicalId,
+              thinking: match.thinking ?? null,
+              body: p.body,
+            },
+            { agentDir: extOptions?.agentDir },
+          );
+          ctx.ui.notify(
+            `bound persona "${p.id}" preferred model to ${formatModelSpec(
+              match.model,
+              match.thinking,
+            )}`,
+            "info",
+          );
+          return;
+        }
+
+        if (scopeOpt && scopeOpt.toLowerCase() !== "global") {
+          const lower = modelArg.toLowerCase();
+          if (lower === "clear" || lower === "inherit") {
+            await moduleEntry.patchConfig({ model: undefined }, { scope: scopeOpt });
+            ctx.ui.notify(`cleared model override for scope "${scopeOpt}"`, "info");
+            return;
+          }
+          if (lower === "baseline" || lower === "default" || lower === "none") {
+            await moduleEntry.patchConfig({ model: null }, { scope: scopeOpt });
+            ctx.ui.notify(`scope "${scopeOpt}" pinned to host baseline model`, "info");
+            return;
+          }
+          const match = resolveModelFromAvailable(modelArg, available);
+          if (match.status !== "matched") {
+            ctx.ui.notify(
+              match.status === "ambiguous"
+                ? `ambiguous model "${match.query}": ${match.candidates.join(", ")}`
+                : `model not found: "${match.query}"`,
+              "warning",
+            );
+            return;
+          }
+          const canonicalSpec = formatModelSpec(match.model, match.thinking);
+          await moduleEntry.patchConfig({ model: canonicalSpec }, { scope: scopeOpt });
+          ctx.ui.notify(`scope "${scopeOpt}" model set to ${canonicalSpec}`, "info");
+          return;
+        }
+
+        const res = await moduleEntry.switchHostModel!(modelArg, { persistDefault: true });
+        if (res.ok === false) {
+          ctx.ui.notify(String(res.error ?? "failed to switch model"), "warning");
+          return;
+        }
+        const switchedModel = res.model as RuntimeModelLike;
+        const switchedSpec = formatModelSpec(
+          switchedModel,
+          res.thinking as Parameters<typeof formatModelSpec>[1],
+        );
+        ctx.ui.notify(
+          res.stagedForNextTurn
+            ? `host model staged for next turn: ${switchedSpec}`
+            : `host model switched to ${switchedSpec}`,
+          "info",
+        );
+        return;
+      }
+
+      if (cmd === "scope" || cmd === "scopes") {
+        const subTokens = rest ? rest.split(/\s+/) : [];
+        const sub = (subTokens[0] ?? "list").toLowerCase();
+
+        if (sub === "list") {
+          const entries = Object.entries(config.scopes ?? {});
+          if (entries.length === 0) {
+            ctx.ui.notify("poke scopes: (none configured)", "info");
+          } else {
+            ctx.ui.notify(
+              entries.map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n"),
+              "info",
+            );
+          }
+          return;
+        }
+
+        if (sub === "set" && subTokens.length >= 3) {
+          const scopeKey = subTokens[1]!;
+          const parsed = parsePokeScopeAssignments(subTokens.slice(2), extOptions?.agentDir);
+          if (parsed.error || !parsed.patch) {
+            ctx.ui.notify(
+              parsed.error ??
+                "usage: /poke scope set <scopeKey> <persona=...|model=...|enabled=on|off|bubbles=on|off|steer=on|off|ack=on|off|punct=on|off>...",
+              "warning",
+            );
+            return;
+          }
+          if (
+            typeof parsed.patch.model === "string" &&
+            parsed.patch.model.trim()
+          ) {
+            const available = modelRouter.getAvailableModels(
+              ctx as unknown as {
+                model?: RuntimeModelLike;
+                modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
+              },
+            );
+            if (available.length > 0) {
+              const mRes = resolveModelFromAvailable(parsed.patch.model, available);
+              if (mRes.status !== "matched") {
+                ctx.ui.notify(
+                  mRes.status === "ambiguous"
+                    ? `ambiguous model "${mRes.query}": ${mRes.candidates.join(", ")}`
+                    : `model not found: "${mRes.query}"`,
+                  "warning",
+                );
+                return;
+              }
+              parsed.patch.model = formatModelSpec(mRes.model, mRes.thinking);
+            }
+          }
+          await moduleEntry.patchConfig(parsed.patch, { scope: scopeKey });
+          ctx.ui.notify(`scope "${scopeKey}" updated`, "info");
+          return;
+        }
+
+        if (sub === "clear") {
+          const targetScope = subTokens[1]?.trim() || "all";
+          await moduleEntry.patchConfig({}, { scope: targetScope });
+          resetStyleScopesAcrossModules(
+            targetScope.toLowerCase() === "all" ? "*" : targetScope,
+          );
+          ctx.ui.notify(
+            targetScope.toLowerCase() === "all"
+              ? "cleared all poke scopes"
+              : `cleared poke scope "${targetScope}"`,
+            "info",
+          );
+          return;
+        }
+
+        ctx.ui.notify(
+          "usage: /poke scope [list|set <scopeKey> <key=val>...|clear [scopeKey|all]]",
+          "warning",
+        );
         return;
       }
 
@@ -825,17 +1509,27 @@ export default function pokeStyleExtension(
       }
 
       ctx.ui.notify(
-        "usage: /poke on|off|status|bubbles [on|off]|tui [on|off]|telegram [on|off|bubbles|steer|ack|punct] [on|off]|onebot [on|off|bubbles|steer|ack|punct|at|allow-user|allow-group] ...|persona [list|<name>|none]|use <name>|memory [show|user|add|del|clear]",
+        "usage: /poke on|off|status|bubbles [on|off]|tui [on|off]|telegram [on|off|bubbles|steer|ack|punct] [on|off]|onebot [on|off|bubbles|steer|ack|punct|at|allow-user|allow-group] ...|persona [list|<name>|none] [--scope <key>]|model [list|<spec>|clear] [--scope <key>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
         "warning",
       );
     },
   });
 
-  pi.on("before_agent_start", async (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (ctx) lastCtx = ctx;
+    const prompt =
+      "prompt" in event && typeof (event as { prompt?: unknown }).prompt === "string"
+        ? (event as { prompt: string }).prompt
+        : undefined;
+
+    const turnConfig = await applyTurnModelForPrompt(prompt, ctx);
+    lastConvKey = turnConfig.scopeKey;
+    activeTurnConfig = turnConfig;
+
     const options = event.systemPromptOptions;
     if (!options) return;
 
-    if (!config.enabled) {
+    if (!turnConfig.enabled) {
       activeBusyPlatform = undefined;
       for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
       if (options.sections) delete options.sections[POKE_SECTION];
@@ -845,11 +1539,6 @@ export default function pokeStyleExtension(
       return;
     }
 
-    const prompt =
-      "prompt" in event && typeof (event as { prompt?: unknown }).prompt === "string"
-        ? (event as { prompt: string }).prompt
-        : undefined;
-    lastConvKey = extractConversationScopeKey(prompt);
     const obRoute = parseOneBotEnvelopeRoute(prompt);
     lastTurnGroupId =
       obRoute?.chatType === "group" || obRoute?.groupId
@@ -861,7 +1550,9 @@ export default function pokeStyleExtension(
     lastTurnPlatform = detectChatPlatform(prompt);
     disarmAll();
 
-    if (lastTurnPlatform && anyPlatformFeatureEnabled(config[lastTurnPlatform])) {
+    if (lastTurnPlatform && anyPlatformFeatureEnabled(turnConfig[lastTurnPlatform])) {
+      if (lastTurnPlatform === "telegram") telegramCtrl.configure(turnConfig.telegram);
+      else onebotCtrl.configure(turnConfig.onebot);
       activeBusyPlatform = lastTurnPlatform;
       for (const id of PLATFORM_IDS) {
         if (id === lastTurnPlatform) controllers[id].beginTurn(prompt);
@@ -879,10 +1570,11 @@ export default function pokeStyleExtension(
     sessionTimeZone = timeCtx.timeZone;
 
     const deliveryPlatform: ChatPlatformId | null =
-      lastTurnPlatform && config[lastTurnPlatform].bubbles ? lastTurnPlatform : null;
+      lastTurnPlatform && turnConfig[lastTurnPlatform].bubbles ? lastTurnPlatform : null;
 
     const section = buildStyleSection({
-      persona: config.persona,
+      persona: turnConfig.persona,
+      personaLookup: { agentDir: extOptions?.agentDir },
       features: lastUserFeatures,
       previousIssues: convState.previousIssues,
       recentReplies: convState.recentReplies,
@@ -905,13 +1597,19 @@ export default function pokeStyleExtension(
   });
 
   pi.on("tool_execution_start", async () => {
-    if (!config.enabled || !lastTurnPlatform) return;
-    if (!config[lastTurnPlatform].slowAck) return;
+    const snap = currentTurnOrGlobalConfig();
+    if (!snap.enabled || !lastTurnPlatform) return;
+    if (!snap[lastTurnPlatform].slowAck) return;
     controllers[lastTurnPlatform].noteToolStart();
   });
 
   pi.on("agent_end", async () => {
     activeBusyPlatform = undefined;
+    activeTurnConfig = undefined;
+    if (pendingRuntimeRefresh) {
+      pendingRuntimeRefresh = false;
+      refreshRuntime();
+    }
   });
 
   pi.on("agent_settled", async () => {
@@ -919,7 +1617,9 @@ export default function pokeStyleExtension(
   });
 
   pi.on("message_end", async (event, ctx) => {
-    if (!config.enabled) return;
+    if (ctx) lastCtx = ctx;
+    const snap = currentTurnOrGlobalConfig();
+    if (!snap.enabled) return;
     const message = event.message as {
       role?: string;
       stopReason?: string;
@@ -959,10 +1659,10 @@ export default function pokeStyleExtension(
     if (issues.length > 0) {
       setStatus(ctx, `poke lint ${issues.length}`);
     } else {
-      setStatus(ctx, formatActiveStatus(config));
+      setStatus(ctx, formatActiveStatus(snap, extOptions?.agentDir));
     }
 
-    if (lastTurnPlatform && config[lastTurnPlatform].bubbles) {
+    if (lastTurnPlatform && snap[lastTurnPlatform].bubbles) {
       const ctrl = controllers[lastTurnPlatform];
       if (ctrl.installed) {
         ctrl.arm(rawText);

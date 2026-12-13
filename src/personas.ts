@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,9 +12,21 @@ export interface Persona {
   displayName: string;
   description?: string;
   pronouns?: string;
+  model?: string;
+  thinking?: string;
   body: string;
   source: "builtin" | "user";
   filePath: string;
+}
+
+export interface UpsertPersonaInput {
+  id: string;
+  displayName?: string;
+  description?: string;
+  pronouns?: string;
+  model?: string | null;
+  thinking?: string | null;
+  body: string;
 }
 
 export interface PersonaLookupOptions {
@@ -30,6 +43,7 @@ interface CachedPersonaFile {
 
 const fileCache = new Map<string, CachedPersonaFile>();
 const DISABLED_VALUES = new Set(["none", "off", "default", ""]);
+const SAFE_PERSONA_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export function builtinPersonasDir(): string {
   return join(PKG_ROOT, "personas");
@@ -47,6 +61,20 @@ export function normalizePersonaId(raw: string): string {
 export function isPersonaDisabled(value: string | null | undefined): boolean {
   if (value === null || value === undefined) return true;
   return DISABLED_VALUES.has(value.trim().toLowerCase());
+}
+
+export function isValidPersonaId(id: string): boolean {
+  const norm = normalizePersonaId(id);
+  return SAFE_PERSONA_ID_RE.test(norm) && !DISABLED_VALUES.has(norm);
+}
+
+export function invalidatePersonaCache(filePath?: string): void {
+  if (!filePath) {
+    fileCache.clear();
+    return;
+  }
+  fileCache.delete(`user:${filePath}`);
+  fileCache.delete(`builtin:${filePath}`);
 }
 
 export function parsePersonaMarkdown(
@@ -85,8 +113,48 @@ export function parsePersonaMarkdown(
     displayName,
     description: meta.description || undefined,
     pronouns: meta.pronouns || undefined,
+    model: meta.model || undefined,
+    thinking: meta.thinking ? meta.thinking.toLowerCase() : undefined,
     body,
   };
+}
+
+function escapeFrontmatterScalar(value: string): string {
+  const clean = value.replace(/[\r\n]+/g, " ").trim();
+  if (/[:#"']/.test(clean)) {
+    return JSON.stringify(clean);
+  }
+  return clean;
+}
+
+export function serializePersonaMarkdown(input: UpsertPersonaInput): string {
+  const id = normalizePersonaId(input.id);
+  const body = input.body.replace(/\r\n/g, "\n").trim();
+  if (!isValidPersonaId(id)) {
+    throw new Error(`Invalid persona id "${input.id}". Use lowercase [a-z0-9_-] (1-64 chars).`);
+  }
+  if (!body) {
+    throw new Error("Persona body must not be empty.");
+  }
+
+  const lines = ["---", `name: ${id}`];
+  if (input.displayName?.trim()) {
+    lines.push(`displayName: ${escapeFrontmatterScalar(input.displayName)}`);
+  }
+  if (input.description?.trim()) {
+    lines.push(`description: ${escapeFrontmatterScalar(input.description)}`);
+  }
+  if (input.pronouns?.trim()) {
+    lines.push(`pronouns: ${escapeFrontmatterScalar(input.pronouns)}`);
+  }
+  if (input.model?.trim()) {
+    lines.push(`model: ${escapeFrontmatterScalar(input.model)}`);
+  }
+  if (input.thinking?.trim()) {
+    lines.push(`thinking: ${escapeFrontmatterScalar(input.thinking.toLowerCase())}`);
+  }
+  lines.push("---", body, "");
+  return lines.join("\n");
 }
 
 function loadPersonaFileCached(filePath: string, source: "builtin" | "user"): Persona | null {
@@ -104,6 +172,7 @@ function loadPersonaFileCached(filePath: string, source: "builtin" | "user"): Pe
     fileCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, persona });
     return persona;
   } catch {
+    fileCache.delete(`${source}:${filePath}`);
     return null;
   }
 }
@@ -141,6 +210,66 @@ export function resolvePersona(
   const target = normalizePersonaId(idOrName!);
   const all = listPersonas(opts);
   return all.find((p) => p.id === target) ?? null;
+}
+
+export async function upsertUserPersona(
+  input: UpsertPersonaInput,
+  opts: PersonaLookupOptions = {},
+): Promise<Persona> {
+  const id = normalizePersonaId(input.id);
+  const content = serializePersonaMarkdown({ ...input, id });
+  const dir = opts.userDir ?? userPersonasDir(opts.agentDir);
+  await mkdir(dir, { recursive: true });
+  const targetPath = join(dir, `${id}.md`);
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, targetPath);
+    invalidatePersonaCache(targetPath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+  const loaded = loadPersonaFileCached(targetPath, "user");
+  if (!loaded) {
+    throw new Error(`Failed to load saved persona "${id}"`);
+  }
+  return loaded;
+}
+
+export async function deleteUserPersona(
+  idOrName: string,
+  opts: PersonaLookupOptions = {},
+): Promise<{ deleted: boolean; reason?: "not_found" | "builtin_protected" }> {
+  const id = normalizePersonaId(idOrName);
+  if (!isValidPersonaId(id)) {
+    return { deleted: false, reason: "not_found" };
+  }
+  const userDir = opts.userDir ?? userPersonasDir(opts.agentDir);
+  const builtinDir = opts.builtinDir ?? builtinPersonasDir();
+  const directPath = join(userDir, `${id}.md`);
+
+  let matchedUserFile: string | undefined = existsSync(directPath) ? directPath : undefined;
+  if (!matchedUserFile && existsSync(userDir)) {
+    for (const p of readPersonasFromDir(userDir, "user")) {
+      if (p.id === id) {
+        matchedUserFile = p.filePath;
+        break;
+      }
+    }
+  }
+
+  if (matchedUserFile) {
+    await unlink(matchedUserFile);
+    invalidatePersonaCache(matchedUserFile);
+    return { deleted: true };
+  }
+
+  const builtinMatch = readPersonasFromDir(builtinDir, "builtin").some((p) => p.id === id);
+  if (builtinMatch) {
+    return { deleted: false, reason: "builtin_protected" };
+  }
+  return { deleted: false, reason: "not_found" };
 }
 
 export function formatPersonaBlock(persona: Persona): string {
