@@ -127,5 +127,42 @@ describe("style section", () => {
       timeZone: turn1.timeZone,
     });
     assert.equal(turn2.line, "2026-12-13 00:08 (Sunday, late night / 深夜)");
+    assert.equal(turn2.bucketLine, "2026-12-13 00:00–00:59 (Sunday, late night / 深夜)");
+  });
+
+  it("keeps <poke_style> byte-identical across consecutive turns in the same hour and length tier for KV cache stability", () => {
+    const p1 = "[telegram] 吐槽一下\n\n[time] 2026-12-13 14:12:05 Asia/Hong_Kong";
+    const p2 = "[telegram] 有点尬\n\n[time] 2026-12-13 14:38:49 Asia/Hong_Kong";
+
+    const t1 = formatLocalTimeContext({ prompt: p1 });
+    const t2 = formatLocalTimeContext({ prompt: p2 });
+    assert.equal(t1.bucketLine, t2.bucketLine);
+
+    const s1 = buildStyleSection({
+      persona: "perlica",
+      features: featuresFromPrompt(p1),
+      recentReplies: ["阿姨教育的好。"],
+      platform: "telegram",
+      localTime: t1.bucketLine,
+    });
+    const s2 = buildStyleSection({
+      persona: "perlica",
+      features: featuresFromPrompt(p2),
+      recentReplies: ["阿姨教育的好。", "有点亏，下次多放几个。"],
+      platform: "telegram",
+      localTime: t2.bucketLine,
+    });
+    assert.equal(s1, s2);
+    assert.ok(!s2.includes("Recent phrasing you already used"));
+
+    const sWithRepeat = buildStyleSection({
+      persona: "perlica",
+      features: featuresFromPrompt(p2),
+      previousIssues: [{ code: "self_repeat", message: "复用了句式" }],
+      recentReplies: ["阿姨教育的好。", "有点亏，下次多放几个。"],
+      platform: "telegram",
+      localTime: t2.bucketLine,
+    });
+    assert.match(sWithRepeat, /Recent phrasing you already used/);
   });
 });

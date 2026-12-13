@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { lintReply, formatLintFeedback } from "../src/lint.ts";
+import { extractRecentAssistantHooks, formatLintFeedback, lintReply } from "../src/lint.ts";
 
 describe("lintReply", () => {
   it("flags Poke-banned robotic English phrases", () => {
@@ -136,6 +136,32 @@ describe("lintReply", () => {
       recentReplies: ["明日方舟终末地目前在1.7版本"],
     });
     assert.ok(!topicIssues.some((i) => i.code === "self_repeat"));
+  });
+
+  it("splits book-title guillemets/Latin tokens cleanly and avoids false-positive self_repeat on isolated 4-char nouns", () => {
+    const jojoEssay =
+      "请各位不要教给小孩子奇怪的东西\n这孩子笑死我了\n发生什么事了\n我叫乔玥娇，名字里有两个乔的孩子需要去外国消灭吸血鬼";
+    const reply1 =
+      "哈哈，阿姨把《JOJO的奇妙冒险》安利得太成功了。\n\n孩子已经把“名字里有两个乔”理解成家族编制了。";
+    const reply2 = "这阿姨也是真敢讲，动漫设定直接升级成祖传家规。";
+
+    const hooks = extractRecentAssistantHooks([reply1], [jojoEssay]);
+    assert.ok(!hooks.some((h) => h.includes("阿姨把的")));
+    assert.ok(!hooks.includes("名字里有两个乔"));
+
+    const nounFollowup = lintReply("动漫设定放在作文里确实出戏。", {
+      userText: "有点尬",
+      recentUserTexts: [jojoEssay, "吐槽一下", "有点尬"],
+      recentReplies: [reply1, reply2],
+    });
+    assert.ok(!nounFollowup.some((i) => i.code === "self_repeat"));
+
+    const quotedUserFollowup = lintReply("名字里有两个乔这句确实有画面感。", {
+      userText: "有点尬",
+      recentUserTexts: [jojoEssay, "有点尬"],
+      recentReplies: [reply1],
+    });
+    assert.ok(!quotedUserFollowup.some((i) => i.code === "self_repeat"));
   });
 
   it("formatLintFeedback lists codes", () => {
