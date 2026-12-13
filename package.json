@@ -7,7 +7,10 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
-    "./control": "./src/control.ts"
+    "./control": "./src/control.ts",
+    "./bubbles": "./src/bubbles.ts",
+    "./punctuation": "./src/punctuation.ts",
+    "./envelope": "./src/envelope.ts"
   },
   "bin": {
     "poke-ctl": "./scripts/poke-ctl.mjs"

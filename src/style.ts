@@ -4,16 +4,23 @@ import { fileURLToPath } from "node:url";
 import { analyzeUserStyle, formatStyleHints, type UserStyleFeatures } from "./analyze.ts";
 import {
   detectChatPlatform,
+  detectEnvelopePlatform,
   extractConversationScopeKey,
   extractPromptTime,
+  formatWebScopeKey,
   isOneBotPrompt,
   isTelegramPrompt,
+  isWebPrompt,
   parseOneBotEnvelopeRoute,
+  parseWebEnvelopeRoute,
   stripChatEnvelope,
   stripOneBotEnvelope,
   stripTelegramEnvelope,
+  stripWebEnvelope,
+  type EnvelopePlatformId,
   type OneBotEnvelopeRouteHint,
   type ParsedPromptTime,
+  type WebEnvelopeRouteHint,
 } from "./envelope.ts";
 import { extractRecentAssistantHooks, formatLintFeedback, type LintIssue } from "./lint.ts";
 import { loadWorkspaceMemoryBlock } from "./memory.ts";
@@ -67,16 +74,23 @@ export function extractTelegramTime(prompt: string | undefined): ParsedTelegramT
 
 export {
   detectChatPlatform,
+  detectEnvelopePlatform,
   extractConversationScopeKey,
   extractPromptTime,
+  formatWebScopeKey,
   isOneBotPrompt,
   isTelegramPrompt,
+  isWebPrompt,
   parseOneBotEnvelopeRoute,
+  parseWebEnvelopeRoute,
   stripChatEnvelope,
   stripOneBotEnvelope,
   stripTelegramEnvelope,
+  stripWebEnvelope,
+  type EnvelopePlatformId,
   type OneBotEnvelopeRouteHint,
   type ParsedPromptTime,
+  type WebEnvelopeRouteHint,
 };
 
 function timeOfDayBucket(hour: number, minute: number): string {
@@ -165,13 +179,24 @@ export function formatLocalTimeContext(opts: {
   };
 }
 
-function platformDeliveryNotes(platform: ChatPlatformId): string {
+function platformDeliveryNotes(platform: EnvelopePlatformId): string {
   if (platform === "telegram") {
     return [
       "",
       "Telegram delivery notes:",
       "- Plain assistant text is delivered straight to the active Telegram chat automatically; for normal conversation or Q&A, reply directly without reading `telegram-bridge` or other Telegram Skills first. Load a Telegram Skill only when the turn actually needs files/media (`telegram_attach`), inline buttons, threads, channels, or visual/control surfaces.",
       "- Headless lookup rule: never load `browser-skill` / `bsk` during Telegram turns (no desktop browser is attached unless the user explicitly asks to control their desktop browser). For live web or local-place lookups, call `web_search` / `fetch_content` / `fetch_acg_live` directly in 1–2 quick calls instead of multi-step `bash` scraper loops.",
+      "- Default to 1 crisp single-sentence bubble (~5–22 Chinese chars) when one understated line lands cleanly; use a blank line to split into 2 short bubbles only when there is a genuinely distinct second thought.",
+      "- Keep fenced code blocks and tight lists in one block (no blank line inside them that would split the fence).",
+    ].join("\n");
+  }
+
+  if (platform === "web") {
+    return [
+      "",
+      "Web chat delivery notes:",
+      "- Plain assistant text streams directly into the active Web chat as progressive message bubbles; reply directly without invoking Telegram or OneBot bridge Skills.",
+      "- Headless lookup rule: never load `browser-skill` / `bsk` during Web chat turns unless the user explicitly asks to drive their local desktop browser; prefer `web_search` / `fetch_content` / `fetch_acg_live` in 1–2 quick calls.",
       "- Default to 1 crisp single-sentence bubble (~5–22 Chinese chars) when one understated line lands cleanly; use a blank line to split into 2 short bubbles only when there is a genuinely distinct second thought.",
       "- Keep fenced code blocks and tight lists in one block (no blank line inside them that would split the fence).",
     ].join("\n");
@@ -194,7 +219,7 @@ export function buildStyleSection(opts: {
   previousIssues?: LintIssue[];
   recentReplies?: string[];
   recentUserTexts?: string[];
-  platform?: ChatPlatformId | null;
+  platform?: EnvelopePlatformId | null;
   telegram?: boolean;
   localTime?: string;
   includeMemory?: boolean;
@@ -261,7 +286,7 @@ export function buildStyleSection(opts: {
     parts.push("\n" + formatLintFeedback(opts.previousIssues!));
   }
 
-  const effectivePlatform: ChatPlatformId | null =
+  const effectivePlatform: EnvelopePlatformId | null =
     opts.platform !== undefined ? opts.platform : opts.telegram ? "telegram" : null;
 
   if (effectivePlatform) {
