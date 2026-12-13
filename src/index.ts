@@ -68,7 +68,10 @@ import {
   extractConversationScopeKey,
   featuresFromPrompt,
   formatLocalTimeContext,
+  isWebPrompt,
   parseOneBotEnvelopeRoute,
+  parseWebEnvelopeRoute,
+  type EnvelopePlatformId,
 } from "./style.ts";
 import {
   createTelegramBubbleFetch,
@@ -746,6 +749,10 @@ export default function pokeStyleExtension(
             patch.onebot && typeof patch.onebot === "object"
               ? { ...config.onebot, ...(patch.onebot as Partial<OneBotFeatureConfig>) }
               : config.onebot;
+          const nextWeb =
+            patch.web && typeof patch.web === "object"
+              ? { ...config.web, ...(patch.web as Partial<PlatformFeatureConfig>) }
+              : config.web;
           const nextPersonaModels =
             "personaModels" in patch
               ? mergePersonaModelsField(config.personaModels, patch.personaModels)
@@ -755,6 +762,7 @@ export default function pokeStyleExtension(
             ...patch,
             telegram: nextTg,
             onebot: nextOb,
+            web: nextWeb,
             personaModels: nextPersonaModels,
           });
         }
@@ -1077,7 +1085,7 @@ export default function pokeStyleExtension(
 
   pi.registerCommand("poke", {
     description:
-      "Poke-style tone, persona & model routing: /poke on|off|status|bubbles|tui|telegram|onebot|persona [list|<name>|none] [--scope <k>]|model [list|<spec>|clear] [--scope <k>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
+      "Poke-style tone, persona & model routing: /poke on|off|status|bubbles|tui|telegram|onebot|web|persona [list|<name>|none] [--scope <k>]|model [list|<spec>|clear] [--scope <k>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
     handler: async (args, ctx) => {
       lastCtx = ctx;
       refreshConfigFromDisk();
@@ -1153,8 +1161,9 @@ export default function pokeStyleExtension(
             terminalBubbles: true,
             telegram: { bubbles: true },
             onebot: { bubbles: true },
+            web: { bubbles: true },
           });
-          ctx.ui.notify("bubbles on (terminal + telegram + onebot)", "info");
+          ctx.ui.notify("bubbles on (terminal + telegram + onebot + web)", "info");
           return;
         }
         if (sub === "off") {
@@ -1162,9 +1171,10 @@ export default function pokeStyleExtension(
             terminalBubbles: false,
             telegram: { bubbles: false },
             onebot: { bubbles: false },
+            web: { bubbles: false },
           });
           disarmAll();
-          ctx.ui.notify("bubbles off (terminal + telegram + onebot)", "info");
+          ctx.ui.notify("bubbles off (terminal + telegram + onebot + web)", "info");
           return;
         }
       }
@@ -1213,6 +1223,38 @@ export default function pokeStyleExtension(
           if (targetKey === "bubbles" && !on) telegramCtrl.disarm();
           await moduleEntry.patchConfig({ telegram: { [targetKey]: on } });
           ctx.ui.notify(`telegram.${feature} ${on ? "on" : "off"}`, "info");
+          return;
+        }
+      }
+
+      if (cmd === "web") {
+        const subParts = rest ? rest.toLowerCase().split(/\s+/) : [];
+        const feature = subParts[0] ?? "";
+        const val = subParts[1] ?? "";
+        if (feature === "on" || feature === "off") {
+          const on = feature === "on";
+          await moduleEntry.patchConfig({
+            web: {
+              bubbles: on,
+              steer: on,
+              slowAck: on,
+              normalizePunctuation: on,
+            },
+          });
+          ctx.ui.notify(`web features ${on ? "on" : "off"}`, "info");
+          return;
+        }
+        const keyMap: Record<string, keyof PlatformFeatureConfig> = {
+          bubbles: "bubbles",
+          steer: "steer",
+          ack: "slowAck",
+          punct: "normalizePunctuation",
+        };
+        const targetKey = keyMap[feature];
+        if (targetKey && (!val || val === "on" || val === "off")) {
+          const on = val ? val === "on" : !config.web[targetKey];
+          await moduleEntry.patchConfig({ web: { [targetKey]: on } });
+          ctx.ui.notify(`web.${feature} ${on ? "on" : "off"}`, "info");
           return;
         }
       }
@@ -1693,10 +1735,13 @@ export default function pokeStyleExtension(
     }
 
     const obRoute = parseOneBotEnvelopeRoute(prompt);
+    const webRoute = parseWebEnvelopeRoute(prompt);
     lastTurnGroupId =
       obRoute?.chatType === "group" || obRoute?.groupId
         ? obRoute.groupId || "public"
-        : undefined;
+        : webRoute?.isGroup
+          ? webRoute.groupId || webRoute.guestId || webRoute.threadId || "public"
+          : undefined;
     const convState = getConversationState(convStates, lastConvKey);
 
     lastUserFeatures = featuresFromPrompt(prompt);
@@ -1722,8 +1767,12 @@ export default function pokeStyleExtension(
     });
     sessionTimeZone = timeCtx.timeZone;
 
-    const deliveryPlatform: ChatPlatformId | null =
-      lastTurnPlatform && turnConfig[lastTurnPlatform].bubbles ? lastTurnPlatform : null;
+    const deliveryPlatform: EnvelopePlatformId | null =
+      lastTurnPlatform && turnConfig[lastTurnPlatform].bubbles
+        ? lastTurnPlatform
+        : isWebPrompt(prompt) && turnConfig.web.bubbles
+          ? "web"
+          : null;
 
     const hasExternalMemory = Boolean(getExternalMemoryProvider(resolvedAgentDir()));
     const section = buildStyleSection({

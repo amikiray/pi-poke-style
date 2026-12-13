@@ -54,6 +54,7 @@ export interface PokeConfigPatch {
   terminalBubbles?: boolean;
   telegram?: Partial<PlatformFeatureConfig>;
   onebot?: Partial<OneBotFeatureConfig>;
+  web?: Partial<PlatformFeatureConfig>;
   personaModels?: Record<string, string | null | undefined>;
 }
 
@@ -543,6 +544,7 @@ export async function patchPokeConfig(
         : {}),
       telegram: gPatch.telegram ? { ...current.telegram, ...gPatch.telegram } : current.telegram,
       onebot: gPatch.onebot ? { ...current.onebot, ...gPatch.onebot } : current.onebot,
+      web: gPatch.web ? { ...current.web, ...gPatch.web } : current.web,
       personaModels: nextPersonaModels,
     });
     return {

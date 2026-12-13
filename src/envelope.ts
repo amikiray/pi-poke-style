@@ -1,13 +1,17 @@
 import type { ChatPlatformId } from "./platforms/types.ts";
 
+export type EnvelopePlatformId = ChatPlatformId | "web";
+
 const TELEGRAM_HEADER_RE = /^\[telegram(?:\|[^\]]*)?\]/i;
 const ONEBOT_HEADER_RE = /^\[(onebot(?:11|-v11)?|qq|napcat)(?:[:|][^\]]*)?\]/i;
+const WEB_HEADER_RE = /^\[web(?:[:|][^\]]*)?\]/i;
 
 const FOLDED_CURRENT_RE =
-  /\n\nCurrent (?:Telegram |OneBot |QQ |NapCat )?message:[ \t]*\n?/gi;
+  /\n\nCurrent (?:Telegram |OneBot |QQ |NapCat |Web )?message:[ \t]*\n?/gi;
 
 const TRAILER_BLOCK_RE =
   /(?:^|\n\n)\[(?:attachments|outputs|reply|forward|voice|image|record|video|file|time|guest|sender|group)(?:[:|][^\]]*)?\](?=[\s\n]|$)/i;
+const GROUP_OR_GUEST_TRAILER_RE = /\n\n\[(?:group|guest)(?:[:|][^\]]*)?\](?=[\s\n]|$)/i;
 const REPLY_TRAILER_RE = /^(?:\n\n)?\[reply(?:\]|[:|])/i;
 const TIME_BLOCK_RE =
   /(?:^|\n\n)\[time\]\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2})(?::\d{2})?\s+([A-Za-z0-9_./+-]+)[ \t]*(?=\n\n|$)/i;
@@ -28,11 +32,35 @@ export interface OneBotEnvelopeRouteHint {
   groupId?: string;
 }
 
+export interface WebEnvelopeRouteHint {
+  threadId?: string;
+  groupId?: string;
+  guestId?: string;
+  isGroup: boolean;
+}
+
+function sanitizeWebScopeToken(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s:|;,]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
 export function detectChatPlatform(prompt: string | undefined): ChatPlatformId | undefined {
   if (!prompt) return undefined;
   const trimmed = prompt.trimStart();
   if (TELEGRAM_HEADER_RE.test(trimmed)) return "telegram";
   if (ONEBOT_HEADER_RE.test(trimmed)) return "onebot";
+  return undefined;
+}
+
+export function detectEnvelopePlatform(prompt: string | undefined): EnvelopePlatformId | undefined {
+  if (!prompt) return undefined;
+  const trimmed = prompt.trimStart();
+  if (TELEGRAM_HEADER_RE.test(trimmed)) return "telegram";
+  if (ONEBOT_HEADER_RE.test(trimmed)) return "onebot";
+  if (WEB_HEADER_RE.test(trimmed)) return "web";
   return undefined;
 }
 
@@ -42,6 +70,10 @@ export function isTelegramPrompt(prompt: string | undefined): boolean {
 
 export function isOneBotPrompt(prompt: string | undefined): boolean {
   return detectChatPlatform(prompt) === "onebot";
+}
+
+export function isWebPrompt(prompt: string | undefined): boolean {
+  return detectEnvelopePlatform(prompt) === "web";
 }
 
 export function parseOneBotEnvelopeRoute(
@@ -88,10 +120,89 @@ export function parseOneBotEnvelopeRoute(
   return hint;
 }
 
+export function parseWebEnvelopeRoute(
+  prompt: string | undefined,
+): WebEnvelopeRouteHint | undefined {
+  if (!prompt) return undefined;
+  const normalized = prompt.replace(/\r\n/g, "\n");
+  const trimmed = normalized.trimStart();
+  const headerMatch = /^\[web(?:[:|]([^\]]*))?\]/i.exec(trimmed);
+  if (!headerMatch) return undefined;
+
+  const rawAttr = headerMatch[1] ?? "";
+  let threadId: string | undefined;
+  let groupId: string | undefined;
+  let guestId: string | undefined;
+  let isGroup = GROUP_OR_GUEST_TRAILER_RE.test(trimmed);
+
+  for (const part of rawAttr.split(/[|:;,]/)) {
+    const token = part.trim();
+    if (!token || /^from-thread:/i.test(token)) continue;
+    const kv = /^([a-zA-Z_]+)=(.+)$/.exec(token);
+    if (kv) {
+      const k = kv[1]!.toLowerCase();
+      const v = sanitizeWebScopeToken(kv[2]!);
+      if (!v) continue;
+      if (k === "thread" || k === "id" || k === "session" || k === "chat") {
+        if (v === "group" || v === "public") isGroup = true;
+        else threadId = v;
+      } else if (k === "group" || k === "room" || k === "channel") {
+        isGroup = true;
+        if (v !== "true" && v !== "1") groupId = v;
+      } else if (k === "guest" || k === "visitor") {
+        isGroup = true;
+        if (v !== "true" && v !== "1") guestId = v;
+        else guestId ??= "anonymous";
+      } else if (k === "type" || k === "mode" || k === "scene") {
+        if (v === "group" || v === "public") isGroup = true;
+        else if (v === "guest") {
+          isGroup = true;
+          guestId ??= "anonymous";
+        }
+      }
+      continue;
+    }
+
+    const low = sanitizeWebScopeToken(token);
+    if (!low) continue;
+    if (low === "group" || low === "public") {
+      isGroup = true;
+    } else if (low === "guest") {
+      isGroup = true;
+      guestId ??= "anonymous";
+    } else if (low !== "private" && low !== "owner") {
+      if (!threadId) threadId = low;
+    }
+  }
+
+  return {
+    ...(threadId ? { threadId } : {}),
+    ...(groupId ? { groupId } : {}),
+    ...(guestId ? { guestId } : {}),
+    isGroup,
+  };
+}
+
+export function formatWebScopeKey(route: WebEnvelopeRouteHint | undefined): string {
+  if (!route) return "web:default";
+  if (route.guestId) {
+    return route.threadId && route.threadId !== route.guestId
+      ? `web:guest:${route.guestId}:${route.threadId}`
+      : `web:guest:${route.guestId}`;
+  }
+  if (route.isGroup || route.groupId) {
+    return `web:group:${route.groupId || route.threadId || "public"}`;
+  }
+  if (route.threadId) {
+    return `web:${route.threadId}`;
+  }
+  return "web:default";
+}
+
 export function extractConversationScopeKey(prompt: string | undefined): string {
   if (!prompt) return "local:default";
   const trimmed = prompt.trimStart();
-  const platform = detectChatPlatform(trimmed);
+  const platform = detectEnvelopePlatform(trimmed);
   if (platform === "onebot") {
     const route = parseOneBotEnvelopeRoute(trimmed);
     if (route?.groupId) return `onebot:group:${route.groupId}`;
@@ -109,6 +220,9 @@ export function extractConversationScopeKey(prompt: string | undefined): string 
     }
     return "telegram:default";
   }
+  if (platform === "web") {
+    return formatWebScopeKey(parseWebEnvelopeRoute(trimmed));
+  }
   return "local:default";
 }
 
@@ -124,7 +238,7 @@ export function stripChatEnvelope(prompt: string | undefined): string {
   if (!prompt) return "";
   const normalized = prompt.replace(/\r\n/g, "\n");
   const trimmedStart = normalized.trimStart();
-  const platform = detectChatPlatform(trimmedStart);
+  const platform = detectEnvelopePlatform(trimmedStart);
   if (!platform) {
     return normalized.trim();
   }
@@ -132,7 +246,9 @@ export function stripChatEnvelope(prompt: string | undefined): string {
   let body =
     platform === "telegram"
       ? trimmedStart.replace(/^\[telegram(?:\|[^\]]*)?\][ \t]*/i, "")
-      : trimmedStart.replace(/^\[(?:onebot(?:11|-v11)?|qq|napcat)(?:[:|][^\]]*)?\][ \t]*/i, "");
+      : platform === "web"
+        ? trimmedStart.replace(/^\[web(?:[:|][^\]]*)?\][ \t]*/i, "")
+        : trimmedStart.replace(/^\[(?:onebot(?:11|-v11)?|qq|napcat)(?:[:|][^\]]*)?\][ \t]*/i, "");
 
   let lastFoldedEnd = -1;
   FOLDED_CURRENT_RE.lastIndex = 0;
@@ -175,8 +291,14 @@ export function stripOneBotEnvelope(prompt: string | undefined): string {
   return stripChatEnvelope(prompt);
 }
 
+export function stripWebEnvelope(prompt: string | undefined): string {
+  if (!prompt) return "";
+  if (!isWebPrompt(prompt)) return prompt.replace(/\r\n/g, "\n").trim();
+  return stripChatEnvelope(prompt);
+}
+
 export function extractPromptTime(prompt: string | undefined): ParsedPromptTime | undefined {
-  if (!prompt || !detectChatPlatform(prompt)) return undefined;
+  if (!prompt || !detectEnvelopePlatform(prompt)) return undefined;
   const normalized = prompt.replace(/\r\n/g, "\n");
   const m = TIME_BLOCK_RE.exec(normalized);
   if (!m) return undefined;
