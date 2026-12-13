@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const TAG_SANITIZE_RE = /<\s*(\/?)\s*(poke_style|chat_memory|persona|meme_wiki|moegirl_wiki)\b[^>]*>/gi;
+const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 
 const DEFAULT_MAX_USER_CHARS = 600;
 const DEFAULT_MAX_MEMORY_CHARS = 1000;
@@ -29,7 +30,7 @@ export function memoryFilePath(target: MemoryTarget, agentDir?: string): string 
 }
 
 function sanitizeMemoryText(raw: string): string {
-  return raw.replace(TAG_SANITIZE_RE, "＜$1$2＞");
+  return raw.replace(CONTROL_CHAR_RE, "").replace(TAG_SANITIZE_RE, "＜$1$2＞");
 }
 
 function readCachedText(filePath: string): string {
@@ -79,11 +80,15 @@ export function loadWorkspaceMemoryBlock(opts?: {
   agentDir?: string;
   maxUserChars?: number;
   maxMemoryChars?: number;
+  includeUser?: boolean;
 }): string {
-  const userBody = compactMarkdownBody(
-    readCachedText(memoryFilePath("user", opts?.agentDir)),
-    opts?.maxUserChars ?? DEFAULT_MAX_USER_CHARS,
-  );
+  const userBody =
+    opts?.includeUser === false
+      ? ""
+      : compactMarkdownBody(
+          readCachedText(memoryFilePath("user", opts?.agentDir)),
+          opts?.maxUserChars ?? DEFAULT_MAX_USER_CHARS,
+        );
   const memBody = compactMarkdownBody(
     readCachedText(memoryFilePath("memory", opts?.agentDir)),
     opts?.maxMemoryChars ?? DEFAULT_MAX_MEMORY_CHARS,

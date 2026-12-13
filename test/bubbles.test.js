@@ -8,6 +8,9 @@ import {
   utf16Length,
   TELEGRAM_LIMIT,
 } from "../src/bubbles.ts";
+import { normalizeOneBotPayloadText } from "../src/onebot/segments.ts";
+import { sanitizeTelegramBody } from "../src/punctuation.ts";
+import { richMessageToPlain } from "../src/telegram/rich-to-plain.ts";
 
 describe("toBubbles", () => {
   it("splits on blank lines", () => {
@@ -24,13 +27,17 @@ describe("toBubbles", () => {
     assert.match(bubbles[1], /const b = 2/);
   });
 
-  it("strips leaked <think> blocks and internal section tags outside code fences while keeping fenced XML untouched", () => {
+  it("strips leaked <think> blocks and internal section tags while protecting inline backticks, HTML code, and fences", () => {
     const raw = [
       "<think>",
       "用户发了kskbl，我应该直接回zdjd，不要解释。",
       "</think>",
       "<poke_style><meme_wiki>",
       "zdjd",
+      "",
+      "我刚过滤了 `<think>` 标签和 `<poke_style>` 块，后面文字必须完整保留",
+      "",
+      "<code><think>html code span</think></code>",
       "",
       "```xml",
       "<think>keep inside code fence</think>",
@@ -39,14 +46,57 @@ describe("toBubbles", () => {
     ].join("\n");
 
     const bubbles = toBubbles(raw);
-    assert.equal(bubbles.length, 2);
+    assert.equal(bubbles.length, 4);
     assert.equal(bubbles[0], "zdjd");
-    assert.match(bubbles[1], /<think>keep inside code fence<\/think>/);
-    assert.match(bubbles[1], /<moegirl_wiki>keep<\/moegirl_wiki>/);
+    assert.equal(
+      bubbles[1],
+      "我刚过滤了 `<think>` 标签和 `<poke_style>` 块，后面文字必须完整保留",
+    );
+    assert.equal(bubbles[2], "<code><think>html code span</think></code>");
+    assert.match(bubbles[3], /<think>keep inside code fence<\/think>/);
+    assert.match(bubbles[3], /<moegirl_wiki>keep<\/moegirl_wiki>/);
 
     const streaming = streamingBubbles("<thinking>正在思考怎么接梗");
     assert.deepEqual(streaming, { complete: [], tail: "" });
     assert.equal(sanitizeOutboundReply("<thinking>内部推理</thinking>真的假的"), "真的假的");
+  });
+
+  it("sanitizes single-bubble passthrough payloads across Telegram and OneBot", () => {
+    const tgSingle = sanitizeTelegramBody(
+      "sendMessage",
+      JSON.stringify({ chat_id: 1, text: "<think>单气泡思考</think>\nzdjd" }),
+    );
+    assert.equal(tgSingle.emptyDraft, false);
+    assert.equal(JSON.parse(tgSingle.body).text, "zdjd");
+
+    const tgThinkDraft = sanitizeTelegramBody(
+      "sendMessageDraft",
+      JSON.stringify({ chat_id: 1, draft_id: 1, text: "<think>还在推理中" }),
+    );
+    assert.equal(tgThinkDraft.emptyDraft, true);
+
+    const richPlain = richMessageToPlain({
+      markdown: "<think>富文本单气泡思考</think>\n**真的假的**",
+    });
+    assert.equal(richPlain?.text, "真的假的");
+
+    const obCq = normalizeOneBotPayloadText(
+      "[CQ:reply,id=1][CQ:at,qq=900001] <think>QQ单气泡推理</think>\nzdjd",
+      { normalizePunct: false, stripPeriod: false },
+    );
+    assert.equal(obCq, "[CQ:reply,id=1][CQ:at,qq=900001] zdjd");
+
+    const obSegs = normalizeOneBotPayloadText(
+      [
+        { type: "at", data: { qq: "900001" } },
+        { type: "text", data: { text: "<think>数组段推理</think>\n真的假的。" } },
+      ],
+      { normalizePunct: true, stripPeriod: true },
+    );
+    assert.deepEqual(obSegs, [
+      { type: "at", data: { qq: "900001" } },
+      { type: "text", data: { text: "真的假的" } },
+    ]);
   });
 
   it("keeps list items together across blank lines", () => {

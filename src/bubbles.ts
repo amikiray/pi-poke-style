@@ -1,15 +1,16 @@
 import {
   isFenceClose,
   parseFenceOpen,
+  scanCodeSpans,
   splitUtf16Safe,
   type FenceInfo,
 } from "./markdown-spans.ts";
 
 const TELEGRAM_LIMIT = 4096;
-const CLOSED_THINK_RE = /<\s*(think|thinking)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
+const CLOSED_THINK_RE = /<\s*(think|thinking)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>[ \t]*\n?/gi;
 const UNCLOSED_THINK_RE = /<\s*(?:think|thinking)\b[^>]*>[\s\S]*$/i;
 const LEAKED_SECTION_TAG_RE =
-  /<\s*\/?\s*(?:poke_style|meme_wiki|moegirl_wiki|chat_memory)\b[^>]*>/gi;
+  /<\s*\/?\s*(?:poke_style|meme_wiki|moegirl_wiki|chat_memory)\b[^>]*>[ \t]*\n?/gi;
 
 export interface BubbleOptions {
   limit?: number;
@@ -31,37 +32,41 @@ function scrubUnfencedChunk(chunk: string): string {
 export function sanitizeOutboundReply(text: string): string {
   if (!text || !text.includes("<")) return text ?? "";
 
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
-  const out: string[] = [];
-  let unfencedBuf: string[] = [];
-  let activeFence: FenceInfo | null = null;
-
-  const flushUnfenced = () => {
-    if (unfencedBuf.length === 0) return;
-    const cleaned = scrubUnfencedChunk(unfencedBuf.join("\n"));
-    out.push(cleaned);
-    unfencedBuf = [];
-  };
-
-  for (const line of lines) {
-    if (activeFence) {
-      out.push(line);
-      if (isFenceClose(line, activeFence)) {
-        activeFence = null;
-      }
-      continue;
-    }
-    const open = parseFenceOpen(line);
-    if (open) {
-      flushUnfenced();
-      out.push(line);
-      activeFence = open;
-      continue;
-    }
-    unfencedBuf.push(line);
+  const normalized = text.replace(/\r\n/g, "\n");
+  const codeSpans = scanCodeSpans(normalized);
+  if (codeSpans.length === 0) {
+    return scrubUnfencedChunk(normalized);
   }
-  flushUnfenced();
-  return out.join("\n");
+
+  let n = 0;
+  while (normalized.includes(`\uE002${n}:`) || normalized.includes(`:${n}\uE003`)) {
+    n++;
+  }
+  const pre = `\uE002${n}:`;
+  const suf = `:${n}\uE003`;
+  const held: string[] = [];
+
+  let masked = "";
+  let pos = 0;
+  for (const s of codeSpans) {
+    masked += normalized.slice(pos, s.start);
+    held.push(normalized.slice(s.start, s.end));
+    masked += `${pre}${held.length - 1}${suf}`;
+    pos = s.end;
+  }
+  masked += normalized.slice(pos);
+
+  const scrubbed = scrubUnfencedChunk(masked);
+  const tokenRe = new RegExp(
+    `${pre.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\d+)${suf.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
+    "g",
+  );
+  return scrubbed.replace(tokenRe, (_m, idx: string) => held[Number(idx)] ?? "");
+}
+
+export function cleanSanitizedOutboundText(text: string): string {
+  if (!text || !text.includes("<")) return text ?? "";
+  return sanitizeOutboundReply(text).replace(/^(?:[ \t]*\n)+/, "");
 }
 
 function isListLine(line: string): boolean {

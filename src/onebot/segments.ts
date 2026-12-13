@@ -1,3 +1,4 @@
+import { cleanSanitizedOutboundText } from "../bubbles.ts";
 import { normalizeChinesePunctuation, stripTrailingChatPeriod } from "../punctuation.ts";
 
 export const ONEBOT_LIMIT = 4096;
@@ -288,11 +289,17 @@ export function buildOutboundBubblePayload(
 
 function normalizeCqStringText(
   input: string,
-  opts: { normalizePunct: boolean; stripPeriod: boolean; autoEscape: boolean },
+  opts: {
+    normalizePunct: boolean;
+    stripPeriod: boolean;
+    autoEscape: boolean;
+    sanitizeLeaks: boolean;
+  },
 ): string {
   if (!input) return input;
   if (opts.autoEscape) {
-    let out = opts.normalizePunct ? normalizeChinesePunctuation(input) : input;
+    let out = opts.sanitizeLeaks ? cleanSanitizedOutboundText(input) : input;
+    if (opts.normalizePunct) out = normalizeChinesePunctuation(out);
     if (opts.stripPeriod) out = stripTrailingChatPeriod(out);
     return out;
   }
@@ -309,7 +316,8 @@ function normalizeCqStringText(
     return `${pre}${cqTokens.length - 1}${suf}`;
   });
 
-  let next = opts.normalizePunct ? normalizeChinesePunctuation(masked) : masked;
+  let next = opts.sanitizeLeaks ? cleanSanitizedOutboundText(masked) : masked;
+  if (opts.normalizePunct) next = normalizeChinesePunctuation(next);
   if (opts.stripPeriod && !next.trimEnd().endsWith(suf)) {
     next = stripTrailingChatPeriod(next);
   }
@@ -324,16 +332,26 @@ function normalizeCqStringText(
 
 export function normalizeOneBotPayloadText(
   message: unknown,
-  opts: { normalizePunct: boolean; stripPeriod: boolean; autoEscape?: boolean },
+  opts: {
+    normalizePunct: boolean;
+    stripPeriod: boolean;
+    autoEscape?: boolean;
+    sanitizeLeaks?: boolean;
+  },
 ): unknown {
-  if (!opts.normalizePunct && !opts.stripPeriod) return message;
+  const sanitizeLeaks = opts.sanitizeLeaks !== false;
+  if (!opts.normalizePunct && !opts.stripPeriod && !sanitizeLeaks) return message;
   const autoEscape = opts.autoEscape === true;
 
   if (typeof message === "string") {
+    if (!opts.normalizePunct && !opts.stripPeriod && !message.includes("<")) {
+      return message;
+    }
     return normalizeCqStringText(message, {
       normalizePunct: opts.normalizePunct,
       stripPeriod: opts.stripPeriod,
       autoEscape,
+      sanitizeLeaks,
     });
   }
 
@@ -357,6 +375,7 @@ export function normalizeOneBotPayloadText(
     const seg = item as { type?: unknown; data?: Record<string, unknown> };
     if (seg.type !== "text" || typeof seg.data?.text !== "string") return item;
     let t = seg.data.text;
+    if (sanitizeLeaks && t.includes("<")) t = cleanSanitizedOutboundText(t);
     if (opts.normalizePunct) t = normalizeChinesePunctuation(t);
     if (opts.stripPeriod && idx === lastTextIndex) t = stripTrailingChatPeriod(t);
     if (t === seg.data.text) return item;

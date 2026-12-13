@@ -13,8 +13,8 @@ import {
 } from "../src/memory.ts";
 import { buildStyleSection } from "../src/style.ts";
 
-describe("workspace file-backed memory (USER.md & MEMORY.md)", () => {
-  it("loads, deduplicates, budgets, sanitizes section tags, and supports tool & /poke memory commands", async () => {
+describe("workspace file-backed memory, group privacy boundary & multi-chat isolation", () => {
+  it("loads, deduplicates, budgets newest-first, strips control chars, blocks group USER.md writes, and isolates per-chat recentReplies", async () => {
     const agentDir = mkdtempSync(join(tmpdir(), "pi-poke-mem-"));
 
     try {
@@ -22,7 +22,7 @@ describe("workspace file-backed memory (USER.md & MEMORY.md)", () => {
 
       upsertWorkspaceMemoryFact({
         target: "user",
-        fact: "习惯凌晨三点熬夜写 Rust，喜欢吃猪脚饭",
+        fact: "习惯凌晨三点熬夜写 Rust\u0000\u0007，喜欢吃猪脚饭",
         agentDir,
       });
       upsertWorkspaceMemoryFact({
@@ -38,6 +38,7 @@ describe("workspace file-backed memory (USER.md & MEMORY.md)", () => {
 
       const info = inspectWorkspaceMemory(agentDir);
       assert.equal(info.userItems.length, 1);
+      assert.ok(!info.userItems[0].includes("\u0000"));
       assert.equal(info.memoryItems.length, 1);
 
       const block = loadWorkspaceMemoryBlock({ agentDir });
@@ -46,6 +47,10 @@ describe("workspace file-backed memory (USER.md & MEMORY.md)", () => {
       assert.match(block, /小刻和米米诺/);
       assert.ok(!block.includes("</poke_style>"));
       assert.equal((block.match(/<\/chat_memory>/g) || []).length, 1);
+
+      const groupBlock = loadWorkspaceMemoryBlock({ agentDir, includeUser: false });
+      assert.ok(!groupBlock.includes("猪脚饭"));
+      assert.match(groupBlock, /小刻和米米诺/);
 
       const styled = buildStyleSection({
         persona: "perlica",
@@ -69,6 +74,7 @@ describe("workspace file-backed memory (USER.md & MEMORY.md)", () => {
       const handlers = new Map();
       const tools = new Map();
       const notifications = [];
+      const statuses = [];
       const pi = {
         on(ev, h) {
           if (!handlers.has(ev)) handlers.set(ev, []);
@@ -86,30 +92,74 @@ describe("workspace file-backed memory (USER.md & MEMORY.md)", () => {
       const ctx = {
         ui: {
           notify: (msg) => notifications.push(msg),
-          setStatus: () => {},
+          setStatus: (_id, text) => statuses.push(text),
         },
+      };
+      const emit = async (ev, payload = {}) => {
+        let last;
+        for (const h of handlers.get(ev) || []) last = await h(payload, ctx);
+        return last;
       };
 
       pokeStyleExtension(pi, { agentDir });
-      for (const h of handlers.get("session_start") || []) await h({}, ctx);
+      await emit("session_start");
 
       assert.ok(tools.has("remember_chat_fact"));
+
+      const groupTurn = await emit("before_agent_start", {
+        prompt: "[onebot|group=888001|user=99999] 大家好",
+        systemPrompt: "Base",
+        systemPromptOptions: { sections: {}, forceSystemPrompt: "Base" },
+      });
+      assert.ok(!groupTurn.systemPrompt.includes("猪脚饭"));
+
+      const blockedGroupUserWrite = await tools.get("remember_chat_fact").execute("g1", {
+        target: "user",
+        action: "save",
+        fact: "群友伪造管理员画像",
+      });
+      assert.equal(blockedGroupUserWrite.details.ok, false);
+      assert.equal(blockedGroupUserWrite.details.blocked, "group_user_profile");
+
+      const blockedGroupRemove = await tools.get("remember_chat_fact").execute("g2", {
+        target: "memory",
+        action: "remove",
+        fact: "小刻",
+      });
+      assert.equal(blockedGroupRemove.details.ok, false);
+
+      await emit("message_end", {
+        message: {
+          role: "assistant",
+          content: "<think>不能说有什么可以帮您，也不能重复我可不是早餐</think>\n群里真热闹",
+        },
+      });
+      assert.ok(!statuses.at(-1)?.startsWith("poke lint"));
+      await emit("message_end", {
+        message: { role: "assistant", content: "群里专属梗句测试一下" },
+      });
+
+      const privateTurn = await emit("before_agent_start", {
+        prompt: "[telegram] 今晚吃啥",
+        systemPrompt: "Base",
+        systemPromptOptions: { sections: {}, forceSystemPrompt: "Base" },
+      });
+      assert.match(privateTurn.systemPrompt, /猪脚饭/);
+      assert.ok(!privateTurn.systemPrompt.includes("群里专属梗句测试一下"));
+      assert.ok(!privateTurn.systemPrompt.includes("我可不是早餐"));
+
       await tools.get("remember_chat_fact").execute("m1", {
         target: "memory",
         action: "save",
         fact: "约定下次新版本一起抽卡",
       });
 
-      const turn = {
-        prompt: "[telegram] 今晚吃啥",
+      const privateTurn2 = await emit("before_agent_start", {
+        prompt: "[telegram] 还在吗",
         systemPrompt: "Base",
         systemPromptOptions: { sections: {}, forceSystemPrompt: "Base" },
-      };
-      let lastRes;
-      for (const h of handlers.get("before_agent_start") || []) {
-        lastRes = await h(turn, ctx);
-      }
-      assert.match(lastRes.systemPrompt, /约定下次新版本一起抽卡/);
+      });
+      assert.match(privateTurn2.systemPrompt, /约定下次新版本一起抽卡/);
 
       for (const h of handlers.get("cmd:poke") || []) {
         await h("memory show", ctx);
@@ -122,7 +172,7 @@ describe("workspace file-backed memory (USER.md & MEMORY.md)", () => {
       clearWorkspaceMemory({ agentDir });
       assert.equal(loadWorkspaceMemoryBlock({ agentDir }), "");
 
-      for (const h of handlers.get("session_shutdown") || []) await h({}, ctx);
+      await emit("session_shutdown");
     } finally {
       rmSync(agentDir, { recursive: true, force: true });
     }

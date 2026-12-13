@@ -1,3 +1,4 @@
+import { cleanSanitizedOutboundText } from "./bubbles.ts";
 import {
   isCodeUnitInsideCode,
   protectCodeAndUrls,
@@ -147,6 +148,28 @@ export function stripTrailingPeriodFromBody(method: string, body: string): strin
 }
 
 const TEXT_METHODS = new Set(["sendMessage", "sendMessageDraft", "editMessageText"]);
+
+export function sanitizeTelegramBody(
+  method: string,
+  body: string,
+): { body: string; emptyDraft: boolean } {
+  if (!TEXT_METHODS.has(method) || !body.includes("<")) {
+    return { body, emptyDraft: false };
+  }
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (typeof parsed.text !== "string") return { body, emptyDraft: false };
+    const next = cleanSanitizedOutboundText(parsed.text);
+    if (method === "sendMessageDraft" && !next.trim()) {
+      return { body, emptyDraft: true };
+    }
+    if (next === parsed.text) return { body, emptyDraft: false };
+    parsed.text = next;
+    return { body: JSON.stringify(parsed), emptyDraft: false };
+  } catch {
+    return { body, emptyDraft: false };
+  }
+}
 
 export function normalizeTelegramBody(method: string, body: string): string {
   if (!TEXT_METHODS.has(method)) return body;

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { analyzeUserStyle, formatStyleHints, type UserStyleFeatures } from "./analyze.ts";
 import {
   detectChatPlatform,
+  extractConversationScopeKey,
   extractPromptTime,
   isOneBotPrompt,
   isTelegramPrompt,
@@ -66,6 +67,7 @@ export function extractTelegramTime(prompt: string | undefined): ParsedTelegramT
 
 export {
   detectChatPlatform,
+  extractConversationScopeKey,
   extractPromptTime,
   isOneBotPrompt,
   isTelegramPrompt,
@@ -186,6 +188,7 @@ export function buildStyleSection(opts: {
   telegram?: boolean;
   localTime?: string;
   includeMemory?: boolean;
+  includeUserMemory?: boolean;
   memoryDir?: string;
 }): string {
   const guide = loadStyleGuide();
@@ -212,7 +215,10 @@ export function buildStyleSection(opts: {
   }
 
   if (opts.includeMemory || opts.memoryDir) {
-    const memoryBlock = loadWorkspaceMemoryBlock({ agentDir: opts.memoryDir });
+    const memoryBlock = loadWorkspaceMemoryBlock({
+      agentDir: opts.memoryDir,
+      includeUser: opts.includeUserMemory !== false,
+    });
     if (memoryBlock) {
       parts.push("\n" + memoryBlock);
     }
