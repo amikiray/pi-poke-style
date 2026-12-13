@@ -120,9 +120,12 @@ pronouns: she/她
 | --- | --- |
 | `/poke` 或 `/poke status` | 查看总开关、当前人格、TUI 气泡、Telegram 与 OneBot 各子功能及白名单状态 |
 | `/poke on` / `/poke off` | 开启或关闭整个扩展 |
-| `/poke persona` 或 `/poke persona list` | 列出所有内置与用户自定义人格及目录路径 |
-| `/poke persona <name>` 或 `/poke use <name>` | 切换到指定外置人格（例如 `/poke use perlica`） |
-| `/poke persona none` | 卸载外置人格，切回纯 Poke 模式 |
+| `/poke persona` 或 `/poke persona list` | 列出所有内置与用户自定义人格、绑定模型及作用域覆盖 |
+| `/poke persona <name>` 或 `/poke use <name>` | 切换全局或指定作用域人格（支持 `--scope <scopeKey>`） |
+| `/poke persona none` | 卸载外置人格，切回纯 Poke 模式（支持 `--scope <scopeKey>`） |
+| `/poke model [list\|<spec>\|clear]` | 查看或切换宿主 Pi 模型（支持 `--scope <scopeKey>` 或 `--persona <id>` 绑定偏好模型，语法 `provider/id[:thinking]`） |
+| `/poke scope [list\|set <k> <field=val>...\|clear [k\|all]]` | 按会话或通配前缀（如 `onebot:group:*`）覆盖 `persona`、`model`、`enabled`、`bubbles` 等配置 |
+| `/poke memory [show\|user <fact>\|add <fact>\|del <q>\|clear]` | 查看或管理跨会话文件记忆（`USER.md` / `MEMORY.md`） |
 | `/poke tui [on\|off]` | 单独开关终端 TUI `····` 气泡分隔 |
 | `/poke bubbles [on\|off]` | 同时开关终端 TUI、Telegram 与 OneBot 的多气泡拆分 |
 | `/poke telegram <on\|off>` | 一键开关全部 Telegram 增强特性 |
@@ -131,6 +134,56 @@ pronouns: she/她
 | `/poke onebot <bubbles\|steer\|ack\|punct\|at> [on\|off]` | 单独开关某项 OneBot 子特性（`at` 对应群聊需 `@机器人` 触发） |
 | `/poke onebot allow-user [list\|clear\|add <id...>\|remove <id...>\|<id...>]` | 查看或增删 OneBot 用户白名单 |
 | `/poke onebot allow-group [list\|clear\|add <id...>\|remove <id...>\|<id...>]` | 查看或增删 OneBot 群聊白名单 |
+
+## 实时控制 API（`pi-poke-style/control` 与 `poke-ctl`）
+
+无需启动额外 HTTP/Socket 守护进程：进程内调用时直接驱动扩展运行时与宿主 `pi.setModel()`；跨进程或离线调用时通过 `tmp + rename` 原子落盘，运行中的 Pi 进程会在下一轮回合入口通过 `statSync`（约 `0.015ms`）零重启热生效，并在切换人格时联动清理已注册词库扩展（`globalThis.__piStyleModules__`）的会话状态。
+
+```ts
+import {
+	getControlSnapshot,
+	patchModuleConfig,
+	patchPokeConfig,
+	switchModel,
+	switchPersona,
+	upsertPersona,
+} from "pi-poke-style/control";
+
+// 1. 切换全局或指定会话 scope 的人格
+await switchPersona("perlica");
+await switchPersona(null, { scope: "onebot:group:*" });
+
+// 2. 统一控制门面：切换宿主默认模型，或按 scope / 按人格绑定偏好模型（回合前自动切模并恢复基线）
+await switchModel("gateway/step-model:high");
+await switchModel("gateway/flash-model:low", { scope: "onebot:group:*" });
+await switchModel("gateway/pro-model:high", { persona: "perlica" });
+
+// 3. 动态新增/更新自定义人格并立即激活
+await upsertPersona(
+	{
+		id: "strategist",
+		displayName: "Strategist",
+		model: "gateway/pro-model",
+		thinking: "medium",
+		body: "保持冷静、简洁、直接。",
+	},
+	{ activate: true },
+);
+
+// 4. 修改风格开关或联动词库模块（poke / memewiki / moegirl）
+await patchPokeConfig({ bubbles: false }, { scope: "onebot:group:10001" });
+await patchModuleConfig("memewiki", { maxInject: 3 }, { scope: "onebot:group:*" });
+
+const snapshot = getControlSnapshot({ scope: "onebot:group:10001" });
+```
+
+也可直接通过命令行工具 `poke-ctl`（或 `npm run ctl --`）操作指定 `agentDir`：
+
+```bash
+node --experimental-strip-types scripts/poke-ctl.mjs status --agent-dir ~/.pi/agent
+node --experimental-strip-types scripts/poke-ctl.mjs persona perlica
+node --experimental-strip-types scripts/poke-ctl.mjs model gateway/flash-model:low --scope "onebot:group:*"
+```
 
 ## 平台传输要点
 
