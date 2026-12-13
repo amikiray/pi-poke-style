@@ -1,6 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { toBubbles, formatTerminalBubbles, utf16Length, TELEGRAM_LIMIT } from "../src/bubbles.ts";
+import {
+  toBubbles,
+  formatTerminalBubbles,
+  sanitizeOutboundReply,
+  streamingBubbles,
+  utf16Length,
+  TELEGRAM_LIMIT,
+} from "../src/bubbles.ts";
 
 describe("toBubbles", () => {
   it("splits on blank lines", () => {
@@ -15,6 +22,31 @@ describe("toBubbles", () => {
     assert.ok(bubbles[1].startsWith("```ts"));
     assert.ok(bubbles[1].endsWith("```"));
     assert.match(bubbles[1], /const b = 2/);
+  });
+
+  it("strips leaked <think> blocks and internal section tags outside code fences while keeping fenced XML untouched", () => {
+    const raw = [
+      "<think>",
+      "用户发了kskbl，我应该直接回zdjd，不要解释。",
+      "</think>",
+      "<poke_style><meme_wiki>",
+      "zdjd",
+      "",
+      "```xml",
+      "<think>keep inside code fence</think>",
+      "<moegirl_wiki>keep</moegirl_wiki>",
+      "```",
+    ].join("\n");
+
+    const bubbles = toBubbles(raw);
+    assert.equal(bubbles.length, 2);
+    assert.equal(bubbles[0], "zdjd");
+    assert.match(bubbles[1], /<think>keep inside code fence<\/think>/);
+    assert.match(bubbles[1], /<moegirl_wiki>keep<\/moegirl_wiki>/);
+
+    const streaming = streamingBubbles("<thinking>正在思考怎么接梗");
+    assert.deepEqual(streaming, { complete: [], tail: "" });
+    assert.equal(sanitizeOutboundReply("<thinking>内部推理</thinking>真的假的"), "真的假的");
   });
 
   it("keeps list items together across blank lines", () => {

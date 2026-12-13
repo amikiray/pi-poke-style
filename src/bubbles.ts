@@ -6,6 +6,10 @@ import {
 } from "./markdown-spans.ts";
 
 const TELEGRAM_LIMIT = 4096;
+const CLOSED_THINK_RE = /<\s*(think|thinking)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
+const UNCLOSED_THINK_RE = /<\s*(?:think|thinking)\b[^>]*>[\s\S]*$/i;
+const LEAKED_SECTION_TAG_RE =
+  /<\s*\/?\s*(?:poke_style|meme_wiki|moegirl_wiki|chat_memory)\b[^>]*>/gi;
 
 export interface BubbleOptions {
   limit?: number;
@@ -14,6 +18,50 @@ export interface BubbleOptions {
 
 export function utf16Length(text: string): number {
   return text.length;
+}
+
+function scrubUnfencedChunk(chunk: string): string {
+  if (!chunk.includes("<")) return chunk;
+  return chunk
+    .replace(CLOSED_THINK_RE, "")
+    .replace(UNCLOSED_THINK_RE, "")
+    .replace(LEAKED_SECTION_TAG_RE, "");
+}
+
+export function sanitizeOutboundReply(text: string): string {
+  if (!text || !text.includes("<")) return text ?? "";
+
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let unfencedBuf: string[] = [];
+  let activeFence: FenceInfo | null = null;
+
+  const flushUnfenced = () => {
+    if (unfencedBuf.length === 0) return;
+    const cleaned = scrubUnfencedChunk(unfencedBuf.join("\n"));
+    out.push(cleaned);
+    unfencedBuf = [];
+  };
+
+  for (const line of lines) {
+    if (activeFence) {
+      out.push(line);
+      if (isFenceClose(line, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+    const open = parseFenceOpen(line);
+    if (open) {
+      flushUnfenced();
+      out.push(line);
+      activeFence = open;
+      continue;
+    }
+    unfencedBuf.push(line);
+  }
+  flushUnfenced();
+  return out.join("\n");
 }
 
 function isListLine(line: string): boolean {
@@ -164,24 +212,25 @@ function hardSplit(block: string, limit: number): string[] {
 }
 
 export function toBubbles(text: string, options: BubbleOptions = {}): string[] {
-  const trimmed = (text ?? "").trim();
-  if (!trimmed) return [];
+  const sanitized = sanitizeOutboundReply(text ?? "").trim();
+  if (!sanitized) return [];
   const limit = options.limit ?? TELEGRAM_LIMIT;
-  return segments(trimmed, options.splitSingleNewlines ?? false).flatMap((s) =>
+  return segments(sanitized, options.splitSingleNewlines ?? false).flatMap((s) =>
     hardSplit(s, limit),
   );
 }
 
 export function formatTerminalBubbles(text: string): string {
   const bubbles = toBubbles(text, { splitSingleNewlines: false });
-  if (bubbles.length <= 1) return text;
+  if (bubbles.length === 0) return "";
+  if (bubbles.length === 1) return bubbles[0]!;
   return bubbles.map((b) => b.trim()).join("\n\n····\n\n");
 }
 
 export { TELEGRAM_LIMIT };
 
 export function streamingBubbles(partial: string): { complete: string[]; tail: string } {
-  const text = (partial ?? "").replace(/\r\n/g, "\n");
+  const text = sanitizeOutboundReply((partial ?? "").replace(/\r\n/g, "\n"));
   const segs = segments(text.trim(), false);
   if (segs.length === 0) return { complete: [], tail: "" };
 

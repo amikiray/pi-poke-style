@@ -16,12 +16,29 @@ export interface LintOptions {
   userLength?: number;
   userIsShort?: boolean;
   userText?: string;
+  recentReplies?: string[];
 }
 
 const HAN_RE = /\p{Script=Han}/u;
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
 const WRITTEN_ZH_RE = /以上建议|上述建议|总而言之|综上所述|具体而言/;
 const LIST_LINE_RE = /^\s*(?:[-*•]|\d+[.)])\s+/;
+
+const COMMON_3CHAR_GLUE = new Set([
+  "是不是",
+  "不知道",
+  "没关系",
+  "怎么了",
+  "可以吗",
+  "那倒是",
+  "说不定",
+  "差不多",
+  "没什么",
+  "为什么",
+  "怎么办",
+  "来不及",
+  "睡不着",
+]);
 
 const BANNED: Array<{ code: string; re: RegExp; message: string }> = [
   { code: "bot_help_today", re: /\bhow can i help you(?: today)?\b/i, message: "客服开场白" },
@@ -38,6 +55,116 @@ const BANNED: Array<{ code: string; re: RegExp; message: string }> = [
     message: "中文客服腔",
   },
 ];
+
+function extractNormalizedCjkClauses(rawText: string): string[] {
+  const prose = stripAllCodeAndUrls(rawText ?? "");
+  const rawClauses = prose.split(/[，,。！？!?\n；;：:~～、()（）“”"']+/).map((s) => s.trim());
+  const out: string[] = [];
+  for (const raw of rawClauses) {
+    let cjk = (raw.match(CJK_CHAR_RE) ?? []).join("");
+    cjk = cjk
+      .replace(/^(?:哈哈+|嘿嘿+|呵呵+|不过|而且|但是|可是|所以|其实|只是|行吧|好吧|喂)/u, "")
+      .replace(/[的了呢啊呀吧嘛哦喔哈]+$/u, "");
+    if (cjk.length >= 3) out.push(cjk);
+  }
+  return out;
+}
+
+export function findRepeatedPhrases(
+  currentText: string,
+  recentReplies: string[],
+  userText = "",
+): string[] {
+  if (!currentText || !recentReplies || recentReplies.length === 0) return [];
+  const currentClauses = extractNormalizedCjkClauses(currentText);
+  if (currentClauses.length === 0) return [];
+
+  const userCjk = ((userText ?? "").match(CJK_CHAR_RE) ?? []).join("");
+  const historyFourGrams = new Set<string>();
+  const historyThreeStems = new Set<string>();
+
+  for (const prev of recentReplies.slice(-5)) {
+    for (const clause of extractNormalizedCjkClauses(prev)) {
+      if (clause.length === 3 && !COMMON_3CHAR_GLUE.has(clause)) {
+        historyThreeStems.add(clause);
+      }
+      if (clause.length >= 4) {
+        historyThreeStems.add(clause.slice(0, 3));
+        historyThreeStems.add(clause.slice(-3));
+        for (let i = 0; i <= clause.length - 4; i++) {
+          historyFourGrams.add(clause.slice(i, i + 4));
+        }
+      }
+    }
+  }
+
+  const fourHits: string[] = [];
+  const threeHits: string[] = [];
+
+  for (const clause of currentClauses) {
+    if (clause.length >= 4) {
+      let matchedInClause = "";
+      for (let len = Math.min(8, clause.length); len >= 4; len--) {
+        for (let i = 0; i <= clause.length - len; i++) {
+          const sub = clause.slice(i, i + len);
+          if (userCjk.includes(sub)) continue;
+          let allFourInHistory = true;
+          for (let k = 0; k <= sub.length - 4; k++) {
+            if (!historyFourGrams.has(sub.slice(k, k + 4))) {
+              allFourInHistory = false;
+              break;
+            }
+          }
+          if (allFourInHistory) {
+            matchedInClause = sub;
+            break;
+          }
+        }
+        if (matchedInClause) break;
+      }
+      if (matchedInClause && !fourHits.includes(matchedInClause)) {
+        fourHits.push(matchedInClause);
+        continue;
+      }
+    }
+
+    if (
+      clause.length === 3 &&
+      !COMMON_3CHAR_GLUE.has(clause) &&
+      !userCjk.includes(clause) &&
+      historyThreeStems.has(clause) &&
+      !threeHits.includes(clause)
+    ) {
+      threeHits.push(clause);
+    }
+  }
+
+  if (fourHits.length > 0) {
+    return [...fourHits, ...threeHits].slice(0, 3);
+  }
+  if (threeHits.length >= 2) {
+    return threeHits.slice(0, 3);
+  }
+  return [];
+}
+
+export function extractRecentAssistantHooks(recentReplies: string[]): string[] {
+  if (!recentReplies || recentReplies.length === 0) return [];
+  const seen = new Set<string>();
+  const hooks: string[] = [];
+  const recent = recentReplies.slice(-3).reverse();
+  for (const reply of recent) {
+    for (const clause of extractNormalizedCjkClauses(reply)) {
+      if (clause.length < 3 || COMMON_3CHAR_GLUE.has(clause)) continue;
+      const hook = clause.length > 9 ? clause.slice(0, 9) : clause;
+      if (seen.has(hook)) continue;
+      seen.add(hook);
+      hooks.push(hook);
+      if (hooks.length >= 6) return hooks;
+    }
+  }
+  return hooks;
+}
 
 export function lintReply(text: string, options: LintOptions = {}): LintIssue[] {
   const issues: LintIssue[] = [];
@@ -90,6 +217,16 @@ export function lintReply(text: string, options: LintOptions = {}): LintIssue[] 
         code: "mixed_en_title",
         message: "纯中文对话里夹杂了英文称呼 Administrator，中文里用“你”或自然称“管理员”",
       });
+    }
+
+    if (!hasCodeBlock && options.recentReplies && options.recentReplies.length > 0) {
+      const repeated = findRepeatedPhrases(conversationalProse, options.recentReplies, userRaw);
+      if (repeated.length > 0) {
+        issues.push({
+          code: "self_repeat",
+          message: `复用了前几轮刚说过的句式或口头禅（${repeated.map((s) => `“${s}”`).join("、")}），下一轮务必换全新角度，别来回念同一句台词`,
+        });
+      }
     }
   }
 

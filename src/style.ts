@@ -14,7 +14,8 @@ import {
   type OneBotEnvelopeRouteHint,
   type ParsedPromptTime,
 } from "./envelope.ts";
-import { formatLintFeedback, type LintIssue } from "./lint.ts";
+import { extractRecentAssistantHooks, formatLintFeedback, type LintIssue } from "./lint.ts";
+import { loadWorkspaceMemoryBlock } from "./memory.ts";
 import {
   formatPersonaBlock,
   resolvePersona,
@@ -180,9 +181,12 @@ export function buildStyleSection(opts: {
   personaLookup?: PersonaLookupOptions;
   features?: UserStyleFeatures;
   previousIssues?: LintIssue[];
+  recentReplies?: string[];
   platform?: ChatPlatformId | null;
   telegram?: boolean;
   localTime?: string;
+  includeMemory?: boolean;
+  memoryDir?: string;
 }): string {
   const guide = loadStyleGuide();
   const parts: string[] = [];
@@ -207,12 +211,28 @@ export function buildStyleSection(opts: {
     );
   }
 
+  if (opts.includeMemory || opts.memoryDir) {
+    const memoryBlock = loadWorkspaceMemoryBlock({ agentDir: opts.memoryDir });
+    if (memoryBlock) {
+      parts.push("\n" + memoryBlock);
+    }
+  }
+
   if (opts.localTime) {
     parts.push(`\nCurrent local time: ${opts.localTime}`);
   }
 
   if (opts.features) {
     parts.push("\n" + formatStyleHints(opts.features));
+  }
+
+  if (opts.recentReplies && opts.recentReplies.length >= 2) {
+    const hooks = extractRecentAssistantHooks(opts.recentReplies);
+    if (hooks.length > 0) {
+      parts.push(
+        `\nRecent phrasing you already used (pivot to a fresh angle; do not reuse these frames or punchlines): ${hooks.map((h) => `“${h}”`).join(", ")}`,
+      );
+    }
   }
 
   if (opts.previousIssues && opts.previousIssues.length > 0) {

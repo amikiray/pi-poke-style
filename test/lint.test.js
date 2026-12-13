@@ -105,6 +105,39 @@ describe("lintReply", () => {
     assert.equal(issues.length, 0);
   });
 
+  it("detects cross-turn catchphrase & sentence-skeleton self-repetition without flagging echoed user nouns", () => {
+    const turn6 = "喂，我可不是早餐。\n\n再这么直勾勾地看着我，我可是要收利息的。";
+    const turn7 = "行，那你是来吃夜宵的。\n\n先说好，吃归吃，不许咬。";
+    const turn8 = "想得美，我可不是自助餐。\n\n再靠这么近，我可要收利息了。";
+    const turn11 = "来，不过先说好，只许看，不许咬。";
+
+    const issues8 = lintReply(turn8, {
+      userText: "真的可以吃吗？",
+      recentReplies: [turn6, turn7],
+    });
+    assert.ok(issues8.some((i) => i.code === "self_repeat"));
+
+    const issues11 = lintReply(turn11, {
+      userText: "你来呀",
+      recentReplies: [turn6, turn7, turn8],
+    });
+    assert.ok(issues11.some((i) => i.code === "self_repeat"));
+
+    const freshComeback = "胆子不小啊，连监督的主意都敢打\n\n小心明天排班表上全写你的名字";
+    const freshIssues = lintReply(freshComeback, {
+      userText: "真的可以吃吗？",
+      recentReplies: [turn6, turn7],
+    });
+    assert.ok(!freshIssues.some((i) => i.code === "self_repeat"));
+
+    const echoedTopic = "明日方舟终末地这次新出的干员是小刻";
+    const topicIssues = lintReply(echoedTopic, {
+      userText: "明日方舟终末地新干员是谁",
+      recentReplies: ["明日方舟终末地目前在1.7版本"],
+    });
+    assert.ok(!topicIssues.some((i) => i.code === "self_repeat"));
+  });
+
   it("formatLintFeedback lists codes", () => {
     const text = formatLintFeedback([{ code: "bot_let_me_know", message: "客服收尾" }]);
     assert.match(text, /bot_let_me_know/);
