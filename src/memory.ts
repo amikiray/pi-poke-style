@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const TAG_SANITIZE_RE = /<\s*(\/?)\s*(poke_style|chat_memory|persona|meme_wiki|moegirl_wiki)\b[^>]*>/gi;
+const TAG_SANITIZE_RE = /<\s*(\/?)\s*(poke_style|chat_memory|scoped_memory|persona|meme_wiki|moegirl_wiki)\b[^>]*>/gi;
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 
 const DEFAULT_MAX_USER_CHARS = 600;

@@ -10,7 +10,7 @@ const TELEGRAM_LIMIT = 4096;
 const CLOSED_THINK_RE = /<\s*(think|thinking)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>[ \t]*\n?/gi;
 const UNCLOSED_THINK_RE = /<\s*(?:think|thinking)\b[^>]*>[\s\S]*$/i;
 const LEAKED_SECTION_TAG_RE =
-  /<\s*\/?\s*(?:poke_style|meme_wiki|moegirl_wiki|chat_memory)\b[^>]*>[ \t]*\n?/gi;
+  /<\s*\/?\s*(?:poke_style|meme_wiki|moegirl_wiki|chat_memory|scoped_memory)\b[^>]*>[ \t]*\n?/gi;
 
 export interface BubbleOptions {
   limit?: number;
