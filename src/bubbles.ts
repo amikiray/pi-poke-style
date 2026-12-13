@@ -9,6 +9,8 @@ import {
 const TELEGRAM_LIMIT = 4096;
 const CLOSED_THINK_RE = /<\s*(think|thinking)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>[ \t]*\n?/gi;
 const UNCLOSED_THINK_RE = /<\s*(?:think|thinking)\b[^>]*>[\s\S]*$/i;
+const CLOSED_MEMORY_DUMP_RE =
+  /<\s*(scoped_memory|chat_memory)\b[^>]*>\s*Persistent context[\s\S]*?<\s*\/\s*\1\s*>[ \t]*\n?/gi;
 const LEAKED_SECTION_TAG_RE =
   /<\s*\/?\s*(?:poke_style|meme_wiki|moegirl_wiki|chat_memory|scoped_memory)\b[^>]*>[ \t]*\n?/gi;
 
@@ -26,6 +28,7 @@ function scrubUnfencedChunk(chunk: string): string {
   return chunk
     .replace(CLOSED_THINK_RE, "")
     .replace(UNCLOSED_THINK_RE, "")
+    .replace(CLOSED_MEMORY_DUMP_RE, "")
     .replace(LEAKED_SECTION_TAG_RE, "");
 }
 

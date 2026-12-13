@@ -185,8 +185,14 @@ describe("workspace file-backed memory, group privacy boundary & multi-chat isol
     const agentDir2 = mkdtempSync(join(tmpdir(), "pi-poke-extmem2-"));
 
     assert.equal(
-      sanitizeOutboundReply("<scoped_memory>\nsecret\n</scoped_memory>收到。").trim(),
-      "secret\n收到。",
+      sanitizeOutboundReply(
+        "<scoped_memory>\nPersistent context for this conversation:\n- 内部记忆条目\n</scoped_memory>\n收到。",
+      ).trim(),
+      "收到。",
+    );
+    assert.equal(
+      sanitizeOutboundReply("<scoped_memory>普通包裹正文</scoped_memory>").trim(),
+      "普通包裹正文",
     );
 
     const makeMockProvider = (dir) => {
