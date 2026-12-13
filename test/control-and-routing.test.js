@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { loadConfigSync, saveConfig } from "../src/config.ts";
 import {
   clearPokeScope,
   deletePersona,
@@ -21,13 +22,15 @@ import {
   parseModelSpec,
   readHostModelDefaults,
   resolveModelFromAvailable,
+  writeHostModelDefaults,
 } from "../src/models.ts";
+import { userPersonasDir } from "../src/personas.ts";
 import { getStyleModuleRegistry, registerStyleModule } from "../src/registry.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_PATH = join(ROOT, "scripts", "poke-ctl.mjs");
 
-function createTempWorkspace() {
+function createTempWorkspace(opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), "poke-ctrl-"));
   const modelsJson = {
     providers: {
@@ -65,30 +68,39 @@ function createTempWorkspace() {
       },
     },
   };
-  const settingsJson = {
-    packages: ["/tmp/pkg-a"],
-    defaultProvider: "gateway",
-    defaultModel: "router/step-alpha",
-    defaultThinkingLevel: "high",
-    modelThinkingLevels: {
-      "gateway/router/step-alpha": "high",
-    },
-  };
+  const settingsJson =
+    opts.omitThinkingDefault === true
+      ? {
+          packages: ["/tmp/pkg-a"],
+          defaultProvider: "gateway",
+          defaultModel: "router/step-alpha",
+        }
+      : {
+          packages: ["/tmp/pkg-a"],
+          defaultProvider: "gateway",
+          defaultModel: "router/step-alpha",
+          defaultThinkingLevel: "high",
+          modelThinkingLevels: {
+            "gateway/router/step-alpha": "high",
+          },
+        };
   writeFileSync(join(dir, "models.json"), JSON.stringify(modelsJson, null, 2) + "\n", "utf8");
   writeFileSync(join(dir, "settings.json"), JSON.stringify(settingsJson, null, 2) + "\n", "utf8");
   return dir;
 }
 
-function createMockHost(agentDir) {
+function createMockHost(agentDir, opts = {}) {
   const handlers = new Map();
   const notifications = [];
   const statuses = [];
   const modelCalls = [];
   const thinkingCalls = [];
   let refreshCount = 0;
+  let idleState = true;
 
   let activeModel = { provider: "gateway", id: "router/step-alpha", name: "Step Alpha" };
-  let activeThinking = "high";
+  let activeThinking =
+    "initialThinking" in opts ? opts.initialThinking : "high";
   let registryModels = listModels({ agentDir }).map((m) => ({
     provider: m.provider,
     id: m.id,
@@ -99,7 +111,7 @@ function createMockHost(agentDir) {
     get model() {
       return activeModel;
     },
-    isIdle: () => true,
+    isIdle: () => idleState,
     modelRegistry: {
       refresh() {
         refreshCount++;
@@ -137,8 +149,8 @@ function createMockHost(agentDir) {
       if (!handlers.has(ev)) handlers.set(ev, []);
       handlers.get(ev).push(h);
     },
-    registerCommand(name, opts) {
-      handlers.set(`cmd:${name}`, [opts.handler]);
+    registerCommand(name, optsObj) {
+      handlers.set(`cmd:${name}`, [optsObj.handler]);
     },
     registerTool() {},
     registerMarkdownTransformer() {},
@@ -173,6 +185,9 @@ function createMockHost(agentDir) {
     statuses,
     modelCalls,
     thinkingCalls,
+    setIdle: (val) => {
+      idleState = val;
+    },
     getActiveModel: () => activeModel,
     getActiveThinking: () => activeThinking,
     getRefreshCount: () => refreshCount,
@@ -514,6 +529,353 @@ describe("Slim v2 unified persona, config & model control plane", () => {
       assert.equal(parsedCli.modules.memewiki.config.scopes["onebot:group:*"].maxInject, 4);
 
       await host.emit("session_shutdown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves security whitelists and settings.json packages when disk JSON is malformed (P1-1)", async () => {
+    const dir = createTempWorkspace();
+    const host = createMockHost(dir);
+
+    try {
+      pokeStyleExtension(host.pi, { agentDir: dir });
+      await host.emit("session_start");
+
+      await patchPokeConfig(
+        {
+          onebot: {
+            allowedUsers: ["10001"],
+            allowedGroups: ["80001"],
+          },
+        },
+        { agentDir: dir },
+      );
+
+      writeFileSync(join(dir, "poke-style.json"), '{ "enabled": true, }\n', "utf8");
+
+      const reloadCheck = loadConfigSync(dir);
+      assert.ok(reloadCheck.parseError);
+      assert.deepEqual(reloadCheck.config.onebot.allowedUsers, ["10001"]);
+      assert.deepEqual(reloadCheck.config.onebot.allowedGroups, ["80001"]);
+
+      await assert.rejects(
+        () => patchPokeConfig({ terminalBubbles: false }, { agentDir: dir }),
+        /Malformed JSON/,
+      );
+      assert.equal(readFileSync(join(dir, "poke-style.json"), "utf8"), '{ "enabled": true, }\n');
+
+      writeFileSync(join(dir, "settings.json"), '{ "packages": ["/tmp/pkg-a"], ', "utf8");
+      await assert.rejects(
+        () =>
+          writeHostModelDefaults(
+            { provider: "gateway", id: "omni-mini", thinking: "low" },
+            dir,
+          ),
+        /Malformed JSON/,
+      );
+      assert.ok(readFileSync(join(dir, "settings.json"), "utf8").includes("/tmp/pkg-a"));
+
+      await host.emit("session_shutdown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates in-process saveConfig & deletePersona scope cleanup to live instances and isolates multiple agentDirs (P1-2)", async () => {
+    const dirA = createTempWorkspace();
+    const dirB = createTempWorkspace();
+    const hostA = createMockHost(dirA);
+    const hostB = createMockHost(dirB);
+
+    try {
+      pokeStyleExtension(hostA.pi, { agentDir: dirA });
+      pokeStyleExtension(hostB.pi, { agentDir: dirB });
+      await hostA.emit("session_start");
+      await hostB.emit("session_start");
+
+      const { persona } = await upsertPersona(
+        {
+          id: "temp-role",
+          displayName: "Temp Role",
+          body: "Short custom role.",
+        },
+        { activate: true, agentDir: dirA },
+      );
+      assert.equal(persona.id, "temp-role");
+      await patchPokeConfig(
+        { persona: "temp-role", bubbles: false },
+        { scope: "onebot:group:3001", agentDir: dirA },
+      );
+
+      assert.equal(getControlSnapshot({ agentDir: dirB }).config.persona, "perlica");
+
+      const del = await deletePersona("temp-role", { agentDir: dirA });
+      assert.equal(del.deleted, true);
+      assert.equal(del.snapshot.config.persona, null);
+      assert.equal(del.snapshot.config.scopes?.["onebot:group:3001"]?.persona, undefined);
+      assert.equal(del.snapshot.config.scopes?.["onebot:group:3001"]?.bubbles, false);
+
+      await saveConfig(
+        {
+          ...del.snapshot.config,
+          persona: "perlica",
+          terminalBubbles: false,
+        },
+        dirA,
+      );
+      const refreshedLive = getControlSnapshot({ agentDir: dirA });
+      assert.equal(refreshedLive.config.persona, "perlica");
+      assert.equal(refreshedLive.config.terminalBubbles, false);
+
+      await hostA.emit("session_shutdown");
+      await hostB.emit("session_shutdown");
+    } finally {
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks mid-turn input model hijacking and preserves armed scoped multi-bubble replies across agent_settled (P1-3)", async () => {
+    const dir = createTempWorkspace();
+    const host = createMockHost(dir);
+    const origFetch = globalThis.fetch;
+    const sentTexts = [];
+
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/sendMessage")) {
+        const body = JSON.parse(init.body);
+        sentTexts.push(body.text);
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_id: sentTexts.length } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    try {
+      pokeStyleExtension(host.pi, { agentDir: dir });
+      await host.emit("session_start");
+
+      await patchPokeConfig({ telegram: { bubbles: false } }, { agentDir: dir });
+      await patchPokeConfig({ bubbles: true }, { scope: "telegram:default", agentDir: dir });
+      await patchPokeConfig(
+        { model: "gateway/auto/flash-lite:low" },
+        { scope: "onebot:group:*", agentDir: dir },
+      );
+
+      host.setIdle(false);
+      await host.emit("before_agent_start", {
+        prompt: "[telegram] 先查下进度",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/router/step-alpha",
+      );
+      assert.equal(host.getActiveThinking(), "high");
+
+      await host.emit("input", {
+        text: "[onebot|group=7001|user=99] 插队消息",
+      });
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/router/step-alpha",
+      );
+      assert.equal(host.getActiveThinking(), "high");
+
+      const multiBubbleText = "第一条短句\n\n第二条短句";
+      await host.emit("message_end", {
+        message: {
+          role: "assistant",
+          stopReason: "endTurn",
+          content: [{ type: "text", text: multiBubbleText }],
+        },
+      });
+      await host.emit("agent_end");
+      host.setIdle(true);
+      await host.emit("agent_settled");
+
+      await globalThis.fetch("https://api.telegram.org/botTEST_TOKEN/sendMessage", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 12345, text: multiBubbleText }),
+      });
+
+      assert.deepEqual(sentTexts, ["第一条短句", "第二条短句"]);
+
+      const snap = getControlSnapshot({ agentDir: dir });
+      assert.equal(snap.lastScopeKey, "telegram:default");
+      await host.runPokeCmd("status");
+      assert.match(host.notifications.at(-1).msg, /last scope: telegram:default/);
+
+      await host.emit("session_shutdown");
+    } finally {
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("restores undefined baseline thinking to off and binds built-in persona models without shadowing persona markdown (P2-4)", async () => {
+    const dir = createTempWorkspace({ omitThinkingDefault: true });
+    const host = createMockHost(dir, { initialThinking: undefined });
+
+    try {
+      pokeStyleExtension(host.pi, { agentDir: dir });
+      await host.emit("session_start");
+
+      await patchPokeConfig(
+        { model: "gateway/auto/flash-lite:low" },
+        { scope: "onebot:group:1", agentDir: dir },
+      );
+
+      await host.emit("before_agent_start", {
+        prompt: "[onebot|group=1|user=2] hi",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+      assert.equal(host.getActiveThinking(), "low");
+
+      await host.emit("before_agent_start", {
+        prompt: "[telegram] 回到默认",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/router/step-alpha",
+      );
+      assert.equal(host.getActiveThinking(), "off");
+
+      await switchModel("omni-mini:medium", { persona: "perlica", agentDir: dir });
+      assert.equal(existsSync(join(userPersonasDir(dir), "perlica.md")), false);
+      const snapBound = getControlSnapshot({ agentDir: dir });
+      assert.equal(snapBound.activePersona?.source, "builtin");
+      assert.equal(snapBound.activePersona?.model, "gateway/omni-mini");
+      assert.equal(snapBound.activePersona?.thinking, "medium");
+
+      await host.emit("before_agent_start", {
+        prompt: "[telegram] 测试内置人格模型",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/omni-mini",
+      );
+      assert.equal(host.getActiveThinking(), "medium");
+
+      await switchModel("clear", { persona: "perlica", agentDir: dir });
+      assert.equal(existsSync(join(userPersonasDir(dir), "perlica.md")), false);
+      const snapCleared = getControlSnapshot({ agentDir: dir });
+      assert.equal(snapCleared.activePersona?.model, undefined);
+      assert.equal(snapCleared.config.personaModels, undefined);
+
+      await host.emit("session_shutdown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates offline patchModuleConfig & poke-ctl aliases and serializes concurrent async writes without lost updates (P2-5 & P2-6)", async () => {
+    const dir = createTempWorkspace();
+    try {
+      await Promise.all([
+        patchPokeConfig({ bubbles: false }, { scope: "onebot:group:1", agentDir: dir }),
+        patchPokeConfig({ steer: false }, { scope: "onebot:group:2", agentDir: dir }),
+        patchPokeConfig({ slowAck: false }, { scope: "onebot:group:3", agentDir: dir }),
+      ]);
+      const snap = getControlSnapshot({ agentDir: dir });
+      assert.equal(snap.config.scopes?.["onebot:group:1"]?.bubbles, false);
+      assert.equal(snap.config.scopes?.["onebot:group:2"]?.steer, false);
+      assert.equal(snap.config.scopes?.["onebot:group:3"]?.slowAck, false);
+
+      await assert.rejects(
+        () => patchModuleConfig("memewiki", { unknownField: 1 }, { agentDir: dir }),
+        /Unknown memewiki config field/,
+      );
+
+      execFileSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          CLI_PATH,
+          "module",
+          "memewiki",
+          "spice=75",
+          "max=9",
+          "auto=off",
+          "--agent-dir",
+          dir,
+        ],
+        { encoding: "utf8" },
+      );
+      let memeDisk = JSON.parse(readFileSync(join(dir, "memewiki.json"), "utf8"));
+      assert.equal(memeDisk.spiceEnabled, true);
+      assert.equal(memeDisk.spiceLevel, 75);
+      assert.equal(memeDisk.maxInject, 5);
+      assert.equal(memeDisk.autoPrefetch, false);
+
+      execFileSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          CLI_PATH,
+          "module",
+          "memewiki",
+          "spice=off",
+          "--agent-dir",
+          dir,
+        ],
+        { encoding: "utf8" },
+      );
+      memeDisk = JSON.parse(readFileSync(join(dir, "memewiki.json"), "utf8"));
+      assert.equal(memeDisk.spiceEnabled, false);
+      assert.equal("spice" in memeDisk, false);
+
+      execFileSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          CLI_PATH,
+          "scope",
+          "set",
+          "onebot:group:1",
+          "model=gateway/omni-mini:low",
+          "--agent-dir",
+          dir,
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(
+        getControlSnapshot({ agentDir: dir }).config.scopes?.["onebot:group:1"]?.model,
+        "gateway/omni-mini:low",
+      );
+
+      execFileSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          CLI_PATH,
+          "scope",
+          "set",
+          "onebot:group:1",
+          "model=clear",
+          "--agent-dir",
+          dir,
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(
+        getControlSnapshot({ agentDir: dir }).config.scopes?.["onebot:group:1"]?.model,
+        undefined,
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -3,21 +3,23 @@ import { cleanSanitizedOutboundText } from "./bubbles.ts";
 import {
   canPlatformBeActiveInAnyScope,
   clonePokeConfig,
+  configPath,
   DEFAULT_POKE_CONFIG,
   diffChangedPersonaScopes,
   hasRuntimeTransportConfigChanged,
-  loadConfig,
   loadConfigSync,
   normalizeLoadedConfig,
   resolveAgentDir,
   resolveEffectivePokeConfig,
-  saveConfig,
+  saveConfigUnlocked,
+  withFileWriteLock,
   type EffectivePokeConfig,
   type OneBotFeatureConfig,
   type PlatformFeatureConfig,
   type PokeConfig,
   type PokeScopeOverride,
 } from "./config.ts";
+import { enrichPersonaWithConfigModel } from "./control.ts";
 import { terminalBubbleTransform } from "./display.ts";
 import { lintReply, type LintIssue } from "./lint.ts";
 import {
@@ -47,6 +49,7 @@ import {
 import {
   isPersonaDisabled,
   listPersonas,
+  normalizePersonaId,
   resolvePersona,
   upsertUserPersona,
   userPersonasDir,
@@ -87,6 +90,12 @@ const STANDALONE_BLOCK_RE = /(?:^|\r?\n+)<poke_style>\r?\n[\s\S]*?\r?\n<\/poke_s
 const MAX_ACTIVE_CONVERSATIONS = 64;
 
 const PLATFORM_IDS: readonly ChatPlatformId[] = ["telegram", "onebot"];
+const DISABLED_PLATFORM_FLAGS: PlatformFeatureConfig = {
+  bubbles: false,
+  steer: false,
+  slowAck: false,
+  normalizePunctuation: false,
+};
 
 interface ConversationTurnState {
   recentReplies: string[];
@@ -169,7 +178,9 @@ function formatActiveStatus(
 
 function formatPersonaList(config: PokeConfig, agentDir?: string): string {
   const activeId = config.persona;
-  const personas = listPersonas({ agentDir });
+  const personas = listPersonas({ agentDir }).map((p) =>
+    enrichPersonaWithConfigModel(p, config),
+  );
   const resolved = activeId ? resolvePersona(activeId, { agentDir }) : null;
   const activeLabel = !activeId
     ? "none (pure Poke)"
@@ -352,6 +363,26 @@ function mutateWhitelist(list: string[], rawRest: string): { next: string[]; sum
   return { next, summary: next.join(", ") };
 }
 
+function mergePersonaModelsField(
+  existing: Record<string, string> | undefined,
+  rawPatch: unknown,
+): Record<string, string> | undefined {
+  if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
+    return existing ? { ...existing } : undefined;
+  }
+  const next: Record<string, string> = { ...(existing ?? {}) };
+  for (const [rawId, val] of Object.entries(rawPatch as Record<string, unknown>)) {
+    const id = normalizePersonaId(rawId);
+    if (!id) continue;
+    if (val === null || val === undefined || (typeof val === "string" && !val.trim())) {
+      delete next[id];
+    } else if (typeof val === "string") {
+      next[id] = val.trim();
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
 export interface PokeExtensionOptions {
   ackDelayMs?: number;
   agentDir?: string;
@@ -363,6 +394,8 @@ export default function pokeStyleExtension(
 ): void {
   let config: PokeConfig = clonePokeConfig(DEFAULT_POKE_CONFIG);
   let configLoaded = false;
+  let lastSeenRevision = -1;
+  let lastConfigParseError: string | undefined;
   let lastCtx: ExtensionContext | undefined;
   const convStates = new Map<string, ConversationTurnState>();
   let lastConvKey = "local:default";
@@ -375,6 +408,8 @@ export default function pokeStyleExtension(
   let sessionTimeZone: string | undefined;
   let unregisterTgUpdateHandler: (() => void) | undefined;
   let unregisterObEventHandler: (() => void) | undefined;
+
+  const resolvedAgentDir = () => resolveAgentDir(extOptions?.agentDir);
 
   const telegramCtrl: TelegramBubbleController = createTelegramBubbleFetch({
     ackDelayMs: extOptions?.ackDelayMs,
@@ -401,6 +436,18 @@ export default function pokeStyleExtension(
     EffectivePokeConfig,
     "enabled" | "persona" | "telegram" | "onebot"
   > => activeTurnConfig ?? config;
+
+  const isTurnInFlight = (ctx?: ExtensionContext): boolean => {
+    if (activeBusyPlatform !== undefined || activeTurnConfig !== undefined) {
+      return true;
+    }
+    const targetCtx = ctx ?? lastCtx;
+    const idleFn = (targetCtx as { isIdle?: () => boolean } | undefined)?.isIdle;
+    if (typeof idleFn === "function" && !idleFn.call(targetCtx)) {
+      return true;
+    }
+    return false;
+  };
 
   const steerTelegramMidTurn = (opts: {
     chatId: number;
@@ -564,32 +611,42 @@ export default function pokeStyleExtension(
     if (pendingRuntimeRefresh) {
       pendingRuntimeRefresh = false;
       refreshRuntime();
-    } else {
-      telegramCtrl.configure(config.telegram);
-      onebotCtrl.configure(config.onebot);
     }
   };
 
   const refreshConfigFromDisk = (): boolean => {
-    const loaded = loadConfigSync(extOptions?.agentDir);
+    const loaded = loadConfigSync(
+      extOptions?.agentDir,
+      configLoaded ? lastSeenRevision : undefined,
+    );
+    lastConfigParseError = loaded.parseError;
     if (!configLoaded || loaded.changed) {
       const prev = config;
       const hadPrior = configLoaded;
       config = loaded.config;
+      lastSeenRevision = loaded.revision;
       configLoaded = true;
 
       if (hadPrior) {
         const changedPersonaScopes = diffChangedPersonaScopes(prev, config);
         if (changedPersonaScopes.length > 0) {
-          resetStyleScopesAcrossModules(changedPersonaScopes);
+          resetStyleScopesAcrossModules(changedPersonaScopes, resolvedAgentDir());
         }
         if (hasRuntimeTransportConfigChanged(prev, config)) {
           if (activeBusyPlatform !== undefined) pendingRuntimeRefresh = true;
           else refreshRuntime();
         }
       }
-      setStatus(lastCtx, formatActiveStatus(config, extOptions?.agentDir));
+      setStatus(
+        lastCtx,
+        loaded.parseError
+          ? `poke config warn: ${loaded.parseError}`
+          : formatActiveStatus(config, extOptions?.agentDir),
+      );
       return true;
+    }
+    if (loaded.parseError) {
+      setStatus(lastCtx, `poke config warn: ${loaded.parseError}`);
     }
     return false;
   };
@@ -601,10 +658,11 @@ export default function pokeStyleExtension(
     refreshConfigFromDisk();
     const scopeKey = extractConversationScopeKey(rawPrompt);
     const effective = resolveEffectivePokeConfig(config, scopeKey);
-    const resolvedP =
+    const rawPersona =
       effective.enabled && effective.persona && !isPersonaDisabled(effective.persona)
         ? resolvePersona(effective.persona, { agentDir: extOptions?.agentDir })
         : null;
+    const resolvedP = rawPersona ? enrichPersonaWithConfigModel(rawPersona, config) : null;
     const modelRes = await modelRouter.ensureTurnModel({
       scopeModel: effective.enabled ? effective.model : undefined,
       personaModel: resolvedP?.model,
@@ -623,13 +681,15 @@ export default function pokeStyleExtension(
   const moduleEntry: StyleRuntimeModule = {
     id: "poke",
     get agentDir() {
-      return resolveAgentDir(extOptions?.agentDir);
+      return resolvedAgentDir();
     },
     getState(scope?: string) {
       refreshConfigFromDisk();
       return {
         config: clonePokeConfig(config),
         effective: resolveEffectivePokeConfig(config, scope),
+        lastScopeKey: lastConvKey,
+        ...(lastConfigParseError ? { parseError: lastConfigParseError } : {}),
         model: modelRouter.getActiveState(
           lastCtx as unknown as {
             model?: RuntimeModelLike;
@@ -639,66 +699,74 @@ export default function pokeStyleExtension(
       };
     },
     async patchConfig(patch: Record<string, unknown>, opts?: { scope?: string }) {
-      refreshConfigFromDisk();
-      const prev = clonePokeConfig(config);
       const targetScope = opts?.scope?.trim();
+      await withFileWriteLock(configPath(extOptions?.agentDir), async () => {
+        refreshConfigFromDisk();
+        const prev = clonePokeConfig(config);
 
-      if (targetScope && targetScope.toLowerCase() !== "global") {
-        if (
-          (targetScope.toLowerCase() === "all" || targetScope === "*") &&
-          Object.keys(patch).length === 0
-        ) {
-          delete config.scopes;
-        } else {
-          const nextScopes = { ...(config.scopes ?? {}) };
-          if (Object.keys(patch).length === 0) {
-            delete nextScopes[targetScope];
+        if (targetScope && targetScope.toLowerCase() !== "global") {
+          if (
+            (targetScope.toLowerCase() === "all" || targetScope === "*") &&
+            Object.keys(patch).length === 0
+          ) {
+            delete config.scopes;
           } else {
-            const merged: Record<string, unknown> = {
-              ...(nextScopes[targetScope] ?? {}),
-              ...patch,
-            };
-            for (const [k, v] of Object.entries(merged)) {
-              if (v === undefined) delete merged[k];
+            const nextScopes = { ...(config.scopes ?? {}) };
+            if (Object.keys(patch).length === 0) {
+              delete nextScopes[targetScope];
+            } else {
+              const merged: Record<string, unknown> = {
+                ...(nextScopes[targetScope] ?? {}),
+                ...patch,
+              };
+              for (const [k, v] of Object.entries(merged)) {
+                if (v === undefined) delete merged[k];
+              }
+              if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
+              else nextScopes[targetScope] = merged as PokeScopeOverride;
             }
-            if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
-            else nextScopes[targetScope] = merged as PokeScopeOverride;
+            config = normalizeLoadedConfig({
+              ...config,
+              scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
+            });
           }
+        } else {
+          const nextTg =
+            patch.telegram && typeof patch.telegram === "object"
+              ? { ...config.telegram, ...(patch.telegram as Partial<PlatformFeatureConfig>) }
+              : config.telegram;
+          const nextOb =
+            patch.onebot && typeof patch.onebot === "object"
+              ? { ...config.onebot, ...(patch.onebot as Partial<OneBotFeatureConfig>) }
+              : config.onebot;
+          const nextPersonaModels =
+            "personaModels" in patch
+              ? mergePersonaModelsField(config.personaModels, patch.personaModels)
+              : config.personaModels;
           config = normalizeLoadedConfig({
             ...config,
-            scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
+            ...patch,
+            telegram: nextTg,
+            onebot: nextOb,
+            personaModels: nextPersonaModels,
           });
         }
-      } else {
-        const nextTg =
-          patch.telegram && typeof patch.telegram === "object"
-            ? { ...config.telegram, ...(patch.telegram as Partial<PlatformFeatureConfig>) }
-            : config.telegram;
-        const nextOb =
-          patch.onebot && typeof patch.onebot === "object"
-            ? { ...config.onebot, ...(patch.onebot as Partial<OneBotFeatureConfig>) }
-            : config.onebot;
-        config = normalizeLoadedConfig({
-          ...config,
-          ...patch,
-          telegram: nextTg,
-          onebot: nextOb,
-        });
-      }
 
-      configLoaded = true;
-      await saveConfig(config, extOptions?.agentDir);
+        lastSeenRevision = await saveConfigUnlocked(config, extOptions?.agentDir);
+        lastConfigParseError = undefined;
+        configLoaded = true;
 
-      const changedScopes = diffChangedPersonaScopes(prev, config);
-      if (changedScopes.length > 0) {
-        resetStyleScopesAcrossModules(changedScopes);
-      }
-      if (hasRuntimeTransportConfigChanged(prev, config)) {
-        activeTurnConfig = undefined;
-        pendingRuntimeRefresh = false;
-        refreshRuntime();
-      }
-      setStatus(lastCtx, formatActiveStatus(config, extOptions?.agentDir));
+        const changedScopes = diffChangedPersonaScopes(prev, config);
+        if (changedScopes.length > 0) {
+          resetStyleScopesAcrossModules(changedScopes, resolvedAgentDir());
+        }
+        if (hasRuntimeTransportConfigChanged(prev, config)) {
+          activeTurnConfig = undefined;
+          pendingRuntimeRefresh = false;
+          refreshRuntime();
+        }
+        setStatus(lastCtx, formatActiveStatus(config, extOptions?.agentDir));
+      });
       return moduleEntry.getState(targetScope);
     },
     resetScope(scope?: string) {
@@ -711,10 +779,7 @@ export default function pokeStyleExtension(
       if (!spec || !spec.trim()) {
         return { ok: false, error: "Model spec must not be empty." };
       }
-      const isBusy =
-        activeBusyPlatform !== undefined ||
-        (typeof (lastCtx as { isIdle?: () => boolean } | undefined)?.isIdle === "function" &&
-          !(lastCtx as { isIdle: () => boolean }).isIdle());
+      const isBusy = isTurnInFlight(lastCtx);
 
       if (isBusy) {
         const available = modelRouter.getAvailableModels(
@@ -919,7 +984,10 @@ export default function pokeStyleExtension(
     lastCtx = ctx;
     unregisterModule();
     unregisterModule = registerStyleModule(moduleEntry);
-    config = await loadConfig(extOptions?.agentDir);
+    const loaded = loadConfigSync(extOptions?.agentDir);
+    config = loaded.config;
+    lastSeenRevision = loaded.revision;
+    lastConfigParseError = loaded.parseError;
     configLoaded = true;
     convStates.clear();
     lastConvKey = "local:default";
@@ -938,7 +1006,12 @@ export default function pokeStyleExtension(
     );
     disarmAll();
     refreshRuntime();
-    setStatus(ctx, formatActiveStatus(config, extOptions?.agentDir));
+    setStatus(
+      ctx,
+      loaded.parseError
+        ? `poke config warn: ${loaded.parseError}`
+        : formatActiveStatus(config, extOptions?.agentDir),
+    );
   });
 
   pi.on("session_shutdown", async () => {
@@ -977,6 +1050,7 @@ export default function pokeStyleExtension(
         ? (event as { text: string }).text
         : undefined;
     if (!text || text.trimStart().startsWith("/")) return;
+    if (isTurnInFlight(ctx)) return;
     await applyTurnModelForPrompt(text, ctx);
   });
 
@@ -1018,8 +1092,11 @@ export default function pokeStyleExtension(
             }`
           : "host-default";
         const scopeCount = Object.keys(config.scopes ?? {}).length;
+        const errSuffix = lastConfigParseError
+          ? `; config warning: ${lastConfigParseError}`
+          : "";
         ctx.ui.notify(
-          `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; model: ${modelLabel}; scopes: ${scopeCount}; tui bubbles: ${
+          `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; model: ${modelLabel}; scopes: ${scopeCount}; last scope: ${lastConvKey}; tui bubbles: ${
             config.terminalBubbles ? "on" : "off"
           }; memory: user=${mem.userItems.length}, notes=${mem.memoryItems.length}; telegram (bubbles=${tg.bubbles ? "on" : "off"}, steer=${tg.steer ? "on" : "off"}, ack=${
             tg.slowAck ? "on" : "off"
@@ -1027,7 +1104,7 @@ export default function pokeStyleExtension(
             ob.bubbles ? "on" : "off"
           }, steer=${ob.steer ? "on" : "off"}, ack=${ob.slowAck ? "on" : "off"}, punct=${
             ob.normalizePunctuation ? "on" : "off"
-          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); pending lint issues: ${pendingLint}`,
+          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); pending lint issues: ${pendingLint}${errSuffix}`,
           "info",
         );
         return;
@@ -1275,18 +1352,21 @@ export default function pokeStyleExtension(
           }
           const lower = modelArg.toLowerCase();
           if (lower === "clear" || lower === "none") {
-            await upsertUserPersona(
-              {
-                id: p.id,
-                displayName: p.displayName,
-                description: p.description,
-                pronouns: p.pronouns,
-                model: null,
-                thinking: null,
-                body: p.body,
-              },
-              { agentDir: extOptions?.agentDir },
-            );
+            if (p.source === "user") {
+              await upsertUserPersona(
+                {
+                  id: p.id,
+                  displayName: p.displayName,
+                  description: p.description,
+                  pronouns: p.pronouns,
+                  model: null,
+                  thinking: null,
+                  body: p.body,
+                },
+                { agentDir: extOptions?.agentDir },
+              );
+            }
+            await moduleEntry.patchConfig({ personaModels: { [p.id]: null } });
             ctx.ui.notify(`cleared preferred model on persona "${p.id}"`, "info");
             return;
           }
@@ -1300,23 +1380,30 @@ export default function pokeStyleExtension(
             );
             return;
           }
-          await upsertUserPersona(
-            {
-              id: p.id,
-              displayName: p.displayName,
-              description: p.description,
-              pronouns: p.pronouns,
-              model: match.canonicalId,
-              thinking: match.thinking ?? null,
-              body: p.body,
-            },
-            { agentDir: extOptions?.agentDir },
-          );
+          const canonicalSpec = formatModelSpec(match.model, match.thinking);
+          if (p.source === "builtin") {
+            await moduleEntry.patchConfig({
+              personaModels: { [p.id]: canonicalSpec },
+            });
+          } else {
+            await upsertUserPersona(
+              {
+                id: p.id,
+                displayName: p.displayName,
+                description: p.description,
+                pronouns: p.pronouns,
+                model: match.canonicalId,
+                thinking: match.thinking ?? null,
+                body: p.body,
+              },
+              { agentDir: extOptions?.agentDir },
+            );
+            if (config.personaModels?.[p.id]) {
+              await moduleEntry.patchConfig({ personaModels: { [p.id]: null } });
+            }
+          }
           ctx.ui.notify(
-            `bound persona "${p.id}" preferred model to ${formatModelSpec(
-              match.model,
-              match.thinking,
-            )}`,
+            `bound persona "${p.id}" preferred model to ${canonicalSpec}`,
             "info",
           );
           return;
@@ -1376,10 +1463,16 @@ export default function pokeStyleExtension(
         if (sub === "list") {
           const entries = Object.entries(config.scopes ?? {});
           if (entries.length === 0) {
-            ctx.ui.notify("poke scopes: (none configured)", "info");
+            ctx.ui.notify(
+              `poke scopes: (none configured; last active scope: ${lastConvKey})`,
+              "info",
+            );
           } else {
             ctx.ui.notify(
-              entries.map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n"),
+              [
+                `Last active scope: ${lastConvKey}`,
+                ...entries.map(([k, v]) => `${k}: ${JSON.stringify(v)}`),
+              ].join("\n"),
               "info",
             );
           }
@@ -1431,6 +1524,7 @@ export default function pokeStyleExtension(
           await moduleEntry.patchConfig({}, { scope: targetScope });
           resetStyleScopesAcrossModules(
             targetScope.toLowerCase() === "all" ? "*" : targetScope,
+            resolvedAgentDir(),
           );
           ctx.ui.notify(
             targetScope.toLowerCase() === "all"
@@ -1525,12 +1619,15 @@ export default function pokeStyleExtension(
     const turnConfig = await applyTurnModelForPrompt(prompt, ctx);
     lastConvKey = turnConfig.scopeKey;
     activeTurnConfig = turnConfig;
+    disarmAll();
 
     const options = event.systemPromptOptions;
     if (!options) return;
 
     if (!turnConfig.enabled) {
       activeBusyPlatform = undefined;
+      telegramCtrl.configure(DISABLED_PLATFORM_FLAGS);
+      onebotCtrl.configure({ ...turnConfig.onebot, ...DISABLED_PLATFORM_FLAGS });
       for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
       if (options.sections) delete options.sections[POKE_SECTION];
       if (options.forceSystemPrompt && options.forceSystemPrompt.includes(POKE_OPEN)) {
@@ -1548,11 +1645,11 @@ export default function pokeStyleExtension(
 
     lastUserFeatures = featuresFromPrompt(prompt);
     lastTurnPlatform = detectChatPlatform(prompt);
-    disarmAll();
+
+    telegramCtrl.configure(turnConfig.telegram);
+    onebotCtrl.configure(turnConfig.onebot);
 
     if (lastTurnPlatform && anyPlatformFeatureEnabled(turnConfig[lastTurnPlatform])) {
-      if (lastTurnPlatform === "telegram") telegramCtrl.configure(turnConfig.telegram);
-      else onebotCtrl.configure(turnConfig.onebot);
       activeBusyPlatform = lastTurnPlatform;
       for (const id of PLATFORM_IDS) {
         if (id === lastTurnPlatform) controllers[id].beginTurn(prompt);
@@ -1658,6 +1755,8 @@ export default function pokeStyleExtension(
 
     if (issues.length > 0) {
       setStatus(ctx, `poke lint ${issues.length}`);
+    } else if (lastConfigParseError) {
+      setStatus(ctx, `poke config warn: ${lastConfigParseError}`);
     } else {
       setStatus(ctx, formatActiveStatus(snap, extOptions?.agentDir));
     }

@@ -3,6 +3,7 @@ import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { withFileWriteLock } from "./config.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
@@ -219,22 +220,24 @@ export async function upsertUserPersona(
   const id = normalizePersonaId(input.id);
   const content = serializePersonaMarkdown({ ...input, id });
   const dir = opts.userDir ?? userPersonasDir(opts.agentDir);
-  await mkdir(dir, { recursive: true });
   const targetPath = join(dir, `${id}.md`);
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    await writeFile(tmpPath, content, "utf8");
-    await rename(tmpPath, targetPath);
-    invalidatePersonaCache(targetPath);
-  } catch (err) {
-    await unlink(tmpPath).catch(() => {});
-    throw err;
-  }
-  const loaded = loadPersonaFileCached(targetPath, "user");
-  if (!loaded) {
-    throw new Error(`Failed to load saved persona "${id}"`);
-  }
-  return loaded;
+  return withFileWriteLock(targetPath, async () => {
+    await mkdir(dir, { recursive: true });
+    const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await writeFile(tmpPath, content, "utf8");
+      await rename(tmpPath, targetPath);
+      invalidatePersonaCache(targetPath);
+    } catch (err) {
+      await unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+    const loaded = loadPersonaFileCached(targetPath, "user");
+    if (!loaded) {
+      throw new Error(`Failed to load saved persona "${id}"`);
+    }
+    return loaded;
+  });
 }
 
 export async function deleteUserPersona(
@@ -249,27 +252,29 @@ export async function deleteUserPersona(
   const builtinDir = opts.builtinDir ?? builtinPersonasDir();
   const directPath = join(userDir, `${id}.md`);
 
-  let matchedUserFile: string | undefined = existsSync(directPath) ? directPath : undefined;
-  if (!matchedUserFile && existsSync(userDir)) {
-    for (const p of readPersonasFromDir(userDir, "user")) {
-      if (p.id === id) {
-        matchedUserFile = p.filePath;
-        break;
+  return withFileWriteLock(directPath, async () => {
+    let matchedUserFile: string | undefined = existsSync(directPath) ? directPath : undefined;
+    if (!matchedUserFile && existsSync(userDir)) {
+      for (const p of readPersonasFromDir(userDir, "user")) {
+        if (p.id === id) {
+          matchedUserFile = p.filePath;
+          break;
+        }
       }
     }
-  }
 
-  if (matchedUserFile) {
-    await unlink(matchedUserFile);
-    invalidatePersonaCache(matchedUserFile);
-    return { deleted: true };
-  }
+    if (matchedUserFile) {
+      await unlink(matchedUserFile);
+      invalidatePersonaCache(matchedUserFile);
+      return { deleted: true };
+    }
 
-  const builtinMatch = readPersonasFromDir(builtinDir, "builtin").some((p) => p.id === id);
-  if (builtinMatch) {
-    return { deleted: false, reason: "builtin_protected" };
-  }
-  return { deleted: false, reason: "not_found" };
+    const builtinMatch = readPersonasFromDir(builtinDir, "builtin").some((p) => p.id === id);
+    if (builtinMatch) {
+      return { deleted: false, reason: "builtin_protected" };
+    }
+    return { deleted: false, reason: "not_found" };
+  });
 }
 
 export function formatPersonaBlock(persona: Persona): string {
