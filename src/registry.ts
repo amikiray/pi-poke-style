@@ -21,17 +21,32 @@ export function getStyleModuleRegistry(): Map<string, StyleRuntimeModule> {
   return g.__piStyleModules__;
 }
 
+export function scopedRegistryKey(id: string, agentDir: string): string {
+  return `${id}@${agentDir}`;
+}
+
 export function registerStyleModule(entry: StyleRuntimeModule): () => void {
   const reg = getStyleModuleRegistry();
+  const dir = entry.agentDir;
+  const scopedKey = dir ? scopedRegistryKey(entry.id, dir) : undefined;
   reg.set(entry.id, entry);
+  if (scopedKey) {
+    reg.set(scopedKey, entry);
+  }
   return () => {
     if (reg.get(entry.id) === entry) {
       reg.delete(entry.id);
     }
+    if (scopedKey && reg.get(scopedKey) === entry) {
+      reg.delete(scopedKey);
+    }
   };
 }
 
-export function resetStyleScopesAcrossModules(scopes: string | readonly string[] | undefined): void {
+export function resetStyleScopesAcrossModules(
+  scopes: string | readonly string[] | undefined,
+  agentDir?: string,
+): void {
   const reg = getStyleModuleRegistry();
   const list =
     scopes === undefined
@@ -40,7 +55,9 @@ export function resetStyleScopesAcrossModules(scopes: string | readonly string[]
         ? [scopes]
         : [...scopes];
   if (list.length === 0) return;
-  for (const mod of reg.values()) {
+  const uniqueModules = new Set<StyleRuntimeModule>(reg.values());
+  for (const mod of uniqueModules) {
+    if (agentDir && mod.agentDir && mod.agentDir !== agentDir) continue;
     for (const sc of list) {
       try {
         mod.resetScope(sc);

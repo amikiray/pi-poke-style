@@ -27,6 +27,7 @@ export interface PokeConfig {
   terminalBubbles: boolean;
   telegram: TelegramFeatureConfig;
   onebot: OneBotFeatureConfig;
+  personaModels?: Record<string, string>;
   scopes?: Record<string, PokeScopeOverride>;
 }
 
@@ -69,10 +70,63 @@ const DEFAULTS: PokeConfig = {
 interface CachedPokeConfigFile {
   mtimeMs: number;
   size: number;
+  revision: number;
   config: PokeConfig;
+  parseError?: string;
 }
 
 const configCache = new Map<string, CachedPokeConfigFile>();
+const fileWriteQueues = new Map<string, Promise<unknown>>();
+let revisionSeq = 0;
+
+export function isEnoentError(err: unknown): boolean {
+  return (
+    !!err &&
+    typeof err === "object" &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+export async function withFileWriteLock<T>(
+  filePath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = fileWriteQueues.get(filePath) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  fileWriteQueues.set(filePath, next);
+  try {
+    return await next;
+  } finally {
+    if (fileWriteQueues.get(filePath) === next) {
+      fileWriteQueues.delete(filePath);
+    }
+  }
+}
+
+export async function readStrictJsonObjectOrAbsent(
+  filePath: string,
+): Promise<Record<string, unknown> | undefined> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if (isEnoentError(err)) return undefined;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Unable to read "${filePath}": ${msg}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Malformed JSON in "${filePath}": ${msg}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Expected JSON object at root of "${filePath}".`);
+  }
+  return parsed as Record<string, unknown>;
+}
 
 function cloneDefaults(): PokeConfig {
   return {
@@ -94,6 +148,9 @@ export function clonePokeConfig(config: PokeConfig): PokeConfig {
       allowedGroups: [...config.onebot.allowedGroups],
     },
   };
+  if (config.personaModels && Object.keys(config.personaModels).length > 0) {
+    next.personaModels = { ...config.personaModels };
+  }
   if (config.scopes && Object.keys(config.scopes).length > 0) {
     next.scopes = {};
     for (const [k, v] of Object.entries(config.scopes)) {
@@ -132,6 +189,18 @@ function normalizePlatformFlags(
   };
 }
 
+function normalizePersonaModelsMap(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const id = k.trim().toLowerCase().replace(/\.md$/i, "");
+    if (!id || typeof v !== "string") continue;
+    const spec = v.trim();
+    if (spec) out[id] = spec;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function normalizeScopeOverride(raw: unknown): PokeScopeOverride | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -140,12 +209,18 @@ function normalizeScopeOverride(raw: unknown): PokeScopeOverride | null {
   if (obj.persona === null) out.persona = null;
   else if (typeof obj.persona === "string") {
     const trimmed = obj.persona.trim();
-    out.persona = trimmed ? trimmed : null;
+    const lower = trimmed.toLowerCase();
+    if (lower !== "clear" && lower !== "inherit") {
+      out.persona = !trimmed || lower === "none" || lower === "off" || lower === "default" ? null : trimmed;
+    }
   }
   if (obj.model === null) out.model = null;
   else if (typeof obj.model === "string") {
     const trimmed = obj.model.trim();
-    out.model = trimmed ? trimmed : null;
+    const lower = trimmed.toLowerCase();
+    if (lower !== "clear" && lower !== "inherit") {
+      out.model = !trimmed || lower === "baseline" || lower === "default" || lower === "none" ? null : trimmed;
+    }
   }
   if (typeof obj.bubbles === "boolean") out.bubbles = obj.bubbles;
   if (typeof obj.steer === "boolean") out.steer = obj.steer;
@@ -174,6 +249,10 @@ export function resolveAgentDir(agentDir?: string): string {
 
 export function configPath(agentDir?: string): string {
   return join(resolveAgentDir(agentDir), "poke-style.json");
+}
+
+export function getCachedConfigRevision(agentDir?: string): number {
+  return configCache.get(configPath(agentDir))?.revision ?? -1;
 }
 
 export function normalizeLoadedConfig(raw: Record<string, unknown> | null | undefined): PokeConfig {
@@ -215,6 +294,7 @@ export function normalizeLoadedConfig(raw: Record<string, unknown> | null | unde
     allowedUsers: normalizeIdList(rawOb?.allowedUsers),
     allowedGroups: normalizeIdList(rawOb?.allowedGroups),
   };
+  const personaModels = normalizePersonaModelsMap(raw.personaModels);
   const scopes = normalizeScopesMap(raw.scopes);
 
   return {
@@ -223,6 +303,7 @@ export function normalizeLoadedConfig(raw: Record<string, unknown> | null | unde
     terminalBubbles,
     telegram,
     onebot,
+    ...(personaModels ? { personaModels } : {}),
     ...(scopes ? { scopes } : {}),
   };
 }
@@ -359,47 +440,159 @@ export function hasRuntimeTransportConfigChanged(prev: PokeConfig, next: PokeCon
   );
 }
 
-export function loadConfigSync(agentDir?: string): { config: PokeConfig; changed: boolean } {
+export function loadConfigSync(
+  agentDir?: string,
+  lastSeenRevision?: number,
+): {
+  config: PokeConfig;
+  changed: boolean;
+  revision: number;
+  parseError?: string;
+} {
   const path = configPath(agentDir);
   const hit = configCache.get(path);
+
+  let st: { mtimeMs: number; size: number };
   try {
-    const st = statSync(path);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      return { config: clonePokeConfig(hit.config), changed: false };
+    const rawStat = statSync(path);
+    st = { mtimeMs: rawStat.mtimeMs, size: rawStat.size };
+  } catch (err) {
+    if (isEnoentError(err)) {
+      if (hit && hit.mtimeMs === -1 && hit.size === -1) {
+        const changed =
+          lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
+        return { config: clonePokeConfig(hit.config), changed, revision: hit.revision };
+      }
+      const fallback = cloneDefaults();
+      const revision = ++revisionSeq;
+      configCache.set(path, { mtimeMs: -1, size: -1, revision, config: fallback });
+      const changed =
+        lastSeenRevision !== undefined ? revision !== lastSeenRevision : hit !== undefined;
+      return { config: clonePokeConfig(fallback), changed, revision };
     }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (hit) {
+      const changed =
+        lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
+      return {
+        config: clonePokeConfig(hit.config),
+        changed,
+        revision: hit.revision,
+        parseError: errMsg,
+      };
+    }
+    const safeClosed: PokeConfig = { ...cloneDefaults(), enabled: false };
+    const revision = ++revisionSeq;
+    configCache.set(path, {
+      mtimeMs: -2,
+      size: -2,
+      revision,
+      config: safeClosed,
+      parseError: errMsg,
+    });
+    return { config: clonePokeConfig(safeClosed), changed: true, revision, parseError: errMsg };
+  }
+
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    const changed =
+      lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
+    return {
+      config: clonePokeConfig(hit.config),
+      changed,
+      revision: hit.revision,
+      ...(hit.parseError ? { parseError: hit.parseError } : {}),
+    };
+  }
+
+  try {
     const raw = readFileSync(path, "utf8");
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const config = normalizeLoadedConfig(parsed);
-    configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, config });
-    return { config: clonePokeConfig(config), changed: true };
-  } catch {
-    if (hit && hit.mtimeMs === -1 && hit.size === -1) {
-      return { config: clonePokeConfig(hit.config), changed: false };
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new SyntaxError("Config root must be a JSON object");
     }
-    const fallback = cloneDefaults();
-    configCache.set(path, { mtimeMs: -1, size: -1, config: fallback });
-    return { config: clonePokeConfig(fallback), changed: hit !== undefined };
+    const config = normalizeLoadedConfig(parsed as Record<string, unknown>);
+    const revision = ++revisionSeq;
+    configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, revision, config });
+    return { config: clonePokeConfig(config), changed: true, revision };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (hit) {
+      configCache.set(path, {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        revision: hit.revision,
+        config: hit.config,
+        parseError: errMsg,
+      });
+      const changed =
+        lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
+      return {
+        config: clonePokeConfig(hit.config),
+        changed,
+        revision: hit.revision,
+        parseError: errMsg,
+      };
+    }
+    const safeClosed: PokeConfig = { ...cloneDefaults(), enabled: false };
+    const revision = ++revisionSeq;
+    configCache.set(path, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      revision,
+      config: safeClosed,
+      parseError: errMsg,
+    });
+    return { config: clonePokeConfig(safeClosed), changed: true, revision, parseError: errMsg };
   }
 }
 
-export async function loadConfig(agentDir?: string): Promise<PokeConfig> {
-  try {
-    const path = configPath(agentDir);
-    const raw = await readFile(path, "utf8");
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+export async function loadConfig(
+  agentDir?: string,
+  opts?: { strict?: boolean },
+): Promise<PokeConfig> {
+  const path = configPath(agentDir);
+  if (opts?.strict) {
+    const parsed = await readStrictJsonObjectOrAbsent(path);
+    if (parsed === undefined) {
+      const hit = configCache.get(path);
+      if (!hit || hit.mtimeMs !== -1 || hit.size !== -1) {
+        const fallback = cloneDefaults();
+        configCache.set(path, {
+          mtimeMs: -1,
+          size: -1,
+          revision: ++revisionSeq,
+          config: fallback,
+        });
+      }
+      return cloneDefaults();
+    }
     const config = normalizeLoadedConfig(parsed);
     try {
       const st = statSync(path);
-      configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, config });
+      const hit = configCache.get(path);
+      const same =
+        hit && !hit.parseError && hit.mtimeMs === st.mtimeMs && hit.size === st.size;
+      configCache.set(path, {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        revision: same ? hit.revision : ++revisionSeq,
+        config,
+      });
     } catch {}
     return clonePokeConfig(config);
-  } catch {
-    return cloneDefaults();
   }
+  return loadConfigSync(agentDir).config;
 }
 
-export async function saveConfig(config: PokeConfig, agentDir?: string): Promise<void> {
+export async function saveConfigUnlocked(
+  config: PokeConfig,
+  agentDir?: string,
+  opts?: { skipExistingDiskValidation?: boolean },
+): Promise<number> {
   const path = configPath(agentDir);
+  if (!opts?.skipExistingDiskValidation) {
+    await readStrictJsonObjectOrAbsent(path);
+  }
   await mkdir(dirname(path), { recursive: true });
   const normalized = normalizeLoadedConfig(config as unknown as Record<string, unknown>);
   const clean: PokeConfig = {
@@ -416,6 +609,9 @@ export async function saveConfig(config: PokeConfig, agentDir?: string): Promise
       allowedUsers: [...normalized.onebot.allowedUsers],
       allowedGroups: [...normalized.onebot.allowedGroups],
     },
+    ...(normalized.personaModels && Object.keys(normalized.personaModels).length > 0
+      ? { personaModels: normalized.personaModels }
+      : {}),
     ...(normalized.scopes && Object.keys(normalized.scopes).length > 0
       ? { scopes: normalized.scopes }
       : {}),
@@ -424,16 +620,44 @@ export async function saveConfig(config: PokeConfig, agentDir?: string): Promise
   try {
     await writeFile(tmpPath, JSON.stringify(clean, null, "\t") + "\n", "utf8");
     await rename(tmpPath, path);
+    const revision = ++revisionSeq;
     try {
       const st = statSync(path);
-      configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, config: clean });
+      configCache.set(path, {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        revision,
+        config: clean,
+      });
     } catch {
       configCache.delete(path);
     }
+    return revision;
   } catch (err) {
     await unlink(tmpPath).catch(() => {});
     throw err;
   }
+}
+
+export async function saveConfig(config: PokeConfig, agentDir?: string): Promise<number> {
+  const path = configPath(agentDir);
+  return withFileWriteLock(path, () => saveConfigUnlocked(config, agentDir));
+}
+
+export async function mutateConfigAtomically<T>(
+  agentDir: string | undefined,
+  mutator: (current: PokeConfig) => Promise<{ next: PokeConfig; result: T }> | { next: PokeConfig; result: T },
+): Promise<{ config: PokeConfig; revision: number; result: T }> {
+  const path = configPath(agentDir);
+  return withFileWriteLock(path, async () => {
+    const current = await loadConfig(agentDir, { strict: true });
+    const { next, result } = await mutator(current);
+    const revision = await saveConfigUnlocked(next, agentDir, {
+      skipExistingDiskValidation: true,
+    });
+    const saved = configCache.get(path)?.config ?? next;
+    return { config: clonePokeConfig(saved), revision, result };
+  });
 }
 
 export {

@@ -3,12 +3,13 @@ import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   clonePokeConfig,
-  loadConfig,
   loadConfigSync,
+  mutateConfigAtomically,
   normalizeLoadedConfig,
+  readStrictJsonObjectOrAbsent,
   resolveAgentDir,
   resolveEffectivePokeConfig,
-  saveConfig,
+  withFileWriteLock,
   type EffectivePokeConfig,
   type OneBotFeatureConfig,
   type PlatformFeatureConfig,
@@ -41,6 +42,7 @@ import {
 import {
   getStyleModuleRegistry,
   resetStyleScopesAcrossModules,
+  scopedRegistryKey,
   type StyleRuntimeModule,
 } from "./registry.ts";
 
@@ -52,6 +54,7 @@ export interface PokeConfigPatch {
   terminalBubbles?: boolean;
   telegram?: Partial<PlatformFeatureConfig>;
   onebot?: Partial<OneBotFeatureConfig>;
+  personaModels?: Record<string, string | null | undefined>;
 }
 
 export interface ControlModelState {
@@ -71,6 +74,7 @@ export interface ControlModelState {
 export interface ControlSnapshot {
   agentDir: string;
   liveInProcess: boolean;
+  lastScopeKey?: string;
   config: PokeConfig;
   effective: EffectivePokeConfig;
   activePersona: Persona | null;
@@ -84,10 +88,16 @@ function findLiveModuleForAgentDir(
   agentDir?: string,
 ): StyleRuntimeModule | undefined {
   const reg = getStyleModuleRegistry();
+  const targetDir = resolveAgentDir(agentDir);
+  const exactScoped = reg.get(scopedRegistryKey(id, targetDir));
+  if (exactScoped) return exactScoped;
+
   const mod = reg.get(id);
   if (!mod) return undefined;
-  if (!mod.agentDir) return mod;
-  return resolveAgentDir(mod.agentDir) === resolveAgentDir(agentDir) ? mod : undefined;
+  if (!mod.agentDir) {
+    return agentDir === undefined ? mod : undefined;
+  }
+  return resolveAgentDir(mod.agentDir) === targetDir ? mod : undefined;
 }
 
 async function atomicWriteJson(path: string, data: unknown): Promise<void> {
@@ -102,7 +112,7 @@ async function atomicWriteJson(path: string, data: unknown): Promise<void> {
   }
 }
 
-function readExternalModuleJson(
+function readExternalModuleJsonSync(
   moduleId: "memewiki" | "moegirl",
   agentDir?: string,
 ): Record<string, unknown> {
@@ -115,6 +125,186 @@ function readExternalModuleJson(
   } catch {
     return {};
   }
+}
+
+function coerceBooleanField(key: string, raw: unknown): boolean {
+  if (typeof raw === "boolean") return raw;
+  if (raw === 1) return true;
+  if (raw === 0) return false;
+  if (typeof raw === "string") {
+    const v = raw.trim().toLowerCase();
+    if (v === "true" || v === "on" || v === "1") return true;
+    if (v === "false" || v === "off" || v === "0") return false;
+  }
+  throw new Error(`Expected boolean (on/off/true/false) for "${key}", got ${JSON.stringify(raw)}.`);
+}
+
+function coerceClampedIntField(
+  key: string,
+  raw: unknown,
+  min: number,
+  max: number,
+): number {
+  if (typeof raw === "boolean" || raw === null || raw === "") {
+    throw new Error(`Expected integer (${min}..${max}) for "${key}", got ${JSON.stringify(raw)}.`);
+  }
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(n)) {
+    throw new Error(`Expected integer (${min}..${max}) for "${key}", got ${JSON.stringify(raw)}.`);
+  }
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function isClearToken(raw: unknown): boolean {
+  if (raw === undefined) return true;
+  if (typeof raw === "string") {
+    const lower = raw.trim().toLowerCase();
+    return lower === "clear" || lower === "inherit";
+  }
+  return false;
+}
+
+export function normalizeExternalModulePatch(
+  moduleId: "memewiki" | "moegirl",
+  patch: Record<string, unknown>,
+  isScoped: boolean,
+): Record<string, unknown> {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    throw new Error(`Invalid ${moduleId} config patch: expected plain object.`);
+  }
+  const out: Record<string, unknown> = {};
+
+  for (const [rawKey, val] of Object.entries(patch)) {
+    const key = rawKey.trim();
+    const lower = key.toLowerCase();
+
+    if (lower === "enabled") {
+      if (isScoped && isClearToken(val)) out.enabled = undefined;
+      else if (val !== undefined) out.enabled = coerceBooleanField(key, val);
+      continue;
+    }
+
+    if (lower === "autoprefetch" || lower === "auto") {
+      if (isScoped && isClearToken(val)) out.autoPrefetch = undefined;
+      else if (val !== undefined) out.autoPrefetch = coerceBooleanField(key, val);
+      continue;
+    }
+
+    if (lower === "maxinject" || lower === "max") {
+      if (isScoped && isClearToken(val)) out.maxInject = undefined;
+      else if (val !== undefined) out.maxInject = coerceClampedIntField(key, val, 1, 5);
+      continue;
+    }
+
+    if (moduleId === "memewiki") {
+      if (lower === "spiceenabled") {
+        if (isScoped && isClearToken(val)) out.spiceEnabled = undefined;
+        else if (val !== undefined) out.spiceEnabled = coerceBooleanField(key, val);
+        continue;
+      }
+
+      if (lower === "spicelevel") {
+        if (isScoped && isClearToken(val)) out.spiceLevel = undefined;
+        else if (val !== undefined) out.spiceLevel = coerceClampedIntField(key, val, 0, 100);
+        continue;
+      }
+
+      if (lower === "spice") {
+        if (isScoped && isClearToken(val)) {
+          out.spiceEnabled = undefined;
+          out.spiceLevel = undefined;
+        } else if (
+          val === false ||
+          val === null ||
+          (typeof val === "string" &&
+            ["off", "false", "none"].includes(val.trim().toLowerCase()))
+        ) {
+          out.spiceEnabled = false;
+        } else if (val !== undefined) {
+          out.spiceEnabled = true;
+          out.spiceLevel = coerceClampedIntField(key, val, 0, 100);
+        }
+        continue;
+      }
+    }
+
+    const supported =
+      moduleId === "memewiki"
+        ? "enabled, autoPrefetch (auto), maxInject (max), spiceEnabled, spiceLevel, spice"
+        : "enabled, autoPrefetch (auto), maxInject (max)";
+    throw new Error(`Unknown ${moduleId} config field "${rawKey}". Supported: ${supported}.`);
+  }
+
+  return out;
+}
+
+function normalizeOfflineExternalModuleConfig(
+  moduleId: "memewiki" | "moegirl",
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
+  const enabled = typeof raw.enabled === "boolean" ? raw.enabled : true;
+  const autoPrefetch = typeof raw.autoPrefetch === "boolean" ? raw.autoPrefetch : true;
+  const maxRaw = Number(raw.maxInject);
+  const maxInject = Number.isFinite(maxRaw)
+    ? Math.max(1, Math.min(5, Math.round(maxRaw)))
+    : 2;
+
+  const out: Record<string, unknown> = {
+    enabled,
+    autoPrefetch,
+    maxInject,
+  };
+
+  if (moduleId === "memewiki") {
+    out.spiceEnabled = typeof raw.spiceEnabled === "boolean" ? raw.spiceEnabled : false;
+    const spiceRaw = Number(raw.spiceLevel);
+    out.spiceLevel = Number.isFinite(spiceRaw)
+      ? Math.max(0, Math.min(100, Math.round(spiceRaw)))
+      : 50;
+  }
+
+  if (raw.scopes && typeof raw.scopes === "object" && !Array.isArray(raw.scopes)) {
+    const cleanScopes: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of Object.entries(raw.scopes as Record<string, unknown>)) {
+      const sk = k.trim();
+      if (!sk || !v || typeof v !== "object" || Array.isArray(v)) continue;
+      const sv = v as Record<string, unknown>;
+      const entry: Record<string, unknown> = {};
+      if (typeof sv.enabled === "boolean") entry.enabled = sv.enabled;
+      if (typeof sv.autoPrefetch === "boolean") entry.autoPrefetch = sv.autoPrefetch;
+      if (sv.maxInject !== undefined && Number.isFinite(Number(sv.maxInject))) {
+        entry.maxInject = Math.max(1, Math.min(5, Math.round(Number(sv.maxInject))));
+      }
+      if (moduleId === "memewiki") {
+        if (typeof sv.spiceEnabled === "boolean") entry.spiceEnabled = sv.spiceEnabled;
+        if (sv.spiceLevel !== undefined && Number.isFinite(Number(sv.spiceLevel))) {
+          entry.spiceLevel = Math.max(0, Math.min(100, Math.round(Number(sv.spiceLevel))));
+        }
+      }
+      if (Object.keys(entry).length > 0) cleanScopes[sk] = entry;
+    }
+    if (Object.keys(cleanScopes).length > 0) {
+      out.scopes = cleanScopes;
+    }
+  }
+
+  return out;
+}
+
+export function enrichPersonaWithConfigModel(
+  persona: Persona,
+  config: Pick<PokeConfig, "personaModels">,
+): Persona {
+  const spec = config.personaModels?.[persona.id];
+  if (!spec) return persona;
+  const parsed = parseModelSpec(spec);
+  return {
+    ...persona,
+    model: parsed.modelQuery,
+    ...(parsed.thinking || persona.thinking
+      ? { thinking: parsed.thinking ?? persona.thinking }
+      : {}),
+  };
 }
 
 export function getControlSnapshot(opts?: {
@@ -131,11 +321,16 @@ export function getControlSnapshot(opts?: {
       ? clonePokeConfig(pokeState.config as PokeConfig)
       : loadConfigSync(resolvedDir).config;
   const effective = resolveEffectivePokeConfig(config, scopeKey);
-  const personas = listPersonas({ agentDir: resolvedDir });
-  const activePersona =
+  const personas = listPersonas({ agentDir: resolvedDir }).map((p) =>
+    enrichPersonaWithConfigModel(p, config),
+  );
+  const rawActivePersona =
     effective.persona && !isPersonaDisabled(effective.persona)
       ? resolvePersona(effective.persona, { agentDir: resolvedDir })
       : null;
+  const activePersona = rawActivePersona
+    ? enrichPersonaWithConfigModel(rawActivePersona, config)
+    : null;
 
   const defaults = readHostModelDefaults(resolvedDir);
   const available = listHostModels(resolvedDir);
@@ -161,14 +356,18 @@ export function getControlSnapshot(opts?: {
     if (liveMod) {
       modules[id] = liveMod.getState(scopeKey);
     } else {
-      const disk = readExternalModuleJson(id, resolvedDir);
+      const disk = readExternalModuleJsonSync(id, resolvedDir);
       if (Object.keys(disk).length > 0) modules[id] = { config: disk };
     }
   }
 
+  const lastScopeKey =
+    typeof pokeState?.lastScopeKey === "string" ? pokeState.lastScopeKey : undefined;
+
   return {
     agentDir: resolvedDir,
     liveInProcess: Boolean(livePoke),
+    ...(lastScopeKey ? { lastScopeKey } : {}),
     config,
     effective,
     activePersona,
@@ -217,25 +416,47 @@ export async function switchPersona(
       isScoped ? { scope: targetScope } : undefined,
     );
   } else {
-    const config = await loadConfig(resolvedDir);
-    let changed = false;
-    if (isScoped && targetScope) {
-      const nextScopes = { ...(config.scopes ?? {}) };
-      const prev = nextScopes[targetScope]?.persona;
-      changed = prev !== normalizedTarget;
-      nextScopes[targetScope] = { ...(nextScopes[targetScope] ?? {}), persona: normalizedTarget };
-      config.scopes = nextScopes;
-    } else {
-      changed = config.persona !== normalizedTarget;
-      config.persona = normalizedTarget;
-    }
-    await saveConfig(config, resolvedDir);
+    const { result: changed } = await mutateConfigAtomically(resolvedDir, (config) => {
+      let didChange = false;
+      if (isScoped && targetScope) {
+        const nextScopes = { ...(config.scopes ?? {}) };
+        const prev = nextScopes[targetScope]?.persona;
+        didChange = prev !== normalizedTarget;
+        nextScopes[targetScope] = { ...(nextScopes[targetScope] ?? {}), persona: normalizedTarget };
+        config.scopes = nextScopes;
+      } else {
+        didChange = config.persona !== normalizedTarget;
+        config.persona = normalizedTarget;
+      }
+      return { next: config, result: didChange };
+    });
     if (changed) {
-      resetStyleScopesAcrossModules(isScoped && targetScope ? targetScope : "*");
+      resetStyleScopesAcrossModules(
+        isScoped && targetScope ? targetScope : "*",
+        resolvedDir,
+      );
     }
   }
 
   return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
+}
+
+function mergePersonaModelsPatch(
+  existing: Record<string, string> | undefined,
+  patch: Record<string, string | null | undefined> | undefined,
+): Record<string, string> | undefined {
+  if (!patch) return existing ? { ...existing } : undefined;
+  const next: Record<string, string> = { ...(existing ?? {}) };
+  for (const [rawId, val] of Object.entries(patch)) {
+    const id = normalizePersonaId(rawId);
+    if (!id) continue;
+    if (val === null || val === undefined || !val.trim()) {
+      delete next[id];
+    } else {
+      next[id] = val.trim();
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 
 export async function patchPokeConfig(
@@ -246,12 +467,32 @@ export async function patchPokeConfig(
   const targetScope = opts?.scope?.trim();
   const isScoped = Boolean(targetScope && targetScope.toLowerCase() !== "global");
 
-  if (patch.persona !== undefined && !isPersonaDisabled(patch.persona)) {
-    const found = resolvePersona(patch.persona, { agentDir: resolvedDir });
-    if (!found) {
-      throw new Error(`Persona not found: "${patch.persona}".`);
+  if (patch.persona !== undefined) {
+    if (
+      isScoped &&
+      typeof patch.persona === "string" &&
+      ["clear", "inherit"].includes(patch.persona.trim().toLowerCase())
+    ) {
+      patch = { ...patch, persona: undefined };
+    } else if (!isPersonaDisabled(patch.persona)) {
+      const found = resolvePersona(patch.persona, { agentDir: resolvedDir });
+      if (!found) {
+        throw new Error(`Persona not found: "${patch.persona}".`);
+      }
+      patch = { ...patch, persona: found.id };
+    } else {
+      patch = { ...patch, persona: null };
     }
-    patch = { ...patch, persona: found.id };
+  }
+
+  if (isScoped && "model" in patch && typeof (patch as PokeScopeOverride).model === "string") {
+    const mRaw = ((patch as PokeScopeOverride).model ?? "").trim();
+    const mLower = mRaw.toLowerCase();
+    if (!mRaw || mLower === "clear" || mLower === "inherit") {
+      patch = { ...patch, model: undefined };
+    } else if (mLower === "baseline" || mLower === "default" || mLower === "none") {
+      patch = { ...patch, model: null };
+    }
   }
 
   const livePoke = findLiveModuleForAgentDir("poke", resolvedDir);
@@ -263,31 +504,36 @@ export async function patchPokeConfig(
     return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
   }
 
-  const current = await loadConfig(resolvedDir);
-  if (isScoped && targetScope) {
-    const scPatch = patch as PokeScopeOverride;
-    const nextScopes = { ...(current.scopes ?? {}) };
-    const prevPersona = nextScopes[targetScope]?.persona;
-    const merged: Record<string, unknown> = {
-      ...(nextScopes[targetScope] ?? {}),
-      ...scPatch,
-    };
-    for (const [k, v] of Object.entries(merged)) {
-      if (v === undefined) delete merged[k];
+  const { result: resetScopeTarget } = await mutateConfigAtomically(resolvedDir, (current) => {
+    if (isScoped && targetScope) {
+      const scPatch = patch as PokeScopeOverride;
+      const nextScopes = { ...(current.scopes ?? {}) };
+      const prevPersona = nextScopes[targetScope]?.persona;
+      const merged: Record<string, unknown> = {
+        ...(nextScopes[targetScope] ?? {}),
+        ...scPatch,
+      };
+      for (const [k, v] of Object.entries(merged)) {
+        if (v === undefined) delete merged[k];
+      }
+      if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
+      else nextScopes[targetScope] = merged as PokeScopeOverride;
+      const next = normalizeLoadedConfig({
+        ...current,
+        scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
+      });
+      return {
+        next,
+        result: prevPersona !== next.scopes?.[targetScope]?.persona ? targetScope : undefined,
+      };
     }
-    if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
-    else nextScopes[targetScope] = merged as PokeScopeOverride;
-    const next = normalizeLoadedConfig({
-      ...current,
-      scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
-    });
-    await saveConfig(next, resolvedDir);
-    if (prevPersona !== next.scopes?.[targetScope]?.persona) {
-      resetStyleScopesAcrossModules(targetScope);
-    }
-  } else {
+
     const gPatch = patch as PokeConfigPatch;
     const prevPersona = current.persona;
+    const nextPersonaModels = mergePersonaModelsPatch(
+      current.personaModels,
+      gPatch.personaModels,
+    );
     const next = normalizeLoadedConfig({
       ...current,
       ...(gPatch.enabled !== undefined ? { enabled: gPatch.enabled } : {}),
@@ -297,11 +543,16 @@ export async function patchPokeConfig(
         : {}),
       telegram: gPatch.telegram ? { ...current.telegram, ...gPatch.telegram } : current.telegram,
       onebot: gPatch.onebot ? { ...current.onebot, ...gPatch.onebot } : current.onebot,
+      personaModels: nextPersonaModels,
     });
-    await saveConfig(next, resolvedDir);
-    if (prevPersona !== next.persona) {
-      resetStyleScopesAcrossModules("*");
-    }
+    return {
+      next,
+      result: prevPersona !== next.persona ? "*" : undefined,
+    };
+  });
+
+  if (resetScopeTarget) {
+    resetStyleScopesAcrossModules(resetScopeTarget, resolvedDir);
   }
 
   return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
@@ -319,17 +570,22 @@ export async function clearPokeScope(
     return getControlSnapshot({ agentDir: resolvedDir });
   }
 
-  const current = await loadConfig(resolvedDir);
-  if (!target || target.toLowerCase() === "all" || target === "*") {
-    delete current.scopes;
-    await saveConfig(current, resolvedDir);
-    resetStyleScopesAcrossModules("*");
-  } else if (current.scopes && target in current.scopes) {
-    const nextScopes = { ...current.scopes };
-    delete nextScopes[target];
-    current.scopes = Object.keys(nextScopes).length > 0 ? nextScopes : undefined;
-    await saveConfig(current, resolvedDir);
-    resetStyleScopesAcrossModules(target);
+  const { result: resetTarget } = await mutateConfigAtomically(resolvedDir, (current) => {
+    if (!target || target.toLowerCase() === "all" || target === "*") {
+      delete current.scopes;
+      return { next: current, result: "*" as string | undefined };
+    }
+    if (current.scopes && target in current.scopes) {
+      const nextScopes = { ...current.scopes };
+      delete nextScopes[target];
+      current.scopes = Object.keys(nextScopes).length > 0 ? nextScopes : undefined;
+      return { next: current, result: target as string | undefined };
+    }
+    return { next: current, result: undefined };
+  });
+
+  if (resetTarget) {
+    resetStyleScopesAcrossModules(resetTarget, resolvedDir);
   }
   return getControlSnapshot({ agentDir: resolvedDir });
 }
@@ -349,7 +605,7 @@ export async function upsertPersona(
   } else {
     snapshot = getControlSnapshot({ scope: opts?.scope, agentDir: resolvedDir });
   }
-  return { persona: saved, snapshot };
+  return { persona: enrichPersonaWithConfigModel(saved, snapshot.config), snapshot };
 }
 
 export async function deletePersona(
@@ -362,29 +618,30 @@ export async function deletePersona(
   if (res.deleted) {
     const stillExists = resolvePersona(normId, { agentDir: resolvedDir });
     if (!stillExists) {
-      const config = await loadConfig(resolvedDir);
-      let mutated = false;
-      if (config.persona === normId) {
-        config.persona = null;
-        mutated = true;
-      }
-      if (config.scopes) {
-        for (const [k, ov] of Object.entries(config.scopes)) {
-          if (ov.persona === normId) {
-            delete ov.persona;
-            if (Object.keys(ov).length === 0) delete config.scopes[k];
-            mutated = true;
+      await mutateConfigAtomically(resolvedDir, (config) => {
+        if (config.persona === normId) {
+          config.persona = null;
+        }
+        if (config.personaModels && normId in config.personaModels) {
+          delete config.personaModels[normId];
+          if (Object.keys(config.personaModels).length === 0) {
+            delete config.personaModels;
           }
         }
-      }
-      if (mutated) {
-        await patchPokeConfig(
-          { persona: config.persona },
-          { agentDir: resolvedDir },
-        );
-        await saveConfig(config, resolvedDir);
-      }
-      resetStyleScopesAcrossModules("*");
+        if (config.scopes) {
+          for (const [k, ov] of Object.entries(config.scopes)) {
+            if (ov.persona === normId) {
+              delete ov.persona;
+              if (Object.keys(ov).length === 0) delete config.scopes[k];
+            }
+          }
+          if (Object.keys(config.scopes).length === 0) {
+            delete config.scopes;
+          }
+        }
+        return { next: config, result: true };
+      });
+      resetStyleScopesAcrossModules("*", resolvedDir);
     }
   }
   return {
@@ -453,7 +710,30 @@ export async function switchModel(
     if (!existing) {
       throw new Error(`Persona not found: "${targetPersona}".`);
     }
-    if (!trimmedSpec || trimmedSpec.toLowerCase() === "clear" || trimmedSpec.toLowerCase() === "none") {
+    const isClear =
+      !trimmedSpec ||
+      trimmedSpec.toLowerCase() === "clear" ||
+      trimmedSpec.toLowerCase() === "none";
+
+    if (existing.source === "builtin") {
+      if (isClear) {
+        return patchPokeConfig(
+          { personaModels: { [existing.id]: null } },
+          { scope: targetScope, agentDir: resolvedDir },
+        );
+      }
+      const validated = resolveValidatedCanonicalSpec(
+        trimmedSpec,
+        available,
+        opts?.allowUnlisted,
+      );
+      return patchPokeConfig(
+        { personaModels: { [existing.id]: validated.canonicalSpec } },
+        { scope: targetScope, agentDir: resolvedDir },
+      );
+    }
+
+    if (isClear) {
       await upsertUserPersona(
         {
           id: existing.id,
@@ -466,26 +746,33 @@ export async function switchModel(
         },
         { agentDir: resolvedDir },
       );
-    } else {
-      const validated = resolveValidatedCanonicalSpec(
-        trimmedSpec,
-        available,
-        opts?.allowUnlisted,
-      );
-      await upsertUserPersona(
-        {
-          id: existing.id,
-          displayName: existing.displayName,
-          description: existing.description,
-          pronouns: existing.pronouns,
-          model: canonicalModelId({ provider: validated.provider, id: validated.id }),
-          thinking: validated.thinking ?? null,
-          body: existing.body,
-        },
-        { agentDir: resolvedDir },
+      return patchPokeConfig(
+        { personaModels: { [existing.id]: null } },
+        { scope: targetScope, agentDir: resolvedDir },
       );
     }
-    return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
+
+    const validated = resolveValidatedCanonicalSpec(
+      trimmedSpec,
+      available,
+      opts?.allowUnlisted,
+    );
+    await upsertUserPersona(
+      {
+        id: existing.id,
+        displayName: existing.displayName,
+        description: existing.description,
+        pronouns: existing.pronouns,
+        model: canonicalModelId({ provider: validated.provider, id: validated.id }),
+        thinking: validated.thinking ?? null,
+        body: existing.body,
+      },
+      { agentDir: resolvedDir },
+    );
+    return patchPokeConfig(
+      { personaModels: { [existing.id]: null } },
+      { scope: targetScope, agentDir: resolvedDir },
+    );
   }
 
   if (targetScope && targetScope.toLowerCase() !== "global") {
@@ -561,43 +848,56 @@ export async function patchModuleConfig(
     return { config: snap.config, effective: snap.effective };
   }
 
+  const targetScope = opts?.scope?.trim();
+  const isScoped = Boolean(targetScope && targetScope.toLowerCase() !== "global");
+  const isScopeClear = isScoped && Object.keys(patch).length === 0;
+  const normalizedPatch = isScopeClear
+    ? {}
+    : normalizeExternalModulePatch(moduleId, patch, isScoped);
+
   const liveMod = findLiveModuleForAgentDir(moduleId, resolvedDir);
   if (liveMod) {
-    return liveMod.patchConfig(patch, { scope: opts?.scope });
+    return liveMod.patchConfig(normalizedPatch, { scope: opts?.scope });
   }
 
   const path = join(resolvedDir, `${moduleId}.json`);
-  const current = readExternalModuleJson(moduleId, resolvedDir);
-  const targetScope = opts?.scope?.trim();
-  let next: Record<string, unknown>;
+  return withFileWriteLock(path, async () => {
+    const current = (await readStrictJsonObjectOrAbsent(path)) ?? {};
+    let rawNext: Record<string, unknown>;
 
-  if (targetScope && targetScope.toLowerCase() !== "global") {
-    const prevScopes =
-      current.scopes && typeof current.scopes === "object" && !Array.isArray(current.scopes)
-        ? { ...(current.scopes as Record<string, Record<string, unknown>>) }
-        : {};
-    if (Object.keys(patch).length === 0) {
-      delete prevScopes[targetScope];
-    } else {
-      const merged = { ...(prevScopes[targetScope] ?? {}), ...patch };
-      for (const [k, v] of Object.entries(merged)) {
-        if (v === undefined) delete merged[k];
+    if (isScoped && targetScope) {
+      const prevScopes =
+        current.scopes && typeof current.scopes === "object" && !Array.isArray(current.scopes)
+          ? { ...(current.scopes as Record<string, Record<string, unknown>>) }
+          : {};
+      if (isScopeClear) {
+        if (targetScope.toLowerCase() === "all" || targetScope === "*") {
+          for (const k of Object.keys(prevScopes)) delete prevScopes[k];
+        } else {
+          delete prevScopes[targetScope];
+        }
+      } else {
+        const merged = { ...(prevScopes[targetScope] ?? {}), ...normalizedPatch };
+        for (const [k, v] of Object.entries(merged)) {
+          if (v === undefined) delete merged[k];
+        }
+        if (Object.keys(merged).length === 0) delete prevScopes[targetScope];
+        else prevScopes[targetScope] = merged;
       }
-      if (Object.keys(merged).length === 0) delete prevScopes[targetScope];
-      else prevScopes[targetScope] = merged;
+      rawNext = { ...current };
+      if (Object.keys(prevScopes).length > 0) rawNext.scopes = prevScopes;
+      else delete rawNext.scopes;
+    } else {
+      rawNext = { ...current, ...normalizedPatch };
+      for (const [k, v] of Object.entries(rawNext)) {
+        if (v === undefined) delete rawNext[k];
+      }
     }
-    next = { ...current };
-    if (Object.keys(prevScopes).length > 0) next.scopes = prevScopes;
-    else delete next.scopes;
-  } else {
-    next = { ...current, ...patch };
-    for (const [k, v] of Object.entries(next)) {
-      if (v === undefined) delete next[k];
-    }
-  }
 
-  await atomicWriteJson(path, next);
-  return { config: next };
+    const cleanNext = normalizeOfflineExternalModuleConfig(moduleId, rawNext);
+    await atomicWriteJson(path, cleanNext);
+    return { config: cleanNext };
+  });
 }
 
 export {

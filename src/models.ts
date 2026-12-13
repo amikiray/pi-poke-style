@@ -1,7 +1,11 @@
 import { readFileSync, statSync } from "node:fs";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { resolveAgentDir } from "./config.ts";
+import {
+  readStrictJsonObjectOrAbsent,
+  resolveAgentDir,
+  withFileWriteLock,
+} from "./config.ts";
 
 export type ThinkingLevel =
   | "off"
@@ -320,43 +324,38 @@ export async function writeHostModelDefaults(
   agentDir?: string,
 ): Promise<HostModelDefaults> {
   const path = settingsJsonPath(agentDir);
-  await mkdir(dirname(path), { recursive: true });
-  let existing: Record<string, unknown> = {};
-  try {
-    const text = await readFile(path, "utf8");
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      existing = parsed as Record<string, unknown>;
+  return withFileWriteLock(path, async () => {
+    const existing = (await readStrictJsonObjectOrAbsent(path)) ?? {};
+    await mkdir(dirname(path), { recursive: true });
+
+    const canonical = `${target.provider}/${target.id}`;
+    const next: Record<string, unknown> = {
+      ...existing,
+      defaultProvider: target.provider,
+      defaultModel: target.id,
+    };
+    if (target.thinking) {
+      next.defaultThinkingLevel = target.thinking;
+      const prevMap =
+        existing.modelThinkingLevels &&
+        typeof existing.modelThinkingLevels === "object" &&
+        !Array.isArray(existing.modelThinkingLevels)
+          ? { ...(existing.modelThinkingLevels as Record<string, unknown>) }
+          : {};
+      prevMap[canonical] = target.thinking;
+      next.modelThinkingLevels = prevMap;
     }
-  } catch {}
 
-  const canonical = `${target.provider}/${target.id}`;
-  const next: Record<string, unknown> = {
-    ...existing,
-    defaultProvider: target.provider,
-    defaultModel: target.id,
-  };
-  if (target.thinking) {
-    next.defaultThinkingLevel = target.thinking;
-    const prevMap =
-      existing.modelThinkingLevels &&
-      typeof existing.modelThinkingLevels === "object" &&
-      !Array.isArray(existing.modelThinkingLevels)
-        ? { ...(existing.modelThinkingLevels as Record<string, unknown>) }
-        : {};
-    prevMap[canonical] = target.thinking;
-    next.modelThinkingLevels = prevMap;
-  }
-
-  const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    await writeFile(tmpPath, JSON.stringify(next, null, "  ") + "\n", "utf8");
-    await rename(tmpPath, path);
-  } catch (err) {
-    await unlink(tmpPath).catch(() => {});
-    throw err;
-  }
-  return readHostModelDefaults(agentDir);
+    const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await writeFile(tmpPath, JSON.stringify(next, null, "  ") + "\n", "utf8");
+      await rename(tmpPath, path);
+    } catch (err) {
+      await unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+    return readHostModelDefaults(agentDir);
+  });
 }
 
 interface FileStatStamp {
@@ -498,6 +497,7 @@ export function createSessionModelRouter(deps: {
   const applyRuntimeTarget = async (
     target: BaselineModelSnapshot,
     ctx?: ModelRuntimeContextLike,
+    opts?: { restoreUndefinedThinkingToOff?: boolean },
   ): Promise<boolean> => {
     let changed = false;
     const current = getCurrentModel(ctx);
@@ -515,10 +515,19 @@ export function createSessionModelRouter(deps: {
       activeModelMirror = target.model;
     }
 
-    if (target.thinking && typeof deps.pi.setThinkingLevel === "function") {
+    if (typeof deps.pi.setThinkingLevel === "function") {
       const currThinking = getCurrentThinking();
-      if (currThinking !== target.thinking) {
-        deps.pi.setThinkingLevel(target.thinking as never);
+      if (target.thinking) {
+        if (currThinking !== target.thinking) {
+          deps.pi.setThinkingLevel(target.thinking as never);
+          changed = true;
+        }
+      } else if (
+        opts?.restoreUndefinedThinkingToOff &&
+        currThinking !== undefined &&
+        currThinking !== "off"
+      ) {
+        deps.pi.setThinkingLevel("off" as never);
         changed = true;
       }
     }
@@ -731,7 +740,9 @@ export function createSessionModelRouter(deps: {
       }
 
       if ((overrideActive || diskBaselineChanged) && baseline) {
-        const switched = await applyRuntimeTarget(baseline, ctx);
+        const switched = await applyRuntimeTarget(baseline, ctx, {
+          restoreUndefinedThinkingToOff: true,
+        });
         overrideActive = false;
         overrideSource = undefined;
         return { switched, source: "baseline" };

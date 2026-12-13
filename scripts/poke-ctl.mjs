@@ -30,10 +30,66 @@ function parseCliArgs(argv) {
   return { positional, flags };
 }
 
-function parseScalar(val) {
-  if (val === "true" || val === "on") return true;
-  if (val === "false" || val === "off") return false;
-  if (val === "null" || val === "none") return null;
+function parsePokeScopeField(rawKey, rawVal) {
+  const keyLower = rawKey.trim().toLowerCase();
+  const val = rawVal.trim();
+  const valLower = val.toLowerCase();
+
+  const fieldMap = {
+    persona: "persona",
+    model: "model",
+    enabled: "enabled",
+    bubbles: "bubbles",
+    steer: "steer",
+    ack: "slowAck",
+    slowack: "slowAck",
+    punct: "normalizePunctuation",
+    normalizepunctuation: "normalizePunctuation",
+  };
+  const field = fieldMap[keyLower];
+  if (!field) {
+    throw new Error(
+      `Unknown poke scope field "${rawKey}". Supported: persona, model, enabled, bubbles, steer, ack, punct.`,
+    );
+  }
+
+  if (valLower === "clear" || valLower === "inherit") {
+    return { field, value: undefined };
+  }
+
+  if (field === "persona") {
+    if (valLower === "none" || valLower === "off" || valLower === "null" || valLower === "default") {
+      return { field, value: null };
+    }
+    return { field, value: val };
+  }
+
+  if (field === "model") {
+    if (
+      valLower === "none" ||
+      valLower === "null" ||
+      valLower === "baseline" ||
+      valLower === "default"
+    ) {
+      return { field, value: null };
+    }
+    return { field, value: val };
+  }
+
+  if (valLower === "true" || valLower === "on" || valLower === "1") {
+    return { field, value: true };
+  }
+  if (valLower === "false" || valLower === "off" || valLower === "0") {
+    return { field, value: false };
+  }
+  throw new Error(`Expected on|off|clear for "${rawKey}", got "${rawVal}".`);
+}
+
+function parseModuleValue(rawVal) {
+  const val = rawVal.trim();
+  const lower = val.toLowerCase();
+  if (lower === "clear" || lower === "inherit") return undefined;
+  if (lower === "null") return null;
   if (/^-?\d+$/.test(val)) return Number(val);
   return val;
 }
@@ -54,6 +110,9 @@ async function main() {
       return;
     }
     console.log(`agentDir: ${snap.agentDir}`);
+    if (snap.lastScopeKey) {
+      console.log(`lastScope: ${snap.lastScopeKey}`);
+    }
     console.log(`enabled: ${snap.effective.enabled} (scope: ${snap.effective.scopeKey})`);
     console.log(
       `persona: ${
@@ -135,7 +194,9 @@ async function main() {
       const patch = {};
       for (const kv of positional.slice(3)) {
         const eq = kv.indexOf("=");
-        if (eq > 0) patch[kv.slice(0, eq)] = parseScalar(kv.slice(eq + 1));
+        if (eq <= 0) throw new Error(`Invalid token "${kv}". Expected field=value.`);
+        const parsed = parsePokeScopeField(kv.slice(0, eq), kv.slice(eq + 1));
+        patch[parsed.field] = parsed.value;
       }
       const snap = await patchPokeConfig(patch, { scope: key, agentDir });
       console.log(asJson ? JSON.stringify(snap, null, 2) : `updated scope: ${key}`);
@@ -154,7 +215,26 @@ async function main() {
     const patch = {};
     for (const kv of positional.slice(2)) {
       const eq = kv.indexOf("=");
-      if (eq > 0) patch[kv.slice(0, eq)] = parseScalar(kv.slice(eq + 1));
+      if (eq <= 0) throw new Error(`Invalid token "${kv}". Expected field=value.`);
+      if (modId === "poke" && scope && scope.toLowerCase() !== "global") {
+        const parsed = parsePokeScopeField(kv.slice(0, eq), kv.slice(eq + 1));
+        patch[parsed.field] = parsed.value;
+      } else if (modId === "poke") {
+        const k = kv.slice(0, eq).trim();
+        const v = kv.slice(eq + 1).trim();
+        const vl = v.toLowerCase();
+        if (k === "persona") {
+          patch.persona = vl === "none" || vl === "off" || vl === "null" ? null : v;
+        } else if (vl === "true" || vl === "on" || vl === "1") {
+          patch[k] = true;
+        } else if (vl === "false" || vl === "off" || vl === "0") {
+          patch[k] = false;
+        } else {
+          patch[k] = parseModuleValue(v);
+        }
+      } else {
+        patch[kv.slice(0, eq).trim()] = parseModuleValue(kv.slice(eq + 1));
+      }
     }
     const out = await patchModuleConfig(modId, patch, { scope, agentDir });
     console.log(JSON.stringify(out, null, 2));
