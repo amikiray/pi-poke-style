@@ -88,6 +88,30 @@ export function parseOneBotEnvelopeRoute(
   return hint;
 }
 
+export function extractConversationScopeKey(prompt: string | undefined): string {
+  if (!prompt) return "local:default";
+  const trimmed = prompt.trimStart();
+  const platform = detectChatPlatform(trimmed);
+  if (platform === "onebot") {
+    const route = parseOneBotEnvelopeRoute(trimmed);
+    if (route?.groupId) return `onebot:group:${route.groupId}`;
+    if (route?.userId) return `onebot:private:${route.userId}`;
+    return "onebot:default";
+  }
+  if (platform === "telegram") {
+    const tgMatch = /^\[telegram\|([^\]]+)\]/i.exec(trimmed);
+    if (tgMatch) {
+      const parts = tgMatch[1]!
+        .split("|")
+        .map((p) => p.trim())
+        .filter((p) => p && !/^from-thread:/i.test(p));
+      if (parts.length > 0) return `telegram:${parts.join("|").toLowerCase()}`;
+    }
+    return "telegram:default";
+  }
+  return "local:default";
+}
+
 function unescapeCqEntities(text: string): string {
   return text
     .replace(/&#91;/g, "[")

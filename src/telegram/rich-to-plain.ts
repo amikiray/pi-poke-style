@@ -1,3 +1,4 @@
+import { cleanSanitizedOutboundText } from "../bubbles.ts";
 import { norm } from "./chunks.ts";
 
 export const TELEGRAM_RICH_LIMIT = 32768;
@@ -122,8 +123,12 @@ export interface RichPlain {
 export function richMessageToPlain(rich: unknown): RichPlain | undefined {
   if (!rich || typeof rich !== "object" || Array.isArray(rich)) return undefined;
   const r = rich as Record<string, unknown>;
-  if (typeof r.markdown === "string") return { text: richMarkdownToPlainText(r.markdown) };
-  if (typeof r.html === "string") return { text: richHtmlToPlainText(r.html) };
+  if (typeof r.markdown === "string") {
+    return { text: richMarkdownToPlainText(cleanSanitizedOutboundText(r.markdown)) };
+  }
+  if (typeof r.html === "string") {
+    return { text: richHtmlToPlainText(cleanSanitizedOutboundText(r.html)) };
+  }
   return undefined;
 }
 

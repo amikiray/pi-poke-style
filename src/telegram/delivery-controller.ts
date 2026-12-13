@@ -1,4 +1,9 @@
-import { streamingBubbles, TELEGRAM_LIMIT, toBubbles } from "../bubbles.ts";
+import {
+  cleanSanitizedOutboundText,
+  streamingBubbles,
+  TELEGRAM_LIMIT,
+  toBubbles,
+} from "../bubbles.ts";
 import {
   BUBBLE_PAUSE_MS,
   deliverBubbles,
@@ -8,6 +13,7 @@ import {
 import type { PlatformTransportController } from "../platforms/types.ts";
 import {
   normalizeTelegramBody,
+  sanitizeTelegramBody,
   stripTrailingChatPeriod,
   stripTrailingPeriodFromBody,
   telegramMethodFromUrl,
@@ -194,12 +200,19 @@ export function createTelegramBubbleFetch(options?: {
     options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
 
   const transportFetch: FetchFn = async (input, init) => {
-    if (features.normalizePunctuation && init && typeof init.body === "string") {
+    if (init && typeof init.body === "string") {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = telegramMethodFromUrl(url);
-      let body = normalizeTelegramBody(method, init.body);
-      body = stripTrailingPeriodFromBody(method, body);
+      const sanitized = sanitizeTelegramBody(method, init.body);
+      if (sanitized.emptyDraft) {
+        return jsonResponse(true);
+      }
+      let body = sanitized.body;
+      if (features.normalizePunctuation) {
+        body = normalizeTelegramBody(method, body);
+        body = stripTrailingPeriodFromBody(method, body);
+      }
       if (body !== init.body) init = { ...init, body };
     }
     return currentPassthrough(input, init);
@@ -295,9 +308,11 @@ export function createTelegramBubbleFetch(options?: {
   ): Promise<boolean> => {
     const s = sessions.get(chatId);
     if (!s || !s.draftModeSeen || s.animOff) return false;
+    const cleaned = cleanSanitizedOutboundText(rawText);
+    if (!cleaned.trim()) return false;
     ackTracker.noteVisible(chatId);
     await sleepFn(BUBBLE_PAUSE_MS);
-    const prepared = stripTrailingChatPeriod(plainForChat(chatId, rawText));
+    const prepared = stripTrailingChatPeriod(plainForChat(chatId, cleaned));
     for (const p of revealPrefixes(prepared)) {
       if (!(await sendDraftStep(token, chatId, p, meta))) break;
       await sleepFn(REVEAL_STEP_MS);

@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { cleanSanitizedOutboundText } from "./bubbles.ts";
 import {
   DEFAULT_POKE_CONFIG,
   loadConfig,
@@ -35,8 +36,10 @@ import type { ChatPlatformId, PlatformTransportController } from "./platforms/ty
 import {
   buildStyleSection,
   detectChatPlatform,
+  extractConversationScopeKey,
   featuresFromPrompt,
   formatLocalTimeContext,
+  parseOneBotEnvelopeRoute,
 } from "./style.ts";
 import {
   createTelegramBubbleFetch,
@@ -56,8 +59,33 @@ const POKE_SECTION = "poke_style";
 const POKE_OPEN = `<${POKE_SECTION}>`;
 const POKE_CLOSE = `</${POKE_SECTION}>`;
 const STANDALONE_BLOCK_RE = /(?:^|\r?\n+)<poke_style>\r?\n[\s\S]*?\r?\n<\/poke_style>(?:\r?\n+|$)/g;
+const MAX_ACTIVE_CONVERSATIONS = 64;
 
 const PLATFORM_IDS: readonly ChatPlatformId[] = ["telegram", "onebot"];
+
+interface ConversationTurnState {
+  recentReplies: string[];
+  previousIssues: LintIssue[];
+}
+
+function getConversationState(
+  map: Map<string, ConversationTurnState>,
+  key: string,
+): ConversationTurnState {
+  const hit = map.get(key);
+  if (hit) {
+    map.delete(key);
+    map.set(key, hit);
+    return hit;
+  }
+  if (map.size >= MAX_ACTIVE_CONVERSATIONS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  const fresh: ConversationTurnState = { recentReplies: [], previousIssues: [] };
+  map.set(key, fresh);
+  return fresh;
+}
 
 function wrapPokeSection(body: string): string {
   return `${POKE_OPEN}\n${body}\n${POKE_CLOSE}`;
@@ -191,8 +219,9 @@ export default function pokeStyleExtension(
       allowedGroups: [...DEFAULT_POKE_CONFIG.onebot.allowedGroups],
     },
   };
-  let previousIssues: LintIssue[] = [];
-  let recentReplies: string[] = [];
+  const convStates = new Map<string, ConversationTurnState>();
+  let lastConvKey = "local:default";
+  let lastTurnGroupId: string | undefined;
   let lastUserFeatures: ReturnType<typeof featuresFromPrompt> | undefined;
   let lastTurnPlatform: ChatPlatformId | undefined;
   let activeBusyPlatform: ChatPlatformId | undefined;
@@ -259,7 +288,30 @@ export default function pokeStyleExtension(
         const target: MemoryTarget = params.target === "user" ? "user" : "memory";
         const action = params.action === "remove" ? "remove" : "save";
 
+        if (lastTurnGroupId && target === "user") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Refused: USER.md stores the private owner profile and cannot be modified from a public group chat turn.",
+              },
+            ],
+            details: { ok: false, blocked: "group_user_profile" },
+          };
+        }
+
         if (action === "remove") {
+          if (lastTurnGroupId) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: "Refused: deleting workspace memory notes from a public group chat turn is not allowed.",
+                },
+              ],
+              details: { ok: false, blocked: "group_remove" },
+            };
+          }
           const removed = removeWorkspaceMemoryFact({
             query: fact,
             target: params.target === "user" || params.target === "memory" ? target : "all",
@@ -271,9 +323,14 @@ export default function pokeStyleExtension(
           };
         }
 
+        const scopedFact =
+          lastTurnGroupId && !fact.startsWith(`[group:${lastTurnGroupId}]`)
+            ? `[group:${lastTurnGroupId}] ${fact}`
+            : fact;
+
         const res = upsertWorkspaceMemoryFact({
           target,
-          fact,
+          fact: scopedFact,
           agentDir: extOptions?.agentDir,
         });
         return {
@@ -464,8 +521,9 @@ export default function pokeStyleExtension(
 
   pi.on("session_start", async (_event, ctx) => {
     config = await loadConfig(extOptions?.agentDir);
-    previousIssues = [];
-    recentReplies = [];
+    convStates.clear();
+    lastConvKey = "local:default";
+    lastTurnGroupId = undefined;
     lastUserFeatures = undefined;
     lastTurnPlatform = undefined;
     activeBusyPlatform = undefined;
@@ -477,6 +535,7 @@ export default function pokeStyleExtension(
 
   pi.on("session_shutdown", async () => {
     activeBusyPlatform = undefined;
+    convStates.clear();
     unregisterObEventHandler?.();
     unregisterObEventHandler = undefined;
     unregisterTgUpdateHandler?.();
@@ -508,6 +567,7 @@ export default function pokeStyleExtension(
         const usersLabel = ob.allowedUsers.length > 0 ? ob.allowedUsers.length : "all";
         const groupsLabel = ob.allowedGroups.length > 0 ? ob.allowedGroups.length : "all";
         const mem = inspectWorkspaceMemory(extOptions?.agentDir);
+        const pendingLint = convStates.get(lastConvKey)?.previousIssues.length ?? 0;
         ctx.ui.notify(
           `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; tui bubbles: ${
             config.terminalBubbles ? "on" : "off"
@@ -517,9 +577,7 @@ export default function pokeStyleExtension(
             ob.bubbles ? "on" : "off"
           }, steer=${ob.steer ? "on" : "off"}, ack=${ob.slowAck ? "on" : "off"}, punct=${
             ob.normalizePunctuation ? "on" : "off"
-          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); pending lint issues: ${
-            previousIssues.length
-          }`,
+          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); pending lint issues: ${pendingLint}`,
           "info",
         );
         return;
@@ -791,6 +849,14 @@ export default function pokeStyleExtension(
       "prompt" in event && typeof (event as { prompt?: unknown }).prompt === "string"
         ? (event as { prompt: string }).prompt
         : undefined;
+    lastConvKey = extractConversationScopeKey(prompt);
+    const obRoute = parseOneBotEnvelopeRoute(prompt);
+    lastTurnGroupId =
+      obRoute?.chatType === "group" || obRoute?.groupId
+        ? obRoute.groupId || "public"
+        : undefined;
+    const convState = getConversationState(convStates, lastConvKey);
+
     lastUserFeatures = featuresFromPrompt(prompt);
     lastTurnPlatform = detectChatPlatform(prompt);
     disarmAll();
@@ -818,17 +884,18 @@ export default function pokeStyleExtension(
     const section = buildStyleSection({
       persona: config.persona,
       features: lastUserFeatures,
-      previousIssues,
-      recentReplies,
+      previousIssues: convState.previousIssues,
+      recentReplies: convState.recentReplies,
       platform: deliveryPlatform,
       localTime: timeCtx.line,
       includeMemory: true,
+      includeUserMemory: !lastTurnGroupId,
       memoryDir: extOptions?.agentDir,
     });
 
     if (!options.sections) options.sections = {};
     options.sections[POKE_SECTION] = section;
-    previousIssues = [];
+    convState.previousIssues = [];
 
     if (options.forceSystemPrompt !== undefined) {
       return {
@@ -866,21 +933,27 @@ export default function pokeStyleExtension(
       return;
     }
 
-    const text = assistantText(message);
-    if (!text.trim()) return;
+    const rawText = assistantText(message);
+    if (!rawText.trim()) return;
+    const visibleText = cleanSanitizedOutboundText(rawText).trim();
 
-    const issues = lintReply(text, {
-      userHadEmoji: lastUserFeatures?.hasEmoji,
-      userEmojis: lastUserFeatures?.emojis,
-      userLength: lastUserFeatures?.length,
-      userIsShort: lastUserFeatures?.isShort,
-      userText: lastUserFeatures?.text,
-      recentReplies,
-    });
-    previousIssues = issues;
-    recentReplies.push(text);
-    if (recentReplies.length > 6) {
-      recentReplies = recentReplies.slice(-6);
+    const convState = getConversationState(convStates, lastConvKey);
+    const issues = visibleText
+      ? lintReply(visibleText, {
+          userHadEmoji: lastUserFeatures?.hasEmoji,
+          userEmojis: lastUserFeatures?.emojis,
+          userLength: lastUserFeatures?.length,
+          userIsShort: lastUserFeatures?.isShort,
+          userText: lastUserFeatures?.text,
+          recentReplies: convState.recentReplies,
+        })
+      : [];
+    convState.previousIssues = issues;
+    if (visibleText) {
+      convState.recentReplies.push(visibleText);
+      if (convState.recentReplies.length > 6) {
+        convState.recentReplies = convState.recentReplies.slice(-6);
+      }
     }
 
     if (issues.length > 0) {
@@ -892,7 +965,7 @@ export default function pokeStyleExtension(
     if (lastTurnPlatform && config[lastTurnPlatform].bubbles) {
       const ctrl = controllers[lastTurnPlatform];
       if (ctrl.installed) {
-        ctrl.arm(text);
+        ctrl.arm(rawText);
         return undefined;
       }
     }
