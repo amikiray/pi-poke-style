@@ -876,6 +876,19 @@ describe("Slim v2 unified persona, config & model control plane", () => {
         getControlSnapshot({ agentDir: dir }).config.scopes?.["onebot:group:1"]?.model,
         undefined,
       );
+
+      await patchModuleConfig(
+        "memewiki",
+        { enabled: false, maxInject: 1 },
+        { scope: "web:group:*", agentDir: dir },
+      );
+      const offlineScopedSnap = getControlSnapshot({
+        scope: "web:group:lobby",
+        agentDir: dir,
+      });
+      assert.equal(offlineScopedSnap.modules.memewiki.effective.enabled, false);
+      assert.equal(offlineScopedSnap.modules.memewiki.effective.maxInject, 1);
+      assert.equal(offlineScopedSnap.modules.moegirl.effective.enabled, true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

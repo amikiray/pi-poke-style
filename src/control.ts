@@ -292,6 +292,69 @@ function normalizeOfflineExternalModuleConfig(
   return out;
 }
 
+function resolveOfflineExternalEffectiveConfig(
+  moduleId: "memewiki" | "moegirl",
+  normalizedConfig: Record<string, unknown>,
+  rawScopeKey?: string,
+): Record<string, unknown> {
+  const scopeKey = (rawScopeKey ?? "").trim() || "local:default";
+  const lowerTarget = scopeKey.toLowerCase();
+  const matchedScopes: string[] = [];
+
+  let enabled = Boolean(normalizedConfig.enabled);
+  let autoPrefetch = Boolean(normalizedConfig.autoPrefetch);
+  let maxInject = Number(normalizedConfig.maxInject ?? 2);
+  let spiceEnabled =
+    moduleId === "memewiki" ? Boolean(normalizedConfig.spiceEnabled) : undefined;
+  let spiceLevel =
+    moduleId === "memewiki" ? Number(normalizedConfig.spiceLevel ?? 50) : undefined;
+
+  const rawScopes = normalizedConfig.scopes as
+    | Record<string, Record<string, unknown>>
+    | undefined;
+  if (rawScopes && typeof rawScopes === "object") {
+    const wildcards: Array<{ key: string; prefixLen: number; ov: Record<string, unknown> }> = [];
+    let exact: { key: string; ov: Record<string, unknown> } | undefined;
+
+    for (const [key, ov] of Object.entries(rawScopes)) {
+      if (key.endsWith("*")) {
+        const prefix = key.slice(0, -1).toLowerCase();
+        if (lowerTarget.startsWith(prefix)) {
+          wildcards.push({ key, prefixLen: prefix.length, ov });
+        }
+      } else if (key === scopeKey || (!exact && key.toLowerCase() === lowerTarget)) {
+        exact = { key, ov };
+      }
+    }
+
+    wildcards.sort((a, b) => a.prefixLen - b.prefixLen);
+    const ordered = [
+      ...wildcards.map((w) => ({ key: w.key, ov: w.ov })),
+      ...(exact ? [exact] : []),
+    ];
+    for (const item of ordered) {
+      matchedScopes.push(item.key);
+      const ov = item.ov;
+      if (typeof ov.enabled === "boolean") enabled = ov.enabled;
+      if (typeof ov.autoPrefetch === "boolean") autoPrefetch = ov.autoPrefetch;
+      if (typeof ov.maxInject === "number") maxInject = ov.maxInject;
+      if (moduleId === "memewiki") {
+        if (typeof ov.spiceEnabled === "boolean") spiceEnabled = ov.spiceEnabled;
+        if (typeof ov.spiceLevel === "number") spiceLevel = ov.spiceLevel;
+      }
+    }
+  }
+
+  return {
+    scopeKey,
+    matchedScopes,
+    enabled,
+    autoPrefetch,
+    maxInject,
+    ...(moduleId === "memewiki" ? { spiceEnabled, spiceLevel } : {}),
+  };
+}
+
 export function enrichPersonaWithConfigModel(
   persona: Persona,
   config: Pick<PokeConfig, "personaModels">,
@@ -358,7 +421,11 @@ export function getControlSnapshot(opts?: {
       modules[id] = liveMod.getState(scopeKey);
     } else {
       const disk = readExternalModuleJsonSync(id, resolvedDir);
-      if (Object.keys(disk).length > 0) modules[id] = { config: disk };
+      const normalized = normalizeOfflineExternalModuleConfig(id, disk);
+      modules[id] = {
+        config: normalized,
+        effective: resolveOfflineExternalEffectiveConfig(id, normalized, scopeKey),
+      };
     }
   }
 
