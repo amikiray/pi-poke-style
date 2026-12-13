@@ -10,6 +10,13 @@ import {
 import { terminalBubbleTransform } from "./display.ts";
 import { lintReply, type LintIssue } from "./lint.ts";
 import {
+  clearWorkspaceMemory,
+  inspectWorkspaceMemory,
+  removeWorkspaceMemoryFact,
+  upsertWorkspaceMemoryFact,
+  type MemoryTarget,
+} from "./memory.ts";
+import {
   canSteerOneBotMidTurn,
   createOneBotBubbleController,
   extractOneBotInboundMessage,
@@ -87,9 +94,7 @@ function assistantText(message: { role?: string; content?: unknown }): string {
 function setStatus(ctx: ExtensionContext, text: string): void {
   try {
     ctx.ui.setStatus?.("poke-style", text);
-  } catch {
-    // Ignore on older Pi builds without setStatus
-  }
+  } catch {}
 }
 
 function anyPlatformFeatureEnabled(cfg: PlatformFeatureConfig): boolean {
@@ -170,6 +175,7 @@ function mutateWhitelist(list: string[], rawRest: string): { next: string[]; sum
 
 export interface PokeExtensionOptions {
   ackDelayMs?: number;
+  agentDir?: string;
 }
 
 export default function pokeStyleExtension(
@@ -186,6 +192,7 @@ export default function pokeStyleExtension(
     },
   };
   let previousIssues: LintIssue[] = [];
+  let recentReplies: string[] = [];
   let lastUserFeatures: ReturnType<typeof featuresFromPrompt> | undefined;
   let lastTurnPlatform: ChatPlatformId | undefined;
   let activeBusyPlatform: ChatPlatformId | undefined;
@@ -204,6 +211,83 @@ export default function pokeStyleExtension(
     telegram: telegramCtrl,
     onebot: onebotCtrl,
   };
+
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "remember_chat_fact",
+      label: "Update Workspace Chat Memory (USER.md / MEMORY.md)",
+      description:
+        "Persist or remove a concise, durable user fact or shared relationship note in the agent workspace's USER.md or MEMORY.md so you remember it across future sessions.",
+      promptSnippet:
+        "File-backed cross-session memory (USER.md / MEMORY.md). Call silently ONLY when the user shares an enduring personal preference, nickname, routine, or recurring context worth remembering across restarts.",
+      promptGuidelines: [
+        "Save only durable facts (e.g. how the user likes to be called, food/sleep habits, ongoing projects or game progress) — never save transient banter, raw chat transcripts, or secrets/tokens.",
+        "Do not announce 'I saved that to memory' in chat; just remember it naturally like a real friend.",
+      ],
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          target: {
+            type: "string",
+            description: "'user' for stable user profile/preferences (USER.md), or 'memory' for shared memories/ongoing notes (MEMORY.md)",
+          },
+          action: {
+            type: "string",
+            description: "'save' (default) to add/update a fact, or 'remove' to delete matching facts",
+          },
+          fact: {
+            type: "string",
+            description: "Concise single-line fact (<= 160 chars) to save, or substring to remove",
+          },
+        },
+        required: ["fact"],
+      } as never,
+      async execute(_toolCallId, rawParams) {
+        const params = (rawParams ?? {}) as {
+          target?: unknown;
+          action?: unknown;
+          fact?: unknown;
+        };
+        const fact = typeof params.fact === "string" ? params.fact.trim() : "";
+        if (!fact) {
+          return {
+            content: [{ type: "text", text: "Provide a non-empty `fact` string." }],
+            details: { ok: false },
+          };
+        }
+        const target: MemoryTarget = params.target === "user" ? "user" : "memory";
+        const action = params.action === "remove" ? "remove" : "save";
+
+        if (action === "remove") {
+          const removed = removeWorkspaceMemoryFact({
+            query: fact,
+            target: params.target === "user" || params.target === "memory" ? target : "all",
+            agentDir: extOptions?.agentDir,
+          });
+          return {
+            content: [{ type: "text", text: `Removed ${removed} matching memory note(s).` }],
+            details: { ok: true, action, removed },
+          };
+        }
+
+        const res = upsertWorkspaceMemoryFact({
+          target,
+          fact,
+          agentDir: extOptions?.agentDir,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Saved to ${target === "user" ? "USER.md" : "MEMORY.md"} (${res.total} item(s) stored). Reply naturally without mentioning memory storage.`,
+            },
+          ],
+          details: { ok: true, action, target, total: res.total },
+        };
+      },
+    });
+  }
 
   const steerTelegramMidTurn = (opts: {
     chatId: number;
@@ -356,7 +440,7 @@ export default function pokeStyleExtension(
   const switchPersona = async (rawTarget: string, ctx: ExtensionContext): Promise<void> => {
     if (isPersonaDisabled(rawTarget)) {
       config.persona = null;
-      await saveConfig(config);
+      await saveConfig(config, extOptions?.agentDir);
       setStatus(ctx, formatActiveStatus(config));
       ctx.ui.notify("persona cleared (pure Poke style)", "info");
       return;
@@ -371,7 +455,7 @@ export default function pokeStyleExtension(
     }
 
     config.persona = found.id;
-    await saveConfig(config);
+    await saveConfig(config, extOptions?.agentDir);
     setStatus(ctx, formatActiveStatus(config));
     ctx.ui.notify(`persona switched to ${found.displayName} (${found.id}, ${found.source})`, "info");
   };
@@ -379,8 +463,9 @@ export default function pokeStyleExtension(
   onebotCtrl.install();
 
   pi.on("session_start", async (_event, ctx) => {
-    config = await loadConfig();
+    config = await loadConfig(extOptions?.agentDir);
     previousIssues = [];
+    recentReplies = [];
     lastUserFeatures = undefined;
     lastTurnPlatform = undefined;
     activeBusyPlatform = undefined;
@@ -404,7 +489,7 @@ export default function pokeStyleExtension(
 
   pi.registerCommand("poke", {
     description:
-      "Poke-style tone & persona: /poke on|off|status|bubbles|tui|telegram|onebot|persona [list|<name>|none]",
+      "Poke-style tone & persona: /poke on|off|status|bubbles|tui|telegram|onebot|persona [list|<name>|none]|memory [show|user <fact>|add <fact>|del <q>|clear]",
     handler: async (args, ctx) => {
       const trimmed = (args ?? "").trim();
       const parts = trimmed ? trimmed.split(/\s+/) : [];
@@ -422,10 +507,11 @@ export default function pokeStyleExtension(
         const ob = config.onebot;
         const usersLabel = ob.allowedUsers.length > 0 ? ob.allowedUsers.length : "all";
         const groupsLabel = ob.allowedGroups.length > 0 ? ob.allowedGroups.length : "all";
+        const mem = inspectWorkspaceMemory(extOptions?.agentDir);
         ctx.ui.notify(
           `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; tui bubbles: ${
             config.terminalBubbles ? "on" : "off"
-          }; telegram (bubbles=${tg.bubbles ? "on" : "off"}, steer=${tg.steer ? "on" : "off"}, ack=${
+          }; memory: user=${mem.userItems.length}, notes=${mem.memoryItems.length}; telegram (bubbles=${tg.bubbles ? "on" : "off"}, steer=${tg.steer ? "on" : "off"}, ack=${
             tg.slowAck ? "on" : "off"
           }, punct=${tg.normalizePunctuation ? "on" : "off"}); onebot (bubbles=${
             ob.bubbles ? "on" : "off"
@@ -441,7 +527,7 @@ export default function pokeStyleExtension(
 
       if (cmd === "on") {
         config.enabled = true;
-        await saveConfig(config);
+        await saveConfig(config, extOptions?.agentDir);
         refreshRuntime();
         setStatus(ctx, formatActiveStatus(config));
         ctx.ui.notify("poke-style enabled", "info");
@@ -451,7 +537,7 @@ export default function pokeStyleExtension(
       if (cmd === "off") {
         config.enabled = false;
         endAllTurns();
-        await saveConfig(config);
+        await saveConfig(config, extOptions?.agentDir);
         disarmAll();
         refreshRuntime();
         setStatus(ctx, "poke off");
@@ -465,7 +551,7 @@ export default function pokeStyleExtension(
           config.terminalBubbles = true;
           config.telegram.bubbles = true;
           config.onebot.bubbles = true;
-          await saveConfig(config);
+          await saveConfig(config, extOptions?.agentDir);
           refreshRuntime();
           ctx.ui.notify("bubbles on (terminal + telegram + onebot)", "info");
           return;
@@ -474,7 +560,7 @@ export default function pokeStyleExtension(
           config.terminalBubbles = false;
           config.telegram.bubbles = false;
           config.onebot.bubbles = false;
-          await saveConfig(config);
+          await saveConfig(config, extOptions?.agentDir);
           disarmAll();
           refreshRuntime();
           ctx.ui.notify("bubbles off (terminal + telegram + onebot)", "info");
@@ -486,7 +572,7 @@ export default function pokeStyleExtension(
         const sub = rest.toLowerCase();
         if (!sub || sub === "on" || sub === "off") {
           config.terminalBubbles = sub !== "off";
-          await saveConfig(config);
+          await saveConfig(config, extOptions?.agentDir);
           refreshRuntime();
           ctx.ui.notify(`terminal bubbles ${config.terminalBubbles ? "on" : "off"}`, "info");
           return;
@@ -510,7 +596,7 @@ export default function pokeStyleExtension(
             telegramCtrl.endTurn();
             telegramCtrl.disarm();
           }
-          await saveConfig(config);
+          await saveConfig(config, extOptions?.agentDir);
           refreshRuntime();
           ctx.ui.notify(`telegram features ${on ? "on" : "off"}`, "info");
           return;
@@ -526,7 +612,7 @@ export default function pokeStyleExtension(
           const on = val ? val === "on" : !config.telegram[targetKey];
           config.telegram[targetKey] = on;
           if (targetKey === "bubbles" && !on) telegramCtrl.disarm();
-          await saveConfig(config);
+          await saveConfig(config, extOptions?.agentDir);
           refreshRuntime();
           ctx.ui.notify(`telegram.${feature} ${on ? "on" : "off"}`, "info");
           return;
@@ -553,7 +639,7 @@ export default function pokeStyleExtension(
             onebotCtrl.endTurn();
             onebotCtrl.disarm();
           }
-          await saveConfig(config);
+          await saveConfig(config, extOptions?.agentDir);
           refreshRuntime();
           ctx.ui.notify(`onebot features ${on ? "on" : "off"}`, "info");
           return;
@@ -563,7 +649,7 @@ export default function pokeStyleExtension(
           const updated = mutateWhitelist(config.onebot.allowedUsers, subRest);
           if (updated) {
             config.onebot.allowedUsers = updated.next;
-            await saveConfig(config);
+            await saveConfig(config, extOptions?.agentDir);
             refreshRuntime();
             ctx.ui.notify(`onebot.allowedUsers: ${updated.summary}`, "info");
             return;
@@ -574,7 +660,7 @@ export default function pokeStyleExtension(
           const updated = mutateWhitelist(config.onebot.allowedGroups, subRest);
           if (updated) {
             config.onebot.allowedGroups = updated.next;
-            await saveConfig(config);
+            await saveConfig(config, extOptions?.agentDir);
             refreshRuntime();
             ctx.ui.notify(`onebot.allowedGroups: ${updated.summary}`, "info");
             return;
@@ -599,7 +685,7 @@ export default function pokeStyleExtension(
           const on = val ? val === "on" : !config.onebot[targetKey];
           config.onebot[targetKey] = on;
           if (targetKey === "bubbles" && !on) onebotCtrl.disarm();
-          await saveConfig(config);
+          await saveConfig(config, extOptions?.agentDir);
           refreshRuntime();
           ctx.ui.notify(`onebot.${feature} ${on ? "on" : "off"}`, "info");
           return;
@@ -620,8 +706,68 @@ export default function pokeStyleExtension(
         return;
       }
 
+      if (cmd === "memory" || cmd === "mem") {
+        const subTokens = rest ? rest.split(/\s+/) : [];
+        const sub = (subTokens[0] ?? "show").toLowerCase();
+        const subRest = subTokens.slice(1).join(" ").trim();
+
+        if (sub === "show" || sub === "list") {
+          const info = inspectWorkspaceMemory(extOptions?.agentDir);
+          const lines = [`Workspace memory (${info.dir}):`];
+          lines.push(
+            info.userItems.length > 0
+              ? `USER.md (${info.userItems.length}):\n${info.userItems.map((i) => `- ${i}`).join("\n")}`
+              : "USER.md: (empty)",
+          );
+          lines.push(
+            info.memoryItems.length > 0
+              ? `MEMORY.md (${info.memoryItems.length}):\n${info.memoryItems.map((i) => `- ${i}`).join("\n")}`
+              : "MEMORY.md: (empty)",
+          );
+          ctx.ui.notify(lines.join("\n"), "info");
+          return;
+        }
+
+        if ((sub === "user" || sub === "add") && subRest) {
+          const target: MemoryTarget = sub === "user" ? "user" : "memory";
+          const res = upsertWorkspaceMemoryFact({
+            target,
+            fact: subRest,
+            agentDir: extOptions?.agentDir,
+          });
+          ctx.ui.notify(
+            `saved to ${target === "user" ? "USER.md" : "MEMORY.md"} (${res.total} total)`,
+            "info",
+          );
+          return;
+        }
+
+        if ((sub === "del" || sub === "rm" || sub === "remove") && subRest) {
+          const removed = removeWorkspaceMemoryFact({
+            query: subRest,
+            agentDir: extOptions?.agentDir,
+          });
+          ctx.ui.notify(`removed ${removed} memory item(s)`, "info");
+          return;
+        }
+
+        if (sub === "clear") {
+          const target =
+            subRest === "user" || subRest === "memory" ? subRest : "all";
+          clearWorkspaceMemory({ target, agentDir: extOptions?.agentDir });
+          ctx.ui.notify(`cleared ${target} workspace memory`, "info");
+          return;
+        }
+
+        ctx.ui.notify(
+          "usage: /poke memory [show|user <fact>|add <fact>|del <query>|clear [user|memory|all]]",
+          "warning",
+        );
+        return;
+      }
+
       ctx.ui.notify(
-        "usage: /poke on|off|status|bubbles [on|off]|tui [on|off]|telegram [on|off|bubbles|steer|ack|punct] [on|off]|onebot [on|off|bubbles|steer|ack|punct|at|allow-user|allow-group] ...|persona [list|<name>|none]|use <name>",
+        "usage: /poke on|off|status|bubbles [on|off]|tui [on|off]|telegram [on|off|bubbles|steer|ack|punct] [on|off]|onebot [on|off|bubbles|steer|ack|punct|at|allow-user|allow-group] ...|persona [list|<name>|none]|use <name>|memory [show|user|add|del|clear]",
         "warning",
       );
     },
@@ -673,8 +819,11 @@ export default function pokeStyleExtension(
       persona: config.persona,
       features: lastUserFeatures,
       previousIssues,
+      recentReplies,
       platform: deliveryPlatform,
       localTime: timeCtx.line,
+      includeMemory: true,
+      memoryDir: extOptions?.agentDir,
     });
 
     if (!options.sections) options.sections = {};
@@ -726,8 +875,13 @@ export default function pokeStyleExtension(
       userLength: lastUserFeatures?.length,
       userIsShort: lastUserFeatures?.isShort,
       userText: lastUserFeatures?.text,
+      recentReplies,
     });
     previousIssues = issues;
+    recentReplies.push(text);
+    if (recentReplies.length > 6) {
+      recentReplies = recentReplies.slice(-6);
+    }
 
     if (issues.length > 0) {
       setStatus(ctx, `poke lint ${issues.length}`);
