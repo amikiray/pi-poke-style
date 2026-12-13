@@ -77,21 +77,21 @@ export function formatStyleHints(features: UserStyleFeatures): string {
       ? `present — you may use at most one common emoji, never reusing ${features.emojis.join(" ")}`
       : "present — you may use at most one common emoji, different from theirs"
     : "none — do not use emoji";
-  const shortNote = features.isGreeting
-    ? " (short greeting — send 1 single brief bubble of ~2–10 Chinese chars or a few English words, do not split into multiple bubbles unless referencing active context)"
+  const lengthTier = features.isGreeting
+    ? "short greeting (send 1 single brief bubble of ~2–10 Chinese chars or a few English words, do not split into multiple bubbles unless referencing active context)"
     : features.isShort
-      ? " (short — keep total reply under ~60 Chinese chars across 1–3 crisp single-sentence bubbles, ~6–25 Chinese chars per bubble; zero multi-clause paragraphs)"
-      : "";
+      ? "short (prefer 1 crisp understated bubble of ~5–22 Chinese chars when one line lands cleanly, or at most 2 short bubbles under ~45 Chinese chars total; never pad a second punchline bubble)"
+      : "conversational / multi-clause (match substance concisely; for funny screenshots or everyday anecdotes, reply with 1–2 understated spoken lines without restating the post or explaining the joke)";
   const lines: string[] = [
     "Current user message style (computed, follow it):",
-    `- length: ${features.length} chars, ~${features.wordCount} words${shortNote}`,
+    `- length tier: ${lengthTier}`,
     `- casing: ${features.mostlyLowercase ? "mostly lowercase" : "mixed/normal"}`,
     `- emoji: ${emojiHint}`,
     `- language hint: ${features.languageHint}`,
   ];
   if (features.hasCjk) {
     lines.push(
-      "- 中文硬约束（最高优先级）：全程直接用中文口语思考和拟稿，别先用英文想段子再翻译。只说真人发微信/TG 的短句大白话：平视用“你”（禁用“您”和英文 Administrator），不带“要吃的话：”等冒号起手、不用分号“；”、不用直角引号「」、不用“——”、不用“以上建议/多数地方是”等书面公文词，不写美食点评式细节形容，不搞“先推荐一大段再反转说吃不到”的绕弯包袱，结尾不追问需求",
+      "- 中文硬约束（最高优先级）：全程直接用中文口语思考和拟稿，走冷面留白、点到即止的熟人短句路子。平视用“你”（禁用“您”和英文 Administrator），一句话说清就只发单条气泡（别硬凑“第一句复述+第二句升华”的双段式段子），看到搞笑图/段子顺杆冷面捧一句即可（绝不点破作品名解释笑点、绝不硬拐生僻二阶设定），不带“要吃的话：”等冒号起手、不用分号“；”、不用直角引号「」、不用“——”、不用“以上建议/多数地方是”等书面公文词，结尾不追问需求",
     );
   }
   if (features.isGreeting) {

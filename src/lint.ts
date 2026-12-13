@@ -16,6 +16,7 @@ export interface LintOptions {
   userLength?: number;
   userIsShort?: boolean;
   userText?: string;
+  recentUserTexts?: string[];
   recentReplies?: string[];
 }
 
@@ -23,6 +24,8 @@ const HAN_RE = /\p{Script=Han}/u;
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
 const WRITTEN_ZH_RE = /以上建议|上述建议|总而言之|综上所述|具体而言/;
 const LIST_LINE_RE = /^\s*(?:[-*•]|\d+[.)])\s+/;
+const FRAME_OR_PREDICATE_CHAR_RE =
+  /[我你他她它咱别不没莫勿再先可要会能敢肯还就都真太更最总又也只才偏把被让叫给连替跟向往对想说讲问看瞧盯吃喝拿抓抱夹欠收算是有在来去]/u;
 
 const COMMON_3CHAR_GLUE = new Set([
   "是不是",
@@ -58,12 +61,14 @@ const BANNED: Array<{ code: string; re: RegExp; message: string }> = [
 
 function extractNormalizedCjkClauses(rawText: string): string[] {
   const prose = stripAllCodeAndUrls(rawText ?? "");
-  const rawClauses = prose.split(/[，,。！？!?\n；;：:~～、()（）“”"']+/).map((s) => s.trim());
+  const rawClauses = prose
+    .split(/[，,。！？!?\n；;：:~～、()（）“”"'‘’《》〈〉【】\[\]A-Za-z0-9]+/)
+    .map((s) => s.trim());
   const out: string[] = [];
   for (const raw of rawClauses) {
     let cjk = (raw.match(CJK_CHAR_RE) ?? []).join("");
     cjk = cjk
-      .replace(/^(?:哈哈+|嘿嘿+|呵呵+|不过|而且|但是|可是|所以|其实|只是|行吧|好吧|喂)/u, "")
+      .replace(/^(?:哈哈+|嘿嘿+|呵呵+|不过|而且|但是|可是|所以|其实|只是|行吧|好吧|喂|的+)/u, "")
       .replace(/[的了呢啊呀吧嘛哦喔哈]+$/u, "");
     if (cjk.length >= 3) out.push(cjk);
   }
@@ -74,12 +79,14 @@ export function findRepeatedPhrases(
   currentText: string,
   recentReplies: string[],
   userText = "",
+  recentUserTexts?: string[],
 ): string[] {
   if (!currentText || !recentReplies || recentReplies.length === 0) return [];
   const currentClauses = extractNormalizedCjkClauses(currentText);
   if (currentClauses.length === 0) return [];
 
-  const userCjk = ((userText ?? "").match(CJK_CHAR_RE) ?? []).join("");
+  const userContextRaw = [userText, ...(recentUserTexts ?? [])].filter(Boolean).join("\n");
+  const userCjk = (userContextRaw.match(CJK_CHAR_RE) ?? []).join("");
   const historyFourGrams = new Set<string>();
   const historyThreeStems = new Set<string>();
 
@@ -139,6 +146,15 @@ export function findRepeatedPhrases(
     }
   }
 
+  if (
+    fourHits.length === 1 &&
+    threeHits.length === 0 &&
+    fourHits[0]!.length === 4 &&
+    !FRAME_OR_PREDICATE_CHAR_RE.test(fourHits[0]!)
+  ) {
+    return [];
+  }
+
   if (fourHits.length > 0) {
     return [...fourHits, ...threeHits].slice(0, 3);
   }
@@ -148,8 +164,12 @@ export function findRepeatedPhrases(
   return [];
 }
 
-export function extractRecentAssistantHooks(recentReplies: string[]): string[] {
+export function extractRecentAssistantHooks(
+  recentReplies: string[],
+  recentUserTexts?: string[],
+): string[] {
   if (!recentReplies || recentReplies.length === 0) return [];
+  const userCjk = ((recentUserTexts ?? []).join("\n").match(CJK_CHAR_RE) ?? []).join("");
   const seen = new Set<string>();
   const hooks: string[] = [];
   const recent = recentReplies.slice(-3).reverse();
@@ -157,6 +177,7 @@ export function extractRecentAssistantHooks(recentReplies: string[]): string[] {
     for (const clause of extractNormalizedCjkClauses(reply)) {
       if (clause.length < 3 || COMMON_3CHAR_GLUE.has(clause)) continue;
       const hook = clause.length > 9 ? clause.slice(0, 9) : clause;
+      if (userCjk && userCjk.includes(hook)) continue;
       if (seen.has(hook)) continue;
       seen.add(hook);
       hooks.push(hook);
@@ -220,7 +241,12 @@ export function lintReply(text: string, options: LintOptions = {}): LintIssue[] 
     }
 
     if (!hasCodeBlock && options.recentReplies && options.recentReplies.length > 0) {
-      const repeated = findRepeatedPhrases(conversationalProse, options.recentReplies, userRaw);
+      const repeated = findRepeatedPhrases(
+        conversationalProse,
+        options.recentReplies,
+        userRaw,
+        options.recentUserTexts,
+      );
       if (repeated.length > 0) {
         issues.push({
           code: "self_repeat",

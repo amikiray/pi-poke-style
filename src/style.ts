@@ -100,7 +100,7 @@ export function formatLocalTimeContext(opts: {
   prompt?: string;
   now?: Date;
   timeZone?: string;
-} = {}): { line: string; timeZone: string } {
+} = {}): { line: string; bucketLine: string; timeZone: string } {
   const fromPrompt = extractPromptTime(opts.prompt);
   if (fromPrompt) {
     const hh = String(fromPrompt.hour).padStart(2, "0");
@@ -108,8 +108,11 @@ export function formatLocalTimeContext(opts: {
     const weekday = weekdayForIsoDate(fromPrompt.date);
     const period = timeOfDayBucket(fromPrompt.hour, fromPrompt.minute);
     const dayPart = weekday ? `${weekday}, ${period}` : period;
+    const coarsePeriod = timeOfDayBucket(fromPrompt.hour, 30);
+    const coarseDayPart = weekday ? `${weekday}, ${coarsePeriod}` : coarsePeriod;
     return {
       line: `${fromPrompt.date} ${hh}:${mm} (${dayPart})`,
+      bucketLine: `${fromPrompt.date} ${hh}:00–${hh}:59 (${coarseDayPart})`,
       timeZone: fromPrompt.timeZone,
     };
   }
@@ -150,10 +153,14 @@ export function formatLocalTimeContext(opts: {
   const hh = rawHour === "24" ? "00" : rawHour.padStart(2, "0");
   const mm = get("minute").padStart(2, "0");
   const weekday = get("weekday");
-  const period = timeOfDayBucket(Number(hh), Number(mm));
+  const hourNum = Number(hh);
+  const period = timeOfDayBucket(hourNum, Number(mm));
   const dayPart = weekday ? `${weekday}, ${period}` : period;
+  const coarsePeriod = timeOfDayBucket(hourNum, 30);
+  const coarseDayPart = weekday ? `${weekday}, ${coarsePeriod}` : coarsePeriod;
   return {
     line: `${year}-${month}-${day} ${hh}:${mm} (${dayPart})`,
+    bucketLine: `${year}-${month}-${day} ${hh}:00–${hh}:59 (${coarseDayPart})`,
     timeZone: tz,
   };
 }
@@ -164,7 +171,8 @@ function platformDeliveryNotes(platform: ChatPlatformId): string {
       "",
       "Telegram delivery notes:",
       "- Plain assistant text is delivered straight to the active Telegram chat automatically; for normal conversation or Q&A, reply directly without reading `telegram-bridge` or other Telegram Skills first. Load a Telegram Skill only when the turn actually needs files/media (`telegram_attach`), inline buttons, threads, channels, or visual/control surfaces.",
-      "- Separate short conversational thoughts with a blank line; each blank-line block becomes its own message bubble (1 brief bubble for a greeting, or 2–3 crisp one-sentence bubbles of ~5–25 Chinese chars for casual banter).",
+      "- Headless lookup rule: never load `browser-skill` / `bsk` during Telegram turns (no desktop browser is attached unless the user explicitly asks to control their desktop browser). For live web or local-place lookups, call `web_search` / `fetch_content` / `fetch_acg_live` directly in 1–2 quick calls instead of multi-step `bash` scraper loops.",
+      "- Default to 1 crisp single-sentence bubble (~5–22 Chinese chars) when one understated line lands cleanly; use a blank line to split into 2 short bubbles only when there is a genuinely distinct second thought.",
       "- Keep fenced code blocks and tight lists in one block (no blank line inside them that would split the fence).",
     ].join("\n");
   }
@@ -173,7 +181,8 @@ function platformDeliveryNotes(platform: ChatPlatformId): string {
     "",
     "OneBot delivery notes:",
     "- Plain assistant text is delivered straight to the active OneBot private or group chat automatically; for normal conversation or Q&A, reply directly without reading bridge Skills first. Load an OneBot Skill only when the turn actually needs images, files, voice, or group management actions.",
-    "- Separate short conversational thoughts with a blank line; each blank-line block becomes its own message bubble (1 brief bubble for a greeting, or 2–3 crisp one-sentence bubbles of ~5–25 Chinese chars for casual banter).",
+    "- Headless lookup rule: never load `browser-skill` / `bsk` during OneBot turns; use `web_search` / `fetch_content` / `fetch_acg_live` directly in 1–2 quick calls instead of multi-step `bash` scraper loops.",
+    "- Default to 1 crisp single-sentence bubble (~5–22 Chinese chars) when one understated line lands cleanly; use a blank line to split into 2 short bubbles only when there is a genuinely distinct second thought.",
     "- Keep fenced code blocks and tight lists in one block, and avoid raw Markdown headings or bold asterisks in casual chat since OneBot clients display them literally.",
   ].join("\n");
 }
@@ -184,6 +193,7 @@ export function buildStyleSection(opts: {
   features?: UserStyleFeatures;
   previousIssues?: LintIssue[];
   recentReplies?: string[];
+  recentUserTexts?: string[];
   platform?: ChatPlatformId | null;
   telegram?: boolean;
   localTime?: string;
@@ -232,8 +242,14 @@ export function buildStyleSection(opts: {
     parts.push("\n" + formatStyleHints(opts.features));
   }
 
-  if (opts.recentReplies && opts.recentReplies.length >= 2) {
-    const hooks = extractRecentAssistantHooks(opts.recentReplies);
+  const hasPreviousIssues = Boolean(opts.previousIssues && opts.previousIssues.length > 0);
+  if (
+    hasPreviousIssues &&
+    opts.recentReplies &&
+    opts.recentReplies.length >= 2 &&
+    opts.previousIssues!.some((i) => i.code === "self_repeat")
+  ) {
+    const hooks = extractRecentAssistantHooks(opts.recentReplies, opts.recentUserTexts);
     if (hooks.length > 0) {
       parts.push(
         `\nRecent phrasing you already used (pivot to a fresh angle; do not reuse these frames or punchlines): ${hooks.map((h) => `“${h}”`).join(", ")}`,
@@ -241,8 +257,8 @@ export function buildStyleSection(opts: {
     }
   }
 
-  if (opts.previousIssues && opts.previousIssues.length > 0) {
-    parts.push("\n" + formatLintFeedback(opts.previousIssues));
+  if (hasPreviousIssues) {
+    parts.push("\n" + formatLintFeedback(opts.previousIssues!));
   }
 
   const effectivePlatform: ChatPlatformId | null =

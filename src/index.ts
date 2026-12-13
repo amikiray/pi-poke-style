@@ -99,6 +99,7 @@ const DISABLED_PLATFORM_FLAGS: PlatformFeatureConfig = {
 
 interface ConversationTurnState {
   recentReplies: string[];
+  recentUserTexts: string[];
   previousIssues: LintIssue[];
 }
 
@@ -116,7 +117,11 @@ function getConversationState(
     const oldest = map.keys().next().value;
     if (oldest !== undefined) map.delete(oldest);
   }
-  const fresh: ConversationTurnState = { recentReplies: [], previousIssues: [] };
+  const fresh: ConversationTurnState = {
+    recentReplies: [],
+    recentUserTexts: [],
+    previousIssues: [],
+  };
   map.set(key, fresh);
   return fresh;
 }
@@ -832,11 +837,11 @@ export default function pokeStyleExtension(
       name: "remember_chat_fact",
       label: "Update Workspace Chat Memory (USER.md / MEMORY.md)",
       description:
-        "Persist or remove a concise, durable user fact or shared relationship note in the agent workspace's USER.md or MEMORY.md so you remember it across future sessions.",
+        "Persist or remove a concise, durable user fact, reply-style/humour preference, or shared relationship note in the agent workspace's USER.md or MEMORY.md so you remember it across future sessions.",
       promptSnippet:
-        "File-backed cross-session memory (USER.md / MEMORY.md). Call silently ONLY when the user shares an enduring personal preference, nickname, routine, or recurring context worth remembering across restarts.",
+        "File-backed cross-session memory (USER.md / MEMORY.md). Call silently ONLY when the user shares an enduring personal preference, explicit reply-style/humour correction (e.g. '按我的风格应该回...'), nickname, routine, or recurring context worth remembering across restarts.",
       promptGuidelines: [
-        "Save only durable facts (e.g. how the user likes to be called, food/sleep habits, ongoing projects or game progress) — never save transient banter, raw chat transcripts, or secrets/tokens.",
+        "Save only durable facts (e.g. how the user likes to be called, explicit reply-style / humour / brevity preferences in `target: 'user'`, food/sleep habits, ongoing projects or game progress) — never save transient banter, raw chat transcripts, or secrets/tokens.",
         "Do not announce 'I saved that to memory' in chat; just remember it naturally like a real friend.",
       ],
       parameters: {
@@ -1675,12 +1680,20 @@ export default function pokeStyleExtension(
       features: lastUserFeatures,
       previousIssues: convState.previousIssues,
       recentReplies: convState.recentReplies,
+      recentUserTexts: convState.recentUserTexts,
       platform: deliveryPlatform,
-      localTime: timeCtx.line,
+      localTime: timeCtx.bucketLine,
       includeMemory: true,
       includeUserMemory: !lastTurnGroupId,
       memoryDir: extOptions?.agentDir,
     });
+
+    if (lastUserFeatures?.text) {
+      convState.recentUserTexts.push(lastUserFeatures.text);
+      if (convState.recentUserTexts.length > 4) {
+        convState.recentUserTexts = convState.recentUserTexts.slice(-4);
+      }
+    }
 
     if (!options.sections) options.sections = {};
     options.sections[POKE_SECTION] = section;
@@ -1742,6 +1755,7 @@ export default function pokeStyleExtension(
           userLength: lastUserFeatures?.length,
           userIsShort: lastUserFeatures?.isShort,
           userText: lastUserFeatures?.text,
+          recentUserTexts: convState.recentUserTexts,
           recentReplies: convState.recentReplies,
         })
       : [];
