@@ -223,6 +223,49 @@ export class AckTracker {
     this.scheduleAck(t);
   }
 
+  sendProgressBubble(rawText: string): void {
+    const text = rawText.trim();
+    const t = this.ackTurn;
+    if (
+      !text ||
+      !this.opts.isInstalled() ||
+      !t ||
+      t.ended ||
+      t.awaitingChat ||
+      t.noInboundObserved ||
+      !t.token
+    ) {
+      return;
+    }
+    t.visible = true;
+    this.clearTimer(t);
+    const token = t.token;
+    const chatId = t.chatId;
+    const threadFields = { ...t.threadFields };
+    const prev = this.ackSending ?? Promise.resolve();
+    const p = prev
+      .catch(() => {})
+      .then(async () => {
+        if (t.ended || !this.opts.isInstalled()) return;
+        try {
+          await this.opts.baseFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ...threadFields,
+              chat_id: chatId,
+              text,
+            }),
+            signal: AbortSignal.timeout(this.opts.ackFetchTimeoutMs),
+          });
+        } catch {}
+      });
+    this.ackSending = p;
+    void p.finally(() => {
+      if (this.ackSending === p) this.ackSending = undefined;
+    });
+  }
+
   noteVisible(chatId: number): void {
     const t = this.ackTurn;
     if (t && !t.awaitingChat && t.chatId === chatId && !t.visible) {

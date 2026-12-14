@@ -6,6 +6,7 @@ export interface PlatformFeatureConfig {
   bubbles: boolean;
   steer: boolean;
   slowAck: boolean;
+  progressBubbles: boolean;
   normalizePunctuation: boolean;
 }
 
@@ -28,6 +29,8 @@ export interface PlatformTransportController {
   uninstall(): void;
   arm(text: string): void;
   disarm(): void;
+  suppressIntermediate(text: string): void;
+  sendProgressBubble(text: string): void;
   beginTurn(promptHint?: string): void;
   beginOtherTurn(): void;
   noteToolStart(): void;
