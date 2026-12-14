@@ -76,11 +76,13 @@ describe("delivery-core", () => {
     assert.deepEqual(sent, ["你好世界"]);
   });
 
-  it("picks ack phrases and avoids immediate repeats", () => {
-    const a = pickAckPhrase("看看杭州", { randomFn: () => 0 });
-    const b = pickAckPhrase("看看杭州", { lastPhrase: a, randomFn: () => 0 });
-    assert.notEqual(a, b);
-    assert.ok(["Give me a sec", "One sec"].includes(pickAckPhrase("check hangzhou", { randomFn: () => 0 })));
+  it("picks ack phrases and avoids immediate repeats when multiple exist", () => {
+    assert.equal(pickAckPhrase("看看杭州", { randomFn: () => 0 }), "稍等");
+    assert.equal(pickAckPhrase("看看杭州", { lastPhrase: "稍等", randomFn: () => 0 }), "稍等");
+    const enA = pickAckPhrase("check hangzhou", { randomFn: () => 0 });
+    const enB = pickAckPhrase("check hangzhou", { lastPhrase: enA, randomFn: () => 0 });
+    assert.notEqual(enA, enB);
+    assert.ok(["One sec", "Hold on"].includes(enA));
   });
 });
 

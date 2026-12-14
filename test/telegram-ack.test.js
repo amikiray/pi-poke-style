@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTelegramBubbleFetch } from "../src/telegram-bubbles-fetch.ts";
 
-const ACK_ZH = ["稍等", "等下", "等会"];
+const ACK_ZH = ["稍等"];
 const ACK_EN = ["One sec", "Hold on"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -213,22 +213,25 @@ describe("slow-turn acknowledgement", () => {
     assert.ok(ACK_EN.includes(acks(r.calls)[0]));
   });
 
-  it("varies the phrase between turns", async () => {
-    const r = await start({}, "看看", );
-    const phrases = [];
-    for (let i = 0; i < 4; i++) {
-      if (i > 0) {
-        r.queueUpdate(userUpdate("看看", 7, 10 + i));
-        await tg("getUpdates", { offset: 5, timeout: 30 });
-      }
+  it("uses 稍等 consistently in Chinese and varies English phrases between turns", async () => {
+    const r = await start({}, "看看");
+    ctrl.beginTelegramTurn();
+    ctrl.noteToolStart();
+    await sleep(90);
+    ctrl.endTurn();
+    assert.equal(acks(r.calls).at(-1), "稍等");
+
+    const enPhrases = [];
+    for (let i = 0; i < 3; i++) {
+      r.queueUpdate(userUpdate("check logs", 7, 10 + i));
+      await tg("getUpdates", { offset: 5, timeout: 30 });
       ctrl.beginTelegramTurn();
       ctrl.noteToolStart();
       await sleep(90);
       ctrl.endTurn();
-      phrases.push(acks(r.calls).at(-1));
+      enPhrases.push(acks(r.calls).at(-1));
     }
-    assert.equal(acks(r.calls).length, 4);
-    for (let i = 1; i < phrases.length; i++) assert.notEqual(phrases[i], phrases[i - 1]);
+    for (let i = 1; i < enPhrases.length; i++) assert.notEqual(enPhrases[i], enPhrases[i - 1]);
   });
 
   it("matches attributed prompts without false-matching [time] metadata", async () => {

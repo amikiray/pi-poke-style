@@ -612,9 +612,7 @@ describe("OneBot v11 Forward WebSocket transport controller", () => {
       const ackFrames = env.sentFrames.filter((f) => f.frame.action === "send_group_msg");
       assert.equal(ackFrames.length, 1);
       assert.equal(ackFrames[0].frame.params.group_id, 888001);
-      assert.ok(
-        ["稍等", "等下", "等会"].includes(ackFrames[0].frame.params.message),
-      );
+      assert.equal(ackFrames[0].frame.params.message, "稍等");
 
       await emit("message_end", {
         message: {

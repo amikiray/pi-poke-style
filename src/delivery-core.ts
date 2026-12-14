@@ -15,7 +15,7 @@ import { toBubbles, type BubbleOptions } from "./bubbles.ts";
 /** Pause before each bubble on every platform (Telegram and plain HTTP alike). */
 export const BUBBLE_PAUSE_MS = 450;
 
-export const ACK_PHRASES_ZH = ["稍等", "等下", "等会"] as const;
+export const ACK_PHRASES_ZH = ["稍等"] as const;
 export const ACK_PHRASES_EN = ["One sec", "Hold on"] as const;
 
 const SILENT_PROGRESS_TOOLS = new Set([
