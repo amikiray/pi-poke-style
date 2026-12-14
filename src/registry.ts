@@ -1,18 +1,27 @@
 export interface ExternalMemoryInspectResult {
   dir: string;
   scopeKey?: string;
+  activePersonaId?: string | null;
+  personaRelPath?: string;
   userItems: string[];
   memoryItems: string[];
+  personaItems?: string[];
   episodeCount?: number;
 }
 
 export interface ExternalMemoryProvider {
-  inspectMemory: (opts?: { prompt?: string; cwd?: string }) => ExternalMemoryInspectResult;
+  inspectMemory: (opts?: {
+    prompt?: string;
+    cwd?: string;
+    personaId?: string | null;
+  }) => ExternalMemoryInspectResult;
   rememberFact: (input: {
-    target?: "user" | "memory" | "topic";
+    target?: "user" | "memory" | "persona" | "topic";
     topic?: string;
-    action?: "save" | "remove" | "stale";
+    personaId?: string;
+    action?: "save" | "supersede" | "remove" | "stale";
     fact: string;
+    supersedes?: string;
     prompt?: string;
     cwd?: string;
     refreshSnapshot?: boolean;
@@ -24,7 +33,8 @@ export interface ExternalMemoryProvider {
     message: string;
   }>;
   clearMemory: (opts?: {
-    target?: "user" | "memory" | "all";
+    target?: "user" | "memory" | "persona" | "all";
+    personaId?: string;
     prompt?: string;
     cwd?: string;
   }) => Promise<{ removed: number }>;

@@ -114,7 +114,7 @@ src/
 | `/poke persona [list\|<name>\|none] [--scope <k>]` | 列出或切换全局/指定作用域人格 |
 | `/poke model [list\|<spec>\|clear] [--scope <k>\|--persona <id>]` | 查看或切换宿主模型、按作用域或按人格绑定偏好模型 |
 | `/poke scope [list\|set <k> <field=val>...\|clear [k\|all]]` | 管理会话作用域覆盖规则 |
-| `/poke memory [show\|user <fact>\|add <fact>\|del <q>\|clear]` | 查看或增删记忆（挂载 `pi-scoped-memory` 时自动委派至分域 AMR 仓库） |
+| `/poke memory [show\|user <fact>\|persona <fact>\|add <fact>\|del <q>\|clear [user\|persona]]` | 查看或增删共享/角色专属记忆（挂载 `pi-scoped-memory` 时自动委派至分域 AMR 仓库） |
 | `/poke tui [on\|off]` | 单独开关终端 TUI `····` 气泡分隔 |
 | `/poke bubbles [on\|off]` | 同时开关终端 TUI、Telegram、OneBot 与 Web 的多气泡拆分 |
 | `/poke telegram <on\|off\|bubbles\|steer\|ack\|punct> [on\|off]` | 开关全部或单项 Telegram 特性 |
