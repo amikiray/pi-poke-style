@@ -265,6 +265,39 @@ export class OneBotAckTracker {
     this.scheduleAck(t);
   }
 
+  sendProgressBubble(rawText: string): void {
+    const text = rawText.trim();
+    const t = this.ackTurn;
+    if (
+      !text ||
+      !this.opts.isInstalled() ||
+      !t ||
+      t.ended ||
+      t.awaitingChat ||
+      t.noInboundObserved ||
+      !t.conversationKey
+    ) {
+      return;
+    }
+    t.visible = true;
+    this.clearTimer(t);
+    const originKey = t.originKey;
+    const route = { ...t.route };
+    const prev = this.ackSending ?? Promise.resolve();
+    const p = prev
+      .catch(() => {})
+      .then(async () => {
+        if (t.ended || !this.opts.isInstalled()) return;
+        try {
+          await this.opts.sendAckMessage(originKey, route, text);
+        } catch {}
+      });
+    this.ackSending = p;
+    void p.finally(() => {
+      if (this.ackSending === p) this.ackSending = undefined;
+    });
+  }
+
   noteVisible(convKey: string): void {
     const t = this.ackTurn;
     if (t && !t.awaitingChat && t.conversationKey === convKey && !t.visible) {

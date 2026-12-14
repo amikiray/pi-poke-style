@@ -69,6 +69,7 @@ export interface TelegramRuntimeFeatures {
   bubbles: boolean;
   steer: boolean;
   slowAck: boolean;
+  progressBubbles: boolean;
   normalizePunctuation: boolean;
 }
 
@@ -188,11 +189,13 @@ export function createTelegramBubbleFetch(options?: {
     bubbles: true,
     steer: true,
     slowAck: true,
+    progressBubbles: false,
     normalizePunctuation: true,
     ...options?.features,
   };
 
   let armed: ArmedState | undefined;
+  const suppressedIntermediates: Array<{ exact: string; plain: string }> = [];
   const sessions = new Map<number, ChatSession>();
   const steeredAt = new Map<string, number>();
 
@@ -908,6 +911,51 @@ export function createTelegramBubbleFetch(options?: {
 
       {
         const visibleText = telegramOutboundText(method, body);
+        if (suppressedIntermediates.length > 0 && typeof visibleText === "string" && visibleText.trim()) {
+          const cand = norm(visibleText);
+          const candPlain = norm(richMarkdownToPlainText(visibleText));
+          const isDraftMethod = method === "sendMessageDraft" || method === "sendRichMessageDraft";
+          if (isDraftMethod) {
+            const hit = suppressedIntermediates.some(
+              (it) =>
+                it.exact === cand ||
+                (Boolean(it.plain) && it.plain === candPlain) ||
+                it.exact.startsWith(cand) ||
+                (Boolean(it.plain) && Boolean(candPlain) && it.plain.startsWith(candPlain)),
+            );
+            if (hit) {
+              if (chatId !== undefined) {
+                const s = sessions.get(chatId);
+                if (s) s.draftStream = undefined;
+              }
+              return jsonResponse(true);
+            }
+          } else if (
+            method === "sendMessage" ||
+            method === "editMessageText" ||
+            method === "sendRichMessage"
+          ) {
+            const idx = suppressedIntermediates.findIndex(
+              (it) =>
+                it.exact === cand ||
+                it.exact === candPlain ||
+                (Boolean(it.plain) && (it.plain === cand || it.plain === candPlain)),
+            );
+            if (idx >= 0) {
+              suppressedIntermediates.splice(idx, 1);
+              if (chatId !== undefined) {
+                const s = sessions.get(chatId);
+                if (s) s.draftStream = undefined;
+              }
+              return jsonResponse({
+                message_id: Date.now() % 1_000_000_000,
+                chat: { id: chatId ?? 0, type: "private" },
+                date: Math.floor(Date.now() / 1000),
+                text: visibleText,
+              });
+            }
+          }
+        }
         if (
           chatId !== undefined &&
           (method === "sendMessage" ||
@@ -1323,6 +1371,20 @@ export function createTelegramBubbleFetch(options?: {
     disarm() {
       armed = undefined;
     },
+    suppressIntermediate(rawText: string) {
+      const exact = norm(rawText);
+      if (!exact) return;
+      const plain = norm(richMarkdownToPlainText(rawText));
+      if (!suppressedIntermediates.some((it) => it.exact === exact)) {
+        suppressedIntermediates.push({ exact, plain });
+      }
+      for (const s of sessions.values()) {
+        s.draftStream = undefined;
+      }
+    },
+    sendProgressBubble(text: string) {
+      ackTracker.sendProgressBubble(text);
+    },
     configure(next: Partial<TelegramRuntimeFeatures>) {
       features = { ...features, ...next };
       if (!features.bubbles) armed = undefined;
@@ -1335,6 +1397,7 @@ export function createTelegramBubbleFetch(options?: {
       proxy.uninstall();
       ackTracker.reset();
       steeredAt.clear();
+      suppressedIntermediates.length = 0;
       onMidTurnMessage = undefined;
       armed = undefined;
       sessions.clear();
@@ -1355,18 +1418,22 @@ export function createTelegramBubbleFetch(options?: {
       return wasSteeredKey(key);
     },
     beginTurn(promptHint?: string) {
+      suppressedIntermediates.length = 0;
       ackTracker.beginTelegramTurn(promptHint);
     },
     beginTelegramTurn(promptHint?: string) {
+      suppressedIntermediates.length = 0;
       ackTracker.beginTelegramTurn(promptHint);
     },
     beginOtherTurn() {
+      suppressedIntermediates.length = 0;
       ackTracker.beginOtherTurn();
     },
     noteToolStart() {
       ackTracker.noteToolStart();
     },
     endTurn() {
+      suppressedIntermediates.length = 0;
       ackTracker.endTurn();
     },
   };

@@ -613,8 +613,7 @@ describe("OneBot v11 Forward WebSocket transport controller", () => {
       assert.equal(ackFrames.length, 1);
       assert.equal(ackFrames[0].frame.params.group_id, 888001);
       assert.ok(
-        ackFrames[0].frame.params.message === "等我一下" ||
-          ackFrames[0].frame.params.message === "稍等我一下",
+        ["稍等", "等下", "等会"].includes(ackFrames[0].frame.params.message),
       );
 
       await emit("message_end", {
@@ -701,8 +700,8 @@ describe("OneBot v11 Forward WebSocket transport controller", () => {
     );
     assert.equal(ackOnApi.length, 1);
     assert.ok(
-      ackOnApi[0].frame.params.message === "Give me a sec" ||
-        ackOnApi[0].frame.params.message === "One sec",
+      ackOnApi[0].frame.params.message === "One sec" ||
+        ackOnApi[0].frame.params.message === "Hold on",
     );
 
     ctrl.uninstall();

@@ -15,9 +15,176 @@ import { toBubbles, type BubbleOptions } from "./bubbles.ts";
 /** Pause before each bubble on every platform (Telegram and plain HTTP alike). */
 export const BUBBLE_PAUSE_MS = 450;
 
-/** A pause, not a claim that something is being looked up. */
-export const ACK_PHRASES_ZH = ["等我一下", "稍等我一下"] as const;
-export const ACK_PHRASES_EN = ["Give me a sec", "One sec"] as const;
+export const ACK_PHRASES_ZH = ["稍等", "等下", "等会"] as const;
+export const ACK_PHRASES_EN = ["One sec", "Hold on"] as const;
+
+const SILENT_PROGRESS_TOOLS = new Set([
+  "remember_chat_fact",
+  "memory_save",
+  "memory_delete",
+  "scoped_memory_write",
+  "scoped_memory_clear",
+]);
+
+export interface ProgressBubbleOptions {
+  lastPhrase?: string;
+  lastAt?: number;
+  now?: number;
+  minIntervalMs?: number;
+}
+
+function cleanProgressTopic(raw: unknown, maxChars = 14): string {
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof first !== "string") return "";
+  const cleaned = first
+    .replace(/\b(?:site|filetype|inurl|intitle|after|before):[^\s]+/gi, "")
+    .replace(/["'`[\](){}]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  const chars = Array.from(cleaned);
+  if (chars.length <= maxChars) return cleaned;
+  return `${chars.slice(0, maxChars).join("")}…`;
+}
+
+function cleanProgressBasename(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]/);
+  const base = (parts[parts.length - 1] ?? "").trim();
+  if (!base || base.startsWith(".") && base.length <= 2) return "";
+  if (base.length > 24 || /[\s"'`]/.test(base)) return "";
+  return base;
+}
+
+export function describeToolProgressBubble(
+  toolName: string,
+  args: unknown,
+  userText: string,
+  options?: ProgressBubbleOptions,
+): string | null {
+  const normalizedTool = toolName.trim().toLowerCase();
+  if (!normalizedTool || SILENT_PROGRESS_TOOLS.has(normalizedTool)) {
+    return null;
+  }
+
+  const minInterval = options?.minIntervalMs ?? 1800;
+  const now = options?.now ?? Date.now();
+  if (
+    options?.lastAt !== undefined &&
+    minInterval > 0 &&
+    now - options.lastAt < minInterval
+  ) {
+    return null;
+  }
+
+  const cjk = /[\u3400-\u9fff]/.test(userText);
+  const latin = /[A-Za-z]/.test(userText);
+  const useEn = !cjk && latin;
+  const obj =
+    args && typeof args === "object" && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : {};
+
+  let phrase = "";
+
+  if (
+    normalizedTool.includes("web_search") ||
+    normalizedTool.includes("google_search") ||
+    normalizedTool === "search_web" ||
+    normalizedTool === "search"
+  ) {
+    const topic = cleanProgressTopic(obj.query ?? obj.queries ?? obj.q);
+    phrase = useEn
+      ? topic
+        ? `Searching for ${topic}`
+        : "Searching online"
+      : topic
+        ? `我搜一下${topic}`
+        : "我去网上搜一下";
+  } else if (
+    normalizedTool.includes("fetch_acg") ||
+    normalizedTool.includes("moegirl")
+  ) {
+    const topic = cleanProgressTopic(obj.query ?? obj.name ?? obj.title ?? obj.entity, 12);
+    phrase = useEn
+      ? "Checking character lore"
+      : topic
+        ? `翻一下${topic}的资料`
+        : "翻一下相关设定";
+  } else if (normalizedTool.includes("meme")) {
+    phrase = useEn ? "Checking that reference" : "回想一下这个梗";
+  } else if (
+    normalizedTool.includes("fetch") ||
+    normalizedTool.includes("browse")
+  ) {
+    phrase = useEn ? "Opening the page to check details" : "打开页面看一眼细节";
+  } else if (normalizedTool.includes("memory")) {
+    phrase = useEn ? "Recalling our earlier chats" : "回想一下之前聊过的";
+  } else if (
+    normalizedTool === "read" ||
+    normalizedTool === "view_file" ||
+    normalizedTool.endsWith(":view_file") ||
+    normalizedTool.includes("read_file")
+  ) {
+    const file = cleanProgressBasename(
+      obj.path ?? obj.file_path ?? obj.AbsolutePath ?? obj.filePath,
+    );
+    phrase = useEn
+      ? file
+        ? `Reading ${file}`
+        : "Checking the file"
+      : file
+        ? `先看下 ${file}`
+        : "先打开文件看一眼";
+  } else if (
+    normalizedTool.includes("grep") ||
+    normalizedTool.includes("find") ||
+    normalizedTool === "ls" ||
+    normalizedTool.includes("list_dir")
+  ) {
+    phrase = useEn ? "Looking through the directory" : "在目录里找下位置";
+  } else if (
+    normalizedTool === "edit" ||
+    normalizedTool === "write" ||
+    normalizedTool.includes("replace_file") ||
+    normalizedTool.includes("write_to_file")
+  ) {
+    const file = cleanProgressBasename(
+      obj.path ?? obj.file_path ?? obj.TargetFile ?? obj.filePath,
+    );
+    phrase = useEn
+      ? file
+        ? `Updating ${file}`
+        : "Writing the changes"
+      : file
+        ? `改一下 ${file}`
+        : "把改动写进去";
+  } else if (
+    normalizedTool === "bash" ||
+    normalizedTool.includes("execute_bash") ||
+    normalizedTool.includes("run_command")
+  ) {
+    const cmd = String(obj.command ?? obj.CommandLine ?? "").trim().toLowerCase();
+    if (/\b(?:npm\s+test|node\s+--test|cargo\s+test|pytest|vitest|jest)\b/.test(cmd)) {
+      phrase = useEn ? "Running tests to verify" : "跑下测试验证";
+    } else if (/\b(?:tsc|npm\s+run\s+build|cargo\s+check|cargo\s+build)\b/.test(cmd)) {
+      phrase = useEn ? "Running a build check" : "编译验证一下";
+    } else if (/^\s*git\b/.test(cmd)) {
+      phrase = useEn ? "Checking repo status" : "看下仓库状态";
+    } else {
+      phrase = useEn ? "Running a quick check" : "在终端跑一下看看";
+    }
+  } else {
+    phrase = useEn ? "Checking on that" : "我先查一下";
+  }
+
+  if (!phrase || phrase === options?.lastPhrase) {
+    return null;
+  }
+  return phrase;
+}
 
 export interface ChatCapabilities {
   /** Platform can show a live draft / partial message the user sees. */

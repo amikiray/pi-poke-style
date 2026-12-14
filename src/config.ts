@@ -19,6 +19,7 @@ export interface PokeScopeOverride {
   bubbles?: boolean;
   steer?: boolean;
   slowAck?: boolean;
+  progressBubbles?: boolean;
   normalizePunctuation?: boolean;
 }
 
@@ -49,6 +50,7 @@ const DEFAULT_TELEGRAM: TelegramFeatureConfig = {
   bubbles: true,
   steer: true,
   slowAck: true,
+  progressBubbles: false,
   normalizePunctuation: true,
 };
 
@@ -56,6 +58,7 @@ const DEFAULT_ONEBOT: OneBotFeatureConfig = {
   bubbles: true,
   steer: true,
   slowAck: true,
+  progressBubbles: false,
   normalizePunctuation: true,
   groupRequireAt: true,
   allowedUsers: [],
@@ -66,6 +69,7 @@ const DEFAULT_WEB: WebFeatureConfig = {
   bubbles: true,
   steer: true,
   slowAck: true,
+  progressBubbles: false,
   normalizePunctuation: true,
 };
 
@@ -197,6 +201,10 @@ function normalizePlatformFlags(
     bubbles: typeof rawSection?.bubbles === "boolean" ? rawSection.bubbles : fallbackFlag,
     steer: typeof rawSection?.steer === "boolean" ? rawSection.steer : fallbackFlag,
     slowAck: typeof rawSection?.slowAck === "boolean" ? rawSection.slowAck : fallbackFlag,
+    progressBubbles:
+      typeof rawSection?.progressBubbles === "boolean"
+        ? rawSection.progressBubbles
+        : false,
     normalizePunctuation:
       typeof rawSection?.normalizePunctuation === "boolean"
         ? rawSection.normalizePunctuation
@@ -240,6 +248,9 @@ function normalizeScopeOverride(raw: unknown): PokeScopeOverride | null {
   if (typeof obj.bubbles === "boolean") out.bubbles = obj.bubbles;
   if (typeof obj.steer === "boolean") out.steer = obj.steer;
   if (typeof obj.slowAck === "boolean") out.slowAck = obj.slowAck;
+  if (typeof obj.progressBubbles === "boolean") {
+    out.progressBubbles = obj.progressBubbles;
+  }
   if (typeof obj.normalizePunctuation === "boolean") {
     out.normalizePunctuation = obj.normalizePunctuation;
   }
@@ -390,6 +401,11 @@ export function resolveEffectivePokeConfig(
         onebot.slowAck = ov.slowAck;
         web.slowAck = ov.slowAck;
       }
+      if (ov.progressBubbles !== undefined) {
+        telegram.progressBubbles = ov.progressBubbles;
+        onebot.progressBubbles = ov.progressBubbles;
+        web.progressBubbles = ov.progressBubbles;
+      }
       if (ov.normalizePunctuation !== undefined) {
         telegram.normalizePunctuation = ov.normalizePunctuation;
         onebot.normalizePunctuation = ov.normalizePunctuation;
@@ -412,7 +428,13 @@ export function resolveEffectivePokeConfig(
 }
 
 function anyFeatureOn(cfg: PlatformFeatureConfig): boolean {
-  return cfg.bubbles || cfg.steer || cfg.slowAck || cfg.normalizePunctuation;
+  return (
+    cfg.bubbles ||
+    cfg.steer ||
+    cfg.slowAck ||
+    cfg.progressBubbles ||
+    cfg.normalizePunctuation
+  );
 }
 
 export function canPlatformBeActiveInAnyScope(
@@ -437,6 +459,7 @@ export function canPlatformBeActiveInAnyScope(
       bubbles: ov.bubbles ?? baseFeatures.bubbles,
       steer: ov.steer ?? baseFeatures.steer,
       slowAck: ov.slowAck ?? baseFeatures.slowAck,
+      progressBubbles: ov.progressBubbles ?? baseFeatures.progressBubbles,
       normalizePunctuation: ov.normalizePunctuation ?? baseFeatures.normalizePunctuation,
     };
     if (anyFeatureOn(merged)) return true;
@@ -660,6 +683,7 @@ export async function saveConfigUnlocked(
       bubbles: normalized.onebot.bubbles,
       steer: normalized.onebot.steer,
       slowAck: normalized.onebot.slowAck,
+      progressBubbles: normalized.onebot.progressBubbles,
       normalizePunctuation: normalized.onebot.normalizePunctuation,
       groupRequireAt: normalized.onebot.groupRequireAt,
       allowedUsers: [...normalized.onebot.allowedUsers],

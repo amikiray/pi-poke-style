@@ -20,6 +20,7 @@ import {
   type PokeScopeOverride,
 } from "./config.ts";
 import { enrichPersonaWithConfigModel } from "./control.ts";
+import { describeToolProgressBubble } from "./delivery-core.ts";
 import { terminalBubbleTransform } from "./display.ts";
 import { lintReply, type LintIssue } from "./lint.ts";
 import {
@@ -98,6 +99,7 @@ const DISABLED_PLATFORM_FLAGS: PlatformFeatureConfig = {
   bubbles: false,
   steer: false,
   slowAck: false,
+  progressBubbles: false,
   normalizePunctuation: false,
 };
 
@@ -170,7 +172,13 @@ function setStatus(ctx: ExtensionContext | undefined, text: string): void {
 }
 
 function anyPlatformFeatureEnabled(cfg: PlatformFeatureConfig): boolean {
-  return cfg.bubbles || cfg.steer || cfg.slowAck || cfg.normalizePunctuation;
+  return (
+    cfg.bubbles ||
+    cfg.steer ||
+    cfg.slowAck ||
+    cfg.progressBubbles ||
+    cfg.normalizePunctuation
+  );
 }
 
 function formatActiveStatus(
@@ -267,6 +275,13 @@ function parseBoolToken(raw: string): boolean | undefined {
   return undefined;
 }
 
+function parseProgressModeToken(raw: string): boolean | undefined {
+  const lower = raw.toLowerCase();
+  if (lower === "bubbles") return true;
+  if (lower === "ack" || lower === "quiet") return false;
+  return parseBoolToken(raw);
+}
+
 function parsePokeScopeAssignments(
   tokens: string[],
   agentDir?: string,
@@ -305,31 +320,39 @@ function parsePokeScopeAssignments(
       key === "steer" ||
       key === "ack" ||
       key === "slowack" ||
+      key === "progress" ||
+      key === "progressbubbles" ||
       key === "punct" ||
       key === "normalizepunctuation"
     ) {
-      if (val.toLowerCase() === "clear" || val.toLowerCase() === "inherit") {
-        const mapped =
-          key === "ack" || key === "slowack"
-            ? "slowAck"
+      const mapped =
+        key === "ack" || key === "slowack"
+          ? "slowAck"
+          : key === "progress" || key === "progressbubbles"
+            ? "progressBubbles"
             : key === "punct" || key === "normalizepunctuation"
               ? "normalizePunctuation"
               : key;
+      if (val.toLowerCase() === "clear" || val.toLowerCase() === "inherit") {
         out[mapped] = undefined;
       } else {
-        const b = parseBoolToken(val);
-        if (b === undefined) return { error: `Expected on|off for "${key}", got "${val}".` };
-        const mapped =
-          key === "ack" || key === "slowack"
-            ? "slowAck"
-            : key === "punct" || key === "normalizepunctuation"
-              ? "normalizePunctuation"
-              : key;
+        const b =
+          mapped === "progressBubbles"
+            ? parseProgressModeToken(val)
+            : parseBoolToken(val);
+        if (b === undefined) {
+          return {
+            error:
+              mapped === "progressBubbles"
+                ? `Expected on|off|bubbles|ack for "${key}", got "${val}".`
+                : `Expected on|off for "${key}", got "${val}".`,
+          };
+        }
         out[mapped] = b;
       }
     } else {
       return {
-        error: `Unknown scope field "${key}". Supported: persona, model, enabled, bubbles, steer, ack, punct.`,
+        error: `Unknown scope field "${key}". Supported: persona, model, enabled, bubbles, steer, ack, progress, punct.`,
       };
     }
   }
@@ -414,6 +437,10 @@ export default function pokeStyleExtension(
   let lastTurnPlatform: ChatPlatformId | undefined;
   let activeBusyPlatform: ChatPlatformId | undefined;
   let activeTurnConfig: EffectivePokeConfig | undefined;
+  let currentStepText = "";
+  let stepHadModelText = false;
+  let lastProgressPhrase = "";
+  let lastProgressAt = 0;
   let pendingRuntimeRefresh = false;
   let sessionTimeZone: string | undefined;
   let unregisterTgUpdateHandler: (() => void) | undefined;
@@ -1091,7 +1118,7 @@ export default function pokeStyleExtension(
 
   pi.registerCommand("poke", {
     description:
-      "Poke-style tone, persona & model routing: /poke on|off|status|bubbles|tui|telegram|onebot|web|persona [list|<name>|none] [--scope <k>]|model [list|<spec>|clear] [--scope <k>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
+      "Poke-style tone, persona & model routing: /poke on|off|status|progress [ack|bubbles|on|off]|bubbles|tui|telegram|onebot|web|persona [list|<name>|none] [--scope <k>]|model [list|<spec>|clear] [--scope <k>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
     handler: async (args, ctx) => {
       lastCtx = ctx;
       refreshConfigFromDisk();
@@ -1135,16 +1162,17 @@ export default function pokeStyleExtension(
           extMem && "personaItems" in mem && Array.isArray(mem.personaItems) && mem.personaRelPath
             ? `, persona=${mem.personaItems.length}`
             : "";
+        const wb = config.web;
         ctx.ui.notify(
           `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; model: ${modelLabel}; scopes: ${scopeCount}; last scope: ${lastConvKey}; tui bubbles: ${
             config.terminalBubbles ? "on" : "off"
           }; memory: user=${mem.userItems.length}, notes=${mem.memoryItems.length}${personaMemSuffix}; telegram (bubbles=${tg.bubbles ? "on" : "off"}, steer=${tg.steer ? "on" : "off"}, ack=${
             tg.slowAck ? "on" : "off"
-          }, punct=${tg.normalizePunctuation ? "on" : "off"}); onebot (bubbles=${
+          }, progress=${tg.progressBubbles ? "bubbles" : "ack"}, punct=${tg.normalizePunctuation ? "on" : "off"}); onebot (bubbles=${
             ob.bubbles ? "on" : "off"
-          }, steer=${ob.steer ? "on" : "off"}, ack=${ob.slowAck ? "on" : "off"}, punct=${
+          }, steer=${ob.steer ? "on" : "off"}, ack=${ob.slowAck ? "on" : "off"}, progress=${ob.progressBubbles ? "bubbles" : "ack"}, punct=${
             ob.normalizePunctuation ? "on" : "off"
-          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); pending lint issues: ${pendingLint}${errSuffix}`,
+          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); web (bubbles=${wb.bubbles ? "on" : "off"}, steer=${wb.steer ? "on" : "off"}, ack=${wb.slowAck ? "on" : "off"}, progress=${wb.progressBubbles ? "bubbles" : "ack"}, punct=${wb.normalizePunctuation ? "on" : "off"}); pending lint issues: ${pendingLint}${errSuffix}`,
           "info",
         );
         return;
@@ -1199,6 +1227,50 @@ export default function pokeStyleExtension(
         }
       }
 
+      if (cmd === "progress") {
+        const { value: scopeOpt, rest: modeArg } = extractFlagOption(rest, [
+          "--scope",
+          "-s",
+        ]);
+        const parsed = modeArg ? parseProgressModeToken(modeArg) : !config.telegram.progressBubbles;
+        if (parsed !== undefined) {
+          const isAckExplicit = modeArg.toLowerCase() === "ack";
+          if (scopeOpt && scopeOpt.toLowerCase() !== "global") {
+            await moduleEntry.patchConfig(
+              {
+                progressBubbles: parsed,
+                ...(isAckExplicit ? { slowAck: true } : {}),
+              },
+              { scope: scopeOpt },
+            );
+            ctx.ui.notify(
+              `scope "${scopeOpt}" progress mode: ${parsed ? "bubbles (live narration)" : "ack (quiet pause)"}`,
+              "info",
+            );
+          } else {
+            await moduleEntry.patchConfig({
+              telegram: {
+                progressBubbles: parsed,
+                ...(isAckExplicit ? { slowAck: true } : {}),
+              },
+              onebot: {
+                progressBubbles: parsed,
+                ...(isAckExplicit ? { slowAck: true } : {}),
+              },
+              web: {
+                progressBubbles: parsed,
+                ...(isAckExplicit ? { slowAck: true } : {}),
+              },
+            });
+            ctx.ui.notify(
+              `progress mode: ${parsed ? "bubbles (live narration)" : "ack (quiet pause)"}`,
+              "info",
+            );
+          }
+          return;
+        }
+      }
+
       if (cmd === "telegram") {
         const subParts = rest ? rest.toLowerCase().split(/\s+/) : [];
         const feature = subParts[0] ?? "";
@@ -1215,6 +1287,7 @@ export default function pokeStyleExtension(
               bubbles: on,
               steer: on,
               slowAck: on,
+              ...(on ? {} : { progressBubbles: false }),
               normalizePunctuation: on,
             },
           });
@@ -1225,14 +1298,22 @@ export default function pokeStyleExtension(
           bubbles: "bubbles",
           steer: "steer",
           ack: "slowAck",
+          progress: "progressBubbles",
           punct: "normalizePunctuation",
         };
         const targetKey = keyMap[feature];
-        if (targetKey && (!val || val === "on" || val === "off")) {
-          const on = val ? val === "on" : !config.telegram[targetKey];
-          if (targetKey === "bubbles" && !on) telegramCtrl.disarm();
-          await moduleEntry.patchConfig({ telegram: { [targetKey]: on } });
-          ctx.ui.notify(`telegram.${feature} ${on ? "on" : "off"}`, "info");
+        const parsedVal =
+          targetKey === "progressBubbles"
+            ? val
+              ? parseProgressModeToken(val)
+              : !config.telegram.progressBubbles
+            : !val
+              ? !config.telegram[targetKey!]
+              : parseBoolToken(val);
+        if (targetKey && parsedVal !== undefined) {
+          if (targetKey === "bubbles" && !parsedVal) telegramCtrl.disarm();
+          await moduleEntry.patchConfig({ telegram: { [targetKey]: parsedVal } });
+          ctx.ui.notify(`telegram.${feature} ${parsedVal ? "on" : "off"}`, "info");
           return;
         }
       }
@@ -1248,6 +1329,7 @@ export default function pokeStyleExtension(
               bubbles: on,
               steer: on,
               slowAck: on,
+              ...(on ? {} : { progressBubbles: false }),
               normalizePunctuation: on,
             },
           });
@@ -1258,13 +1340,21 @@ export default function pokeStyleExtension(
           bubbles: "bubbles",
           steer: "steer",
           ack: "slowAck",
+          progress: "progressBubbles",
           punct: "normalizePunctuation",
         };
         const targetKey = keyMap[feature];
-        if (targetKey && (!val || val === "on" || val === "off")) {
-          const on = val ? val === "on" : !config.web[targetKey];
-          await moduleEntry.patchConfig({ web: { [targetKey]: on } });
-          ctx.ui.notify(`web.${feature} ${on ? "on" : "off"}`, "info");
+        const parsedVal =
+          targetKey === "progressBubbles"
+            ? val
+              ? parseProgressModeToken(val)
+              : !config.web.progressBubbles
+            : !val
+              ? !config.web[targetKey!]
+              : parseBoolToken(val);
+        if (targetKey && parsedVal !== undefined) {
+          await moduleEntry.patchConfig({ web: { [targetKey]: parsedVal } });
+          ctx.ui.notify(`web.${feature} ${parsedVal ? "on" : "off"}`, "info");
           return;
         }
       }
@@ -1287,6 +1377,7 @@ export default function pokeStyleExtension(
               bubbles: on,
               steer: on,
               slowAck: on,
+              ...(on ? {} : { progressBubbles: false }),
               normalizePunctuation: on,
             },
           });
@@ -1316,21 +1407,29 @@ export default function pokeStyleExtension(
           string,
           keyof Pick<
             OneBotFeatureConfig,
-            "bubbles" | "steer" | "slowAck" | "normalizePunctuation" | "groupRequireAt"
+            "bubbles" | "steer" | "slowAck" | "progressBubbles" | "normalizePunctuation" | "groupRequireAt"
           >
         > = {
           bubbles: "bubbles",
           steer: "steer",
           ack: "slowAck",
+          progress: "progressBubbles",
           punct: "normalizePunctuation",
           at: "groupRequireAt",
         };
         const targetKey = keyMap[feature];
-        if (targetKey && (!val || val === "on" || val === "off")) {
-          const on = val ? val === "on" : !config.onebot[targetKey];
-          if (targetKey === "bubbles" && !on) onebotCtrl.disarm();
-          await moduleEntry.patchConfig({ onebot: { [targetKey]: on } });
-          ctx.ui.notify(`onebot.${feature} ${on ? "on" : "off"}`, "info");
+        const parsedVal =
+          targetKey === "progressBubbles"
+            ? val
+              ? parseProgressModeToken(val)
+              : !config.onebot.progressBubbles
+            : !val
+              ? !config.onebot[targetKey!]
+              : parseBoolToken(val);
+        if (targetKey && parsedVal !== undefined) {
+          if (targetKey === "bubbles" && !parsedVal) onebotCtrl.disarm();
+          await moduleEntry.patchConfig({ onebot: { [targetKey]: parsedVal } });
+          ctx.ui.notify(`onebot.${feature} ${parsedVal ? "on" : "off"}`, "info");
           return;
         }
       }
@@ -1797,6 +1896,10 @@ export default function pokeStyleExtension(
     const turnConfig = await applyTurnModelForPrompt(prompt, ctx);
     lastConvKey = turnConfig.scopeKey;
     activeTurnConfig = turnConfig;
+    currentStepText = "";
+    stepHadModelText = false;
+    lastProgressPhrase = "";
+    lastProgressAt = 0;
     disarmAll();
 
     const options = event.systemPromptOptions;
@@ -1847,12 +1950,18 @@ export default function pokeStyleExtension(
     });
     sessionTimeZone = timeCtx.timeZone;
 
+    const envelopePlatform: EnvelopePlatformId | null =
+      lastTurnPlatform ?? (isWebPrompt(prompt) ? "web" : null);
     const deliveryPlatform: EnvelopePlatformId | null =
       lastTurnPlatform && turnConfig[lastTurnPlatform].bubbles
         ? lastTurnPlatform
         : isWebPrompt(prompt) && turnConfig.web.bubbles
           ? "web"
           : null;
+    const turnProgressBubbles =
+      envelopePlatform !== null
+        ? turnConfig[envelopePlatform].progressBubbles
+        : undefined;
 
     const hasExternalMemory = Boolean(getExternalMemoryProvider(resolvedAgentDir()));
     const section = buildStyleSection({
@@ -1863,6 +1972,7 @@ export default function pokeStyleExtension(
       recentReplies: convState.recentReplies,
       recentUserTexts: convState.recentUserTexts,
       platform: deliveryPlatform,
+      progressBubbles: turnProgressBubbles,
       localTime: timeCtx.bucketLine,
       includeMemory: !hasExternalMemory,
       includeUserMemory: !lastTurnGroupId,
@@ -1887,16 +1997,89 @@ export default function pokeStyleExtension(
     }
   });
 
-  pi.on("tool_execution_start", async () => {
+  pi.on("message_start", async (event) => {
+    const msg = (event as { message?: { role?: string } } | undefined)?.message;
+    if (!msg?.role || msg.role === "assistant") {
+      currentStepText = "";
+      stepHadModelText = false;
+    }
+  });
+
+  pi.on("message_update", async (event) => {
+    const snap = currentTurnOrGlobalConfig();
+    if (!snap.enabled) return;
+    const sub = (
+      event as {
+        assistantMessageEvent?: {
+          type?: unknown;
+          delta?: unknown;
+          content?: unknown;
+        };
+      }
+    )?.assistantMessageEvent;
+    if (!sub) return;
+    const subType = String(sub.type ?? "");
+    if (subType === "text_delta" && typeof sub.delta === "string") {
+      currentStepText += sub.delta;
+      return;
+    }
+    if (subType === "text_end" && typeof sub.content === "string" && sub.content) {
+      currentStepText = sub.content;
+      return;
+    }
+    if (subType === "toolcall_start") {
+      const trimmed = currentStepText.trim();
+      if (!trimmed || !lastTurnPlatform) return;
+      const pFlags = snap[lastTurnPlatform];
+      const ctrl = controllers[lastTurnPlatform];
+      if (pFlags.progressBubbles) {
+        stepHadModelText = true;
+        lastProgressPhrase = cleanSanitizedOutboundText(trimmed).trim();
+        lastProgressAt = Date.now();
+        if (pFlags.bubbles && ctrl.installed) {
+          ctrl.arm(currentStepText);
+        }
+      } else {
+        ctrl.suppressIntermediate(currentStepText);
+      }
+    }
+  });
+
+  pi.on("tool_execution_start", async (event) => {
     const snap = currentTurnOrGlobalConfig();
     if (!snap.enabled || !lastTurnPlatform) return;
-    if (!snap[lastTurnPlatform].slowAck) return;
+    const pFlags = snap[lastTurnPlatform];
+    if (pFlags.progressBubbles) {
+      if (!stepHadModelText) {
+        const ev = (event ?? {}) as { toolName?: unknown; args?: unknown };
+        const now = Date.now();
+        const phrase = describeToolProgressBubble(
+          String(ev.toolName ?? ""),
+          ev.args,
+          lastUserFeatures?.text ?? "",
+          {
+            lastPhrase: lastProgressPhrase,
+            lastAt: lastProgressAt || undefined,
+            now,
+          },
+        );
+        if (phrase) {
+          lastProgressPhrase = phrase;
+          lastProgressAt = now;
+          controllers[lastTurnPlatform].sendProgressBubble(phrase);
+        }
+      }
+      return;
+    }
+    if (!pFlags.slowAck) return;
     controllers[lastTurnPlatform].noteToolStart();
   });
 
   pi.on("agent_end", async () => {
     activeBusyPlatform = undefined;
     activeTurnConfig = undefined;
+    currentStepText = "";
+    stepHadModelText = false;
     if (pendingRuntimeRefresh) {
       pendingRuntimeRefresh = false;
       refreshRuntime();
@@ -1926,6 +2109,23 @@ export default function pokeStyleExtension(
 
     const rawText = assistantText(message);
     if (!rawText.trim()) return;
+
+    if (message.stopReason === "toolUse") {
+      if (lastTurnPlatform) {
+        const pFlags = snap[lastTurnPlatform];
+        const ctrl = controllers[lastTurnPlatform];
+        if (pFlags.progressBubbles) {
+          stepHadModelText = true;
+          if (pFlags.bubbles && ctrl.installed) {
+            ctrl.arm(rawText);
+          }
+        } else {
+          ctrl.suppressIntermediate(rawText);
+        }
+      }
+      return undefined;
+    }
+
     const visibleText = cleanSanitizedOutboundText(rawText).trim();
 
     const convState = getConversationState(convStates, lastConvKey);

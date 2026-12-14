@@ -245,6 +245,7 @@ export function createOneBotBubbleController(options?: {
     bubbles: true,
     steer: true,
     slowAck: true,
+    progressBubbles: false,
     normalizePunctuation: true,
     groupRequireAt: true,
     allowedUsers: [],
@@ -253,12 +254,29 @@ export function createOneBotBubbleController(options?: {
   };
 
   let armed: ArmedOneBotState | undefined;
+  const suppressedIntermediates: Array<{ exact: string; plain: string }> = [];
   let internalSeq = 0;
   let syntheticMsgSeq = 900_000_000;
   const sockets = new Set<SocketSession>();
   const selfIdsByOrigin = new Map<string, string>();
   const httpBasesByOrigin = new Map<string, { baseUrl: string; authHeader?: string }>();
   const steeredAt = new Map<string, number>();
+
+  const consumeSuppressedIntermediate = (bodyText: string): boolean => {
+    if (suppressedIntermediates.length === 0) return false;
+    const cand = norm(bodyText);
+    if (!cand) return false;
+    const candPlain = norm(richMarkdownToPlainText(bodyText));
+    const idx = suppressedIntermediates.findIndex(
+      (it) =>
+        it.exact === cand ||
+        it.exact === candPlain ||
+        (Boolean(it.plain) && (it.plain === cand || it.plain === candPlain)),
+    );
+    if (idx < 0) return false;
+    suppressedIntermediates.splice(idx, 1);
+    return true;
+  };
 
   let currentFetchPassthrough: FetchFn =
     options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
@@ -650,6 +668,15 @@ export function createOneBotBubbleController(options?: {
         const convKey = conversationKey(route);
         ackTracker.latchOutbound(session.originKey, route);
 
+        if (parsed.splittable && consumeSuppressedIntermediate(parsed.bodyText)) {
+          if (frame.echo !== undefined && !session.closed) {
+            session.bridge.dispatchInbound(
+              JSON.stringify(oneBotOkResponse({ message_id: nextSyntheticMsgId() }, frame.echo)),
+            );
+          }
+          return "consume";
+        }
+
         if (parsed.bodyText.trim().length > 0 || !parsed.splittable) {
           ackTracker.noteVisible(convKey);
         }
@@ -769,16 +796,21 @@ export function createOneBotBubbleController(options?: {
 
     const convKey = conversationKey(route);
     ackTracker.latchOutbound(wsOrigin, route);
-    if (parsed.bodyText.trim().length > 0 || !parsed.splittable) {
-      ackTracker.noteVisible(convKey);
-      if (ackTracker.hasInFlightAck) await ackTracker.awaitSettled();
-    }
 
     const jsonOk = (data: unknown): Response =>
       new Response(JSON.stringify(oneBotOkResponse(data)), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
+
+    if (parsed.splittable && consumeSuppressedIntermediate(parsed.bodyText)) {
+      return jsonOk({ message_id: nextSyntheticMsgId() });
+    }
+
+    if (parsed.bodyText.trim().length > 0 || !parsed.splittable) {
+      ackTracker.noteVisible(convKey);
+      if (ackTracker.hasInFlightAck) await ackTracker.awaitSettled();
+    }
 
     if (
       features.bubbles &&
@@ -878,6 +910,19 @@ export function createOneBotBubbleController(options?: {
       armed = undefined;
     },
 
+    suppressIntermediate(rawText: string) {
+      const exact = norm(rawText);
+      if (!exact) return;
+      const plain = norm(richMarkdownToPlainText(rawText));
+      if (!suppressedIntermediates.some((it) => it.exact === exact)) {
+        suppressedIntermediates.push({ exact, plain });
+      }
+    },
+
+    sendProgressBubble(text: string) {
+      ackTracker.sendProgressBubble(text);
+    },
+
     configure(next: Partial<OneBotFeatureConfig>) {
       features = {
         ...features,
@@ -899,6 +944,7 @@ export function createOneBotBubbleController(options?: {
       wsProxy.uninstall();
       ackTracker.reset();
       steeredAt.clear();
+      suppressedIntermediates.length = 0;
       onMidTurnMessage = undefined;
       armed = undefined;
       for (const s of sockets) {
@@ -932,10 +978,12 @@ export function createOneBotBubbleController(options?: {
     },
 
     beginTurn(promptHint?: string) {
+      suppressedIntermediates.length = 0;
       ackTracker.beginTurn(promptHint);
     },
 
     beginOtherTurn() {
+      suppressedIntermediates.length = 0;
       ackTracker.beginOtherTurn();
     },
 
@@ -944,6 +992,7 @@ export function createOneBotBubbleController(options?: {
     },
 
     endTurn() {
+      suppressedIntermediates.length = 0;
       ackTracker.endTurn();
     },
 

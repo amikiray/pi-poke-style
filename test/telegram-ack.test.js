@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTelegramBubbleFetch } from "../src/telegram-bubbles-fetch.ts";
 
-const ACK_ZH = ["等我一下", "稍等我一下"];
-const ACK_EN = ["Give me a sec", "One sec"];
+const ACK_ZH = ["稍等", "等下", "等会"];
+const ACK_EN = ["One sec", "Hold on"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function recorder() {
@@ -302,6 +302,128 @@ describe("slow-turn acknowledgement through the extension hooks", () => {
     await turn("[telegram] 第三次");
     assert.equal(acks(r.calls).length, 2, "telegram ack off disables slow ack");
 
+    await emit("session_shutdown");
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  it("toggles between hiding intermediate process (ack only) and live progress narration bubbles", async () => {
+    const agentDir = mkdtempSync(join(tmpdir(), "poke-progress-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const r = recorder();
+    globalThis.fetch = r.fetchImpl;
+    ext = (await import("../src/index.ts")).default;
+    handlers.clear();
+    const pi = {
+      on(ev, h) {
+        if (!handlers.has(ev)) handlers.set(ev, []);
+        handlers.get(ev).push(h);
+      },
+      registerCommand(name, o) {
+        handlers.set(`cmd:${name}`, [o.handler]);
+      },
+      registerMarkdownTransformer() {},
+    };
+    const ctx = { ui: { notify() {}, setStatus() {} } };
+    const emit = async (ev, e = {}) => {
+      for (const h of handlers.get(ev) || []) await h(e, ctx);
+    };
+    const runPoke = async (argStr) => {
+      for (const h of handlers.get("cmd:poke") || []) await h(argStr, ctx);
+    };
+
+    await ext(pi, { ackDelayMs: 40 });
+    await emit("session_start");
+
+    r.queueUpdate(userUpdate("帮我查一下最近的报错日志", 7, 1));
+    await tg("getUpdates", { offset: 1 });
+    const quietEv = {
+      prompt: "[telegram] 帮我查一下最近的报错日志",
+      systemPrompt: "x",
+      systemPromptOptions: { sections: {} },
+    };
+    await emit("before_agent_start", quietEv);
+    assert.match(quietEv.systemPromptOptions.sections.poke_style, /Quiet work mode:/);
+    await emit("agent_start");
+    await emit("message_start", { message: { role: "assistant" } });
+    await emit("message_update", {
+      assistantMessageEvent: { type: "text_delta", delta: "我先帮你去翻一下日志文件" },
+    });
+    await emit("message_update", {
+      assistantMessageEvent: { type: "toolcall_start" },
+    });
+    await tg("sendRichMessageDraft", {
+      chat_id: 7,
+      draft_id: 1,
+      rich_message: { markdown: "我先帮你去翻" },
+    });
+    await tg("sendRichMessage", {
+      chat_id: 7,
+      rich_message: { markdown: "我先帮你去翻一下日志文件" },
+    });
+    await emit("message_end", {
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "text", text: "我先帮你去翻一下日志文件" }],
+      },
+    });
+    await emit("tool_execution_start", {
+      toolName: "read",
+      toolCallId: "tc1",
+      args: { path: "/tmp/app.log" },
+    });
+    await sleep(75);
+
+    const quietSent = sent(r.calls);
+    assert.equal(quietSent.includes("我先帮你去翻一下日志文件"), false);
+    assert.equal(quietSent.length, 1);
+    assert.ok(ACK_ZH.includes(quietSent[0]));
+
+    await emit("message_start", { message: { role: "assistant" } });
+    await emit("message_end", {
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: "看完了，端口正常" }],
+      },
+    });
+    await tg("sendMessage", { chat_id: 7, text: "看完了，端口正常" });
+    await emit("agent_end", { messages: [] });
+    await emit("agent_settled", { aborted: false });
+    assert.deepEqual(sent(r.calls).slice(1), ["看完了，端口正常"]);
+
+    r.calls.length = 0;
+    await runPoke("progress bubbles");
+
+    r.queueUpdate(userUpdate("搜一下终末地最新动态", 7, 2));
+    await tg("getUpdates", { offset: 2 });
+    const liveEv = {
+      prompt: "[telegram] 搜一下终末地最新动态",
+      systemPrompt: "x",
+      systemPromptOptions: { sections: {} },
+    };
+    await emit("before_agent_start", liveEv);
+    assert.match(liveEv.systemPromptOptions.sections.poke_style, /Live progress bubbles:/);
+    await emit("agent_start");
+    await emit("message_start", { message: { role: "assistant" } });
+    await emit("tool_execution_start", {
+      toolName: "web_search",
+      toolCallId: "tc2",
+      args: { query: "终末地 最新动态" },
+    });
+    await emit("tool_execution_start", {
+      toolName: "remember_chat_fact",
+      toolCallId: "tc3",
+      args: { fact: "关注终末地" },
+    });
+    await sleep(70);
+
+    const liveSent = sent(r.calls);
+    assert.deepEqual(liveSent, ["我搜一下终末地 最新动态"]);
+    assert.equal(acks(r.calls).length, 0);
+
+    await emit("agent_end", { messages: [] });
+    await emit("agent_settled", { aborted: false });
     await emit("session_shutdown");
     rmSync(agentDir, { recursive: true, force: true });
   });

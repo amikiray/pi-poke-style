@@ -43,13 +43,15 @@ function parsePokeScopeField(rawKey, rawVal) {
     steer: "steer",
     ack: "slowAck",
     slowack: "slowAck",
+    progress: "progressBubbles",
+    progressbubbles: "progressBubbles",
     punct: "normalizePunctuation",
     normalizepunctuation: "normalizePunctuation",
   };
   const field = fieldMap[keyLower];
   if (!field) {
     throw new Error(
-      `Unknown poke scope field "${rawKey}". Supported: persona, model, enabled, bubbles, steer, ack, punct.`,
+      `Unknown poke scope field "${rawKey}". Supported: persona, model, enabled, bubbles, steer, ack, progress, punct.`,
     );
   }
 
@@ -74,6 +76,11 @@ function parsePokeScopeField(rawKey, rawVal) {
       return { field, value: null };
     }
     return { field, value: val };
+  }
+
+  if (field === "progressBubbles") {
+    if (valLower === "bubbles") return { field, value: true };
+    if (valLower === "ack" || valLower === "quiet") return { field, value: false };
   }
 
   if (valLower === "true" || valLower === "on" || valLower === "1") {

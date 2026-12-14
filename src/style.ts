@@ -179,7 +179,20 @@ export function formatLocalTimeContext(opts: {
   };
 }
 
-function platformDeliveryNotes(platform: EnvelopePlatformId): string {
+function workProgressNotes(progressBubbles: boolean): string {
+  if (progressBubbles) {
+    return "- Live progress bubbles: Whenever a turn involves lookups, file checks, commands, or multi-step work, text brief, natural, in-character spoken updates before/between steps to narrate your live progress as message bubbles (e.g. '先翻下日志', '看到报错位置了，再去核对下端口配置') — 1 short casual line (~4–18 Chinese chars) per distinct step, staying completely in character without ever naming internal tools, parameters, or technical mechanics. Skip progress bubbles on instant chat replies that need no tools.";
+  }
+  return "- Quiet work mode: Keep your thinking and intermediate lookup steps hidden — do NOT emit pre-tool commentary or step-by-step progress narration before or between tool calls; run lookups silently and speak only once you have the actual reply.";
+}
+
+function platformDeliveryNotes(
+  platform: EnvelopePlatformId,
+  progressBubbles?: boolean,
+): string {
+  const progressLine =
+    progressBubbles !== undefined ? [workProgressNotes(progressBubbles)] : [];
+
   if (platform === "telegram") {
     return [
       "",
@@ -188,6 +201,7 @@ function platformDeliveryNotes(platform: EnvelopePlatformId): string {
       "- Headless lookup rule: never load `browser-skill` / `bsk` during Telegram turns (no desktop browser is attached unless the user explicitly asks to control their desktop browser). For live web or local-place lookups, call `web_search` / `fetch_content` / `fetch_acg_live` directly in 1–2 quick calls instead of multi-step `bash` scraper loops.",
       "- Default to 1 crisp single-sentence bubble (~5–22 Chinese chars) when one understated line lands cleanly; use a blank line to split into 2 short bubbles only when there is a genuinely distinct second thought.",
       "- Keep fenced code blocks and tight lists in one block (no blank line inside them that would split the fence).",
+      ...progressLine,
     ].join("\n");
   }
 
@@ -199,6 +213,7 @@ function platformDeliveryNotes(platform: EnvelopePlatformId): string {
       "- Headless lookup rule: never load `browser-skill` / `bsk` during Web chat turns unless the user explicitly asks to drive their local desktop browser; prefer `web_search` / `fetch_content` / `fetch_acg_live` in 1–2 quick calls.",
       "- Default to 1 crisp single-sentence bubble (~5–22 Chinese chars) when one understated line lands cleanly; use a blank line to split into 2 short bubbles only when there is a genuinely distinct second thought.",
       "- Keep fenced code blocks and tight lists in one block (no blank line inside them that would split the fence).",
+      ...progressLine,
     ].join("\n");
   }
 
@@ -209,6 +224,7 @@ function platformDeliveryNotes(platform: EnvelopePlatformId): string {
     "- Headless lookup rule: never load `browser-skill` / `bsk` during OneBot turns; use `web_search` / `fetch_content` / `fetch_acg_live` directly in 1–2 quick calls instead of multi-step `bash` scraper loops.",
     "- Default to 1 crisp single-sentence bubble (~5–22 Chinese chars) when one understated line lands cleanly; use a blank line to split into 2 short bubbles only when there is a genuinely distinct second thought.",
     "- Keep fenced code blocks and tight lists in one block, and avoid raw Markdown headings or bold asterisks in casual chat since OneBot clients display them literally.",
+    ...progressLine,
   ].join("\n");
 }
 
@@ -220,6 +236,7 @@ export function buildStyleSection(opts: {
   recentReplies?: string[];
   recentUserTexts?: string[];
   platform?: EnvelopePlatformId | null;
+  progressBubbles?: boolean;
   telegram?: boolean;
   localTime?: string;
   includeMemory?: boolean;
@@ -290,7 +307,9 @@ export function buildStyleSection(opts: {
     opts.platform !== undefined ? opts.platform : opts.telegram ? "telegram" : null;
 
   if (effectivePlatform) {
-    parts.push(platformDeliveryNotes(effectivePlatform));
+    parts.push(platformDeliveryNotes(effectivePlatform, opts.progressBubbles));
+  } else if (opts.progressBubbles !== undefined) {
+    parts.push("\n" + workProgressNotes(opts.progressBubbles));
   }
 
   return parts.join("\n").trim();
