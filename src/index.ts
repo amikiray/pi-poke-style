@@ -1616,8 +1616,12 @@ export default function pokeStyleExtension(
           const info = extMem
             ? extMem.inspectMemory({ prompt: lastRawPrompt })
             : inspectWorkspaceMemory(extOptions?.agentDir);
+          const personaNote =
+            extMem && "activePersonaId" in info
+              ? `, persona=${info.activePersonaId ?? "none"}`
+              : "";
           const header = extMem
-            ? `Scoped AMR memory (${info.dir}, scope=${info.scopeKey ?? lastConvKey}, episodes=${info.episodeCount ?? 0}):`
+            ? `Scoped AMR memory (${info.dir}, scope=${info.scopeKey ?? lastConvKey}${personaNote}, episodes=${info.episodeCount ?? 0}):`
             : `Workspace memory (${info.dir}):`;
           const lines = [header];
           lines.push(
@@ -1630,11 +1634,37 @@ export default function pokeStyleExtension(
               ? `MEMORY.md (${info.memoryItems.length}):\n${info.memoryItems.map((i) => `- ${i}`).join("\n")}`
               : "MEMORY.md: (empty)",
           );
+          if (extMem && info.personaRelPath) {
+            const pItems = info.personaItems ?? [];
+            lines.push(
+              pItems.length > 0
+                ? `${info.personaRelPath} (${pItems.length}):\n${pItems.map((i) => `- ${i}`).join("\n")}`
+                : `${info.personaRelPath}: (empty)`,
+            );
+          }
           ctx.ui.notify(lines.join("\n"), "info");
           return;
         }
 
-        if ((sub === "user" || sub === "add") && subRest) {
+        if ((sub === "user" || sub === "add" || sub === "persona") && subRest) {
+          if (sub === "persona") {
+            if (!extMem) {
+              ctx.ui.notify(
+                "persona-scoped memory slices require pi-scoped-memory",
+                "warning",
+              );
+              return;
+            }
+            const res = await extMem.rememberFact({
+              target: "persona",
+              action: "save",
+              fact: subRest,
+              prompt: lastRawPrompt,
+              refreshSnapshot: true,
+            });
+            ctx.ui.notify(res.message, res.ok ? "info" : "warning");
+            return;
+          }
           const target: MemoryTarget = sub === "user" ? "user" : "memory";
           if (extMem) {
             const res = await extMem.rememberFact({
@@ -1680,6 +1710,21 @@ export default function pokeStyleExtension(
         }
 
         if (sub === "clear") {
+          if (subRest === "persona") {
+            if (!extMem) {
+              ctx.ui.notify(
+                "persona-scoped memory slices require pi-scoped-memory",
+                "warning",
+              );
+              return;
+            }
+            const res = await extMem.clearMemory({
+              target: "persona",
+              prompt: lastRawPrompt,
+            });
+            ctx.ui.notify(`cleared persona scoped memory (${res.removed} item(s))`, "info");
+            return;
+          }
           const target =
             subRest === "user" || subRest === "memory" ? subRest : "all";
           if (extMem) {
@@ -1693,7 +1738,7 @@ export default function pokeStyleExtension(
         }
 
         ctx.ui.notify(
-          "usage: /poke memory [show|user <fact>|add <fact>|del <query>|clear [user|memory|all]]",
+          "usage: /poke memory [show|user <fact>|add <fact>|persona <fact>|del <query>|clear [user|memory|persona|all]]",
           "warning",
         );
         return;
