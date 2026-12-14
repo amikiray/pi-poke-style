@@ -695,9 +695,15 @@ export default function pokeStyleExtension(
     },
     getState(scope?: string) {
       refreshConfigFromDisk();
+      const effective = resolveEffectivePokeConfig(config, scope);
+      const resolvedP =
+        effective.enabled && effective.persona && !isPersonaDisabled(effective.persona)
+          ? resolvePersona(effective.persona, { agentDir: extOptions?.agentDir })
+          : null;
       return {
         config: clonePokeConfig(config),
-        effective: resolveEffectivePokeConfig(config, scope),
+        effective,
+        resolvedPersonaId: resolvedP?.id ?? null,
         lastScopeKey: lastConvKey,
         ...(lastConfigParseError ? { parseError: lastConfigParseError } : {}),
         model: modelRouter.getActiveState(
@@ -1125,10 +1131,14 @@ export default function pokeStyleExtension(
         const errSuffix = lastConfigParseError
           ? `; config warning: ${lastConfigParseError}`
           : "";
+        const personaMemSuffix =
+          extMem && "personaItems" in mem && Array.isArray(mem.personaItems) && mem.personaRelPath
+            ? `, persona=${mem.personaItems.length}`
+            : "";
         ctx.ui.notify(
           `poke-style: ${config.enabled ? "on" : "off"}; persona: ${personaLabel}; model: ${modelLabel}; scopes: ${scopeCount}; last scope: ${lastConvKey}; tui bubbles: ${
             config.terminalBubbles ? "on" : "off"
-          }; memory: user=${mem.userItems.length}, notes=${mem.memoryItems.length}; telegram (bubbles=${tg.bubbles ? "on" : "off"}, steer=${tg.steer ? "on" : "off"}, ack=${
+          }; memory: user=${mem.userItems.length}, notes=${mem.memoryItems.length}${personaMemSuffix}; telegram (bubbles=${tg.bubbles ? "on" : "off"}, steer=${tg.steer ? "on" : "off"}, ack=${
             tg.slowAck ? "on" : "off"
           }, punct=${tg.normalizePunctuation ? "on" : "off"}); onebot (bubbles=${
             ob.bubbles ? "on" : "off"
@@ -1691,10 +1701,35 @@ export default function pokeStyleExtension(
 
         if ((sub === "del" || sub === "rm" || sub === "remove") && subRest) {
           if (extMem) {
+            let delTarget: "memory" | "user" | "persona" = "memory";
+            let delPersonaId: string | undefined;
+            let delQuery = subRest;
+            if (delQuery.startsWith("--user ")) {
+              delTarget = "user";
+              delQuery = delQuery.slice("--user ".length).trim();
+            } else if (delQuery.startsWith("--persona=")) {
+              const sp = delQuery.indexOf(" ");
+              if (sp > "--persona=".length) {
+                delTarget = "persona";
+                delPersonaId = delQuery.slice("--persona=".length, sp).trim();
+                delQuery = delQuery.slice(sp + 1).trim();
+              }
+            } else if (delQuery.startsWith("--persona ")) {
+              delTarget = "persona";
+              const after = delQuery.slice("--persona ".length).trim();
+              const sp = after.indexOf(" ");
+              if (sp > 0 && normalizePersonaId(after.slice(0, sp))) {
+                delPersonaId = after.slice(0, sp).trim();
+                delQuery = after.slice(sp + 1).trim();
+              } else {
+                delQuery = after;
+              }
+            }
             const res = await extMem.rememberFact({
-              target: "memory",
+              target: delTarget,
+              personaId: delPersonaId,
               action: "remove",
-              fact: subRest,
+              fact: delQuery,
               prompt: lastRawPrompt,
               refreshSnapshot: true,
             });

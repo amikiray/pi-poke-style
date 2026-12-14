@@ -79,6 +79,8 @@ const DEFAULTS: PokeConfig = {
 };
 
 interface CachedPokeConfigFile {
+  ino?: number;
+  ctimeMs?: number;
   mtimeMs: number;
   size: number;
   revision: number;
@@ -481,10 +483,15 @@ export function loadConfigSync(
   const path = configPath(agentDir);
   const hit = configCache.get(path);
 
-  let st: { mtimeMs: number; size: number };
+  let st: { ino: number; ctimeMs: number; mtimeMs: number; size: number };
   try {
     const rawStat = statSync(path);
-    st = { mtimeMs: rawStat.mtimeMs, size: rawStat.size };
+    st = {
+      ino: Number(rawStat.ino),
+      ctimeMs: rawStat.ctimeMs,
+      mtimeMs: rawStat.mtimeMs,
+      size: rawStat.size,
+    };
   } catch (err) {
     if (isEnoentError(err)) {
       if (hit && hit.mtimeMs === -1 && hit.size === -1) {
@@ -522,7 +529,13 @@ export function loadConfigSync(
     return { config: clonePokeConfig(safeClosed), changed: true, revision, parseError: errMsg };
   }
 
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+  if (
+    hit &&
+    hit.ino === st.ino &&
+    hit.ctimeMs === st.ctimeMs &&
+    hit.mtimeMs === st.mtimeMs &&
+    hit.size === st.size
+  ) {
     const changed =
       lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
     return {
@@ -541,7 +554,14 @@ export function loadConfigSync(
     }
     const config = normalizeLoadedConfig(parsed as Record<string, unknown>);
     const revision = ++revisionSeq;
-    configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, revision, config });
+    configCache.set(path, {
+      ino: st.ino,
+      ctimeMs: st.ctimeMs,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      revision,
+      config,
+    });
     return { config: clonePokeConfig(config), changed: true, revision };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
@@ -600,8 +620,15 @@ export async function loadConfig(
       const st = statSync(path);
       const hit = configCache.get(path);
       const same =
-        hit && !hit.parseError && hit.mtimeMs === st.mtimeMs && hit.size === st.size;
+        hit &&
+        !hit.parseError &&
+        hit.ino === Number(st.ino) &&
+        hit.ctimeMs === st.ctimeMs &&
+        hit.mtimeMs === st.mtimeMs &&
+        hit.size === st.size;
       configCache.set(path, {
+        ino: Number(st.ino),
+        ctimeMs: st.ctimeMs,
         mtimeMs: st.mtimeMs,
         size: st.size,
         revision: same ? hit.revision : ++revisionSeq,
@@ -654,6 +681,8 @@ export async function saveConfigUnlocked(
     try {
       const st = statSync(path);
       configCache.set(path, {
+        ino: Number(st.ino),
+        ctimeMs: st.ctimeMs,
         mtimeMs: st.mtimeMs,
         size: st.size,
         revision,
