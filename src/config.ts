@@ -10,6 +10,7 @@ import type {
 
 export type TelegramFeatureConfig = PlatformFeatureConfig;
 export type WebFeatureConfig = PlatformFeatureConfig;
+export type WeChatFeatureConfig = PlatformFeatureConfig;
 export type { OneBotFeatureConfig, PlatformFeatureConfig };
 
 export interface PokeScopeOverride {
@@ -29,6 +30,7 @@ export interface PokeConfig {
   terminalBubbles: boolean;
   telegram: TelegramFeatureConfig;
   onebot: OneBotFeatureConfig;
+  wechat: WeChatFeatureConfig;
   web: WebFeatureConfig;
   personaModels?: Record<string, string>;
   scopes?: Record<string, PokeScopeOverride>;
@@ -43,6 +45,7 @@ export interface EffectivePokeConfig {
   terminalBubbles: boolean;
   telegram: TelegramFeatureConfig;
   onebot: OneBotFeatureConfig;
+  wechat: WeChatFeatureConfig;
   web: WebFeatureConfig;
 }
 
@@ -65,6 +68,14 @@ const DEFAULT_ONEBOT: OneBotFeatureConfig = {
   allowedGroups: [],
 };
 
+const DEFAULT_WECHAT: WeChatFeatureConfig = {
+  bubbles: false,
+  steer: true,
+  slowAck: false,
+  progressBubbles: false,
+  normalizePunctuation: true,
+};
+
 const DEFAULT_WEB: WebFeatureConfig = {
   bubbles: true,
   steer: true,
@@ -79,6 +90,7 @@ const DEFAULTS: PokeConfig = {
   terminalBubbles: true,
   telegram: { ...DEFAULT_TELEGRAM },
   onebot: { ...DEFAULT_ONEBOT, allowedUsers: [], allowedGroups: [] },
+  wechat: { ...DEFAULT_WECHAT },
   web: { ...DEFAULT_WEB },
 };
 
@@ -150,6 +162,7 @@ function cloneDefaults(): PokeConfig {
     ...DEFAULTS,
     telegram: { ...DEFAULT_TELEGRAM },
     onebot: { ...DEFAULT_ONEBOT, allowedUsers: [], allowedGroups: [] },
+    wechat: { ...DEFAULT_WECHAT },
     web: { ...DEFAULT_WEB },
   };
 }
@@ -165,6 +178,7 @@ export function clonePokeConfig(config: PokeConfig): PokeConfig {
       allowedUsers: [...config.onebot.allowedUsers],
       allowedGroups: [...config.onebot.allowedGroups],
     },
+    wechat: { ...config.wechat },
     web: { ...config.web },
   };
   if (config.personaModels && Object.keys(config.personaModels).length > 0) {
@@ -195,20 +209,38 @@ function normalizeIdList(raw: unknown): string[] {
 
 function normalizePlatformFlags(
   rawSection: Partial<PlatformFeatureConfig> | undefined,
-  fallbackFlag: boolean,
+  defaults: PlatformFeatureConfig,
+  legacyForceOff: boolean,
 ): PlatformFeatureConfig {
   return {
-    bubbles: typeof rawSection?.bubbles === "boolean" ? rawSection.bubbles : fallbackFlag,
-    steer: typeof rawSection?.steer === "boolean" ? rawSection.steer : fallbackFlag,
-    slowAck: typeof rawSection?.slowAck === "boolean" ? rawSection.slowAck : fallbackFlag,
+    bubbles:
+      typeof rawSection?.bubbles === "boolean"
+        ? rawSection.bubbles
+        : legacyForceOff
+          ? false
+          : defaults.bubbles,
+    steer:
+      typeof rawSection?.steer === "boolean"
+        ? rawSection.steer
+        : legacyForceOff
+          ? false
+          : defaults.steer,
+    slowAck:
+      typeof rawSection?.slowAck === "boolean"
+        ? rawSection.slowAck
+        : legacyForceOff
+          ? false
+          : defaults.slowAck,
     progressBubbles:
       typeof rawSection?.progressBubbles === "boolean"
         ? rawSection.progressBubbles
-        : false,
+        : defaults.progressBubbles,
     normalizePunctuation:
       typeof rawSection?.normalizePunctuation === "boolean"
         ? rawSection.normalizePunctuation
-        : fallbackFlag,
+        : legacyForceOff
+          ? false
+          : defaults.normalizePunctuation,
   };
 }
 
@@ -304,6 +336,10 @@ export function normalizeLoadedConfig(raw: Record<string, unknown> | null | unde
     raw.onebot && typeof raw.onebot === "object" && !Array.isArray(raw.onebot)
       ? (raw.onebot as Partial<OneBotFeatureConfig>)
       : undefined;
+  const rawWx =
+    raw.wechat && typeof raw.wechat === "object" && !Array.isArray(raw.wechat)
+      ? (raw.wechat as Partial<WeChatFeatureConfig>)
+      : undefined;
   const rawWeb =
     raw.web && typeof raw.web === "object" && !Array.isArray(raw.web)
       ? (raw.web as Partial<WebFeatureConfig>)
@@ -312,13 +348,14 @@ export function normalizeLoadedConfig(raw: Record<string, unknown> | null | unde
   const legacyAllFollowTerminal =
     rawTg === undefined &&
     rawOb === undefined &&
+    rawWx === undefined &&
     rawWeb === undefined &&
     raw.terminalBubbles === false;
-  const fallbackFlag = legacyAllFollowTerminal ? false : true;
 
-  const telegram = normalizePlatformFlags(rawTg, fallbackFlag);
-  const web = normalizePlatformFlags(rawWeb, fallbackFlag);
-  const obBase = normalizePlatformFlags(rawOb, fallbackFlag);
+  const telegram = normalizePlatformFlags(rawTg, DEFAULT_TELEGRAM, legacyAllFollowTerminal);
+  const wechat = normalizePlatformFlags(rawWx, DEFAULT_WECHAT, legacyAllFollowTerminal);
+  const web = normalizePlatformFlags(rawWeb, DEFAULT_WEB, legacyAllFollowTerminal);
+  const obBase = normalizePlatformFlags(rawOb, DEFAULT_ONEBOT, legacyAllFollowTerminal);
   const onebot: OneBotFeatureConfig = {
     ...obBase,
     groupRequireAt:
@@ -337,6 +374,7 @@ export function normalizeLoadedConfig(raw: Record<string, unknown> | null | unde
     terminalBubbles,
     telegram,
     onebot,
+    wechat,
     web,
     ...(personaModels ? { personaModels } : {}),
     ...(scopes ? { scopes } : {}),
@@ -360,6 +398,7 @@ export function resolveEffectivePokeConfig(
     allowedUsers: [...config.onebot.allowedUsers],
     allowedGroups: [...config.onebot.allowedGroups],
   };
+  const wechat: WeChatFeatureConfig = { ...config.wechat };
   const web: WebFeatureConfig = { ...config.web };
 
   if (config.scopes) {
@@ -389,26 +428,31 @@ export function resolveEffectivePokeConfig(
       if (ov.bubbles !== undefined) {
         telegram.bubbles = ov.bubbles;
         onebot.bubbles = ov.bubbles;
+        wechat.bubbles = ov.bubbles;
         web.bubbles = ov.bubbles;
       }
       if (ov.steer !== undefined) {
         telegram.steer = ov.steer;
         onebot.steer = ov.steer;
+        wechat.steer = ov.steer;
         web.steer = ov.steer;
       }
       if (ov.slowAck !== undefined) {
         telegram.slowAck = ov.slowAck;
         onebot.slowAck = ov.slowAck;
+        wechat.slowAck = ov.slowAck;
         web.slowAck = ov.slowAck;
       }
       if (ov.progressBubbles !== undefined) {
         telegram.progressBubbles = ov.progressBubbles;
         onebot.progressBubbles = ov.progressBubbles;
+        wechat.progressBubbles = ov.progressBubbles;
         web.progressBubbles = ov.progressBubbles;
       }
       if (ov.normalizePunctuation !== undefined) {
         telegram.normalizePunctuation = ov.normalizePunctuation;
         onebot.normalizePunctuation = ov.normalizePunctuation;
+        wechat.normalizePunctuation = ov.normalizePunctuation;
         web.normalizePunctuation = ov.normalizePunctuation;
       }
     }
@@ -423,6 +467,7 @@ export function resolveEffectivePokeConfig(
     terminalBubbles: config.terminalBubbles,
     telegram,
     onebot,
+    wechat,
     web,
   };
 }
@@ -489,6 +534,7 @@ export function hasRuntimeTransportConfigChanged(prev: PokeConfig, next: PokeCon
     prev.terminalBubbles !== next.terminalBubbles ||
     JSON.stringify(prev.telegram) !== JSON.stringify(next.telegram) ||
     JSON.stringify(prev.onebot) !== JSON.stringify(next.onebot) ||
+    JSON.stringify(prev.wechat) !== JSON.stringify(next.wechat) ||
     JSON.stringify(prev.web) !== JSON.stringify(next.web) ||
     JSON.stringify(prev.scopes ?? null) !== JSON.stringify(next.scopes ?? null)
   );
@@ -689,6 +735,7 @@ export async function saveConfigUnlocked(
       allowedUsers: [...normalized.onebot.allowedUsers],
       allowedGroups: [...normalized.onebot.allowedGroups],
     },
+    wechat: { ...normalized.wechat },
     web: { ...normalized.web },
     ...(normalized.personaModels && Object.keys(normalized.personaModels).length > 0
       ? { personaModels: normalized.personaModels }
@@ -747,5 +794,6 @@ export {
   DEFAULTS as DEFAULT_POKE_CONFIG,
   DEFAULT_ONEBOT as DEFAULT_ONEBOT_CONFIG,
   DEFAULT_TELEGRAM as DEFAULT_TELEGRAM_CONFIG,
+  DEFAULT_WECHAT as DEFAULT_WECHAT_CONFIG,
   DEFAULT_WEB as DEFAULT_WEB_CONFIG,
 };
