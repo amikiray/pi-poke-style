@@ -70,7 +70,7 @@ describe("WeChat [wechat|...] envelope, UIA-safe defaults & bridge delivery", ()
     assert.match(singleMsgSection, /Quiet work mode/);
   });
 
-  it("coordinates WeChat style delivery, punctuation normalization, multi-bubble held circuit-breaker, slowAck, and USER.md firewall", async () => {
+  it("coordinates WeChat style delivery, punctuation normalization, multi-bubble held circuit-breaker, slowAck, scope overrides, and USER.md firewall", async () => {
     const dir = mkdtempSync(join(tmpdir(), "poke-wechat-scope-"));
     try {
       const initialSnap = await patchPokeConfig({}, { agentDir: dir });
@@ -206,6 +206,37 @@ describe("WeChat [wechat|...] envelope, UIA-safe defaults & bridge delivery", ()
       assert.equal(haltedRes.sentCount, 0);
       assert.equal(haltedRes.lastResult?.status, "held");
       assert.equal(sentBridgeCalls.length, 1);
+
+      nextSendStatus = "sent";
+      await patchPokeConfig(
+        { bubbles: false },
+        { agentDir: dir, scope: "wechat:private:single_only" },
+      );
+      await patchPokeConfig(
+        { enabled: false },
+        { agentDir: dir, scope: "wechat:group:muted_style" },
+      );
+
+      sentBridgeCalls.length = 0;
+      const scopedSingleRes = await deliverer({
+        chat: "single_only",
+        scopeKey: "wechat:private:single_only",
+        rawText: "第一段内容。\n\n第二段按 scope 保持单条不拆分。",
+        send: (bubbleText) =>
+          bridgeReg.getEndpoint(dir).sendBridgeText("single_only", bubbleText, "reply"),
+      });
+      assert.equal(scopedSingleRes.handled, true);
+      assert.equal(scopedSingleRes.sentCount, 1);
+      assert.equal(sentBridgeCalls.length, 1);
+
+      const scopedDisabledRes = await deliverer({
+        chat: "muted_style",
+        scopeKey: "wechat:group:muted_style",
+        rawText: "该群已关闭 poke-style。",
+        send: (bubbleText) =>
+          bridgeReg.getEndpoint(dir).sendBridgeText("muted_style", bubbleText, "reply"),
+      });
+      assert.equal(scopedDisabledRes.handled, false);
 
       unregEndpoint();
       void reg;

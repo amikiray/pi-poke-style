@@ -147,6 +147,10 @@ export function createWeChatBubbleController(options?: {
   nowFn?: () => number;
   randomFn?: () => number;
   features?: Partial<PlatformFeatureConfig>;
+  resolveScopeFlags?: (scopeKey: string) => {
+    enabled: boolean;
+    features: PlatformFeatureConfig;
+  };
 }): WeChatBubbleController {
   const resolvedDir = () => resolveAgentDir(options?.agentDir);
   const ackDelayMs = options?.ackDelayMs ?? 10_000;
@@ -183,33 +187,39 @@ export function createWeChatBubbleController(options?: {
     }
   };
 
-  const formatSingleOutboundLine = (raw: string): string => {
+  const formatSingleOutboundLine = (
+    raw: string,
+    activeFeatures: PlatformFeatureConfig = features,
+  ): string => {
     const cleaned = cleanSanitizedOutboundText(raw);
     let plain = richMarkdownToPlainText(cleaned).trim();
     if (!plain) return "";
-    if (features.normalizePunctuation) {
+    if (activeFeatures.normalizePunctuation) {
       plain = stripTrailingChatPeriod(normalizeChinesePunctuation(plain)).trim();
     }
     return plain;
   };
 
-  const formatFinalOutboundMessages = (rawText: string): string[] => {
+  const formatFinalOutboundMessages = (
+    rawText: string,
+    activeFeatures: PlatformFeatureConfig = features,
+  ): string[] => {
     const cleaned = cleanSanitizedOutboundText(rawText).trim();
     if (!cleaned) return [];
 
-    if (features.bubbles) {
+    if (activeFeatures.bubbles) {
       const split = toBubbles(cleaned, {
         limit: WECHAT_BUBBLE_CHAR_LIMIT,
         splitSingleNewlines: false,
       });
       return split
-        .map((part) => formatSingleOutboundLine(part))
+        .map((part) => formatSingleOutboundLine(part, activeFeatures))
         .filter((part) => part.length > 0);
     }
 
     let plain = richMarkdownToPlainText(cleaned).trim();
     if (!plain) return [];
-    if (features.normalizePunctuation) {
+    if (activeFeatures.normalizePunctuation) {
       plain = stripTrailingChatPeriod(normalizeChinesePunctuation(plain)).trim();
     }
     return chunkPlainSingleMessage(plain, WECHAT_BUBBLE_CHAR_LIMIT);
@@ -243,15 +253,19 @@ export function createWeChatBubbleController(options?: {
     inFlightAuxiliary = job;
   };
 
-  const deliverer: WeChatStyleDeliverer = async ({ rawText, send }) => {
+  const deliverer: WeChatStyleDeliverer = async ({ scopeKey, rawText, send }) => {
     cancelPendingAck();
     await inFlightAuxiliary.catch(() => {});
 
-    if (!styleActive) {
+    const scoped = scopeKey ? options?.resolveScopeFlags?.(scopeKey) : undefined;
+    const effectiveActive = scoped ? scoped.enabled : styleActive;
+    const effectiveFeatures = scoped ? scoped.features : features;
+
+    if (!effectiveActive) {
       return { handled: false };
     }
 
-    const messages = formatFinalOutboundMessages(rawText);
+    const messages = formatFinalOutboundMessages(rawText, effectiveFeatures);
     if (messages.length === 0) {
       return { handled: true, sentCount: 0 };
     }

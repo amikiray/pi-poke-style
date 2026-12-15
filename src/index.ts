@@ -462,6 +462,19 @@ export default function pokeStyleExtension(
   const wechatCtrl: WeChatBubbleController = createWeChatBubbleController({
     agentDir: extOptions?.agentDir,
     ackDelayMs: extOptions?.ackDelayMs,
+    resolveScopeFlags: (scopeKey) => {
+      if (activeTurnConfig && activeTurnConfig.scopeKey === scopeKey) {
+        return {
+          enabled: activeTurnConfig.enabled,
+          features: activeTurnConfig.wechat,
+        };
+      }
+      const eff = resolveEffectivePokeConfig(config, scopeKey);
+      return {
+        enabled: eff.enabled,
+        features: eff.wechat,
+      };
+    },
   });
 
   const controllers: Record<ChatPlatformId, PlatformTransportController> = {
