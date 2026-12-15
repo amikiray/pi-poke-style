@@ -19,6 +19,7 @@ import {
 } from "../src/control.ts";
 import pokeStyleExtension from "../src/index.ts";
 import {
+  createSessionModelRouter,
   parseModelSpec,
   readHostModelDefaults,
   resolveModelFromAvailable,
@@ -95,6 +96,7 @@ function createMockHost(agentDir, opts = {}) {
   const statuses = [];
   const modelCalls = [];
   const thinkingCalls = [];
+  const refreshOptions = [];
   let refreshCount = 0;
   let idleState = true;
 
@@ -113,16 +115,21 @@ function createMockHost(agentDir, opts = {}) {
     },
     isIdle: () => idleState,
     modelRegistry: {
-      refresh() {
+      refresh(options) {
         refreshCount++;
-        registryModels = listModels({ agentDir }).map((m) => ({
-          provider: m.provider,
-          id: m.id,
-          name: m.name,
-        }));
+        refreshOptions.push(options);
+        const reload = () => {
+          registryModels = listModels({ agentDir }).map((m) => ({
+            provider: m.provider,
+            id: m.id,
+            name: m.name,
+          }));
+        };
+        if (opts.asyncRefresh) return Promise.resolve().then(reload);
+        reload();
       },
       getAvailable() {
-        return registryModels;
+        return opts.emptyAvailable ? [] : registryModels;
       },
     },
     ui: {
@@ -191,6 +198,7 @@ function createMockHost(agentDir, opts = {}) {
     getActiveModel: () => activeModel,
     getActiveThinking: () => activeThinking,
     getRefreshCount: () => refreshCount,
+    getRefreshOptions: () => refreshOptions,
     simulateExternalTelegramMenuModelSelect: async (model, thinking) => {
       activeModel = model;
       if (thinking) activeThinking = thinking;
@@ -466,6 +474,7 @@ describe("Slim v2 unified persona, config & model control plane", () => {
       await host.emit("before_agent_start", nextEv);
 
       assert.ok(host.getRefreshCount() >= 1);
+      assert.ok(host.getRefreshOptions().every((options) => options?.allowNetwork === false));
       assert.equal(
         `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
         "gateway/nextgen/v2-pro",
@@ -478,6 +487,188 @@ describe("Slim v2 unified persona, config & model control plane", () => {
       await host.emit("session_shutdown");
     } finally {
       unregisterSpy();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not apply a settings default that is missing from models.json as an incomplete host model", async () => {
+    const dir = createTempWorkspace();
+    const host = createMockHost(dir);
+
+    try {
+      pokeStyleExtension(host.pi, { agentDir: dir });
+      await host.emit("session_start");
+
+      writeFileSync(
+        join(dir, "settings.json"),
+        JSON.stringify(
+          {
+            packages: ["/tmp/pkg-a"],
+            defaultProvider: "gateway",
+            defaultModel: "nextgen/v2-pro",
+            defaultThinkingLevel: "max",
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      await host.emit("before_agent_start", {
+        prompt: "[telegram] 继续",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/router/step-alpha",
+      );
+      assert.equal(host.getActiveThinking(), "high");
+      assert.ok(!host.modelCalls.includes("gateway/nextgen/v2-pro"));
+      assert.ok(
+        !listModels({ agentDir: dir }).some((m) => m.canonicalId === "gateway/nextgen/v2-pro"),
+      );
+      assert.ok(
+        host.statuses.some(
+          ({ text }) =>
+            text.includes("poke model warn") &&
+            text.includes("gateway/nextgen/v2-pro") &&
+            text.includes("not available") &&
+            text.includes("models.json"),
+        ),
+      );
+
+      await host.emit("session_shutdown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("awaits an async host registry refresh before applying a newly registered default", async () => {
+    const dir = createTempWorkspace();
+    const host = createMockHost(dir, { asyncRefresh: true });
+
+    try {
+      pokeStyleExtension(host.pi, { agentDir: dir });
+      await host.emit("session_start");
+
+      writeFileSync(
+        join(dir, "models.json"),
+        JSON.stringify(
+          {
+            providers: {
+              gateway: {
+                models: [
+                  { id: "router/step-alpha", name: "Step Alpha", reasoning: true },
+                  { id: "nextgen/v2-pro", name: "NextGen V2 Pro", reasoning: true },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "settings.json"),
+        JSON.stringify(
+          {
+            packages: ["/tmp/pkg-a"],
+            defaultProvider: "gateway",
+            defaultModel: "nextgen/v2-pro",
+            defaultThinkingLevel: "max",
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      await host.emit("before_agent_start", {
+        prompt: "[telegram] 继续",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+
+      assert.ok(host.getRefreshCount() >= 1);
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/nextgen/v2-pro",
+      );
+      assert.equal(host.getActiveThinking(), "max");
+      assert.ok(host.modelCalls.includes("gateway/nextgen/v2-pro"));
+
+      await host.emit("session_shutdown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the current model when the host registry reports that no models are available", async () => {
+    const dir = createTempWorkspace();
+    const host = createMockHost(dir, { emptyAvailable: true });
+
+    try {
+      pokeStyleExtension(host.pi, { agentDir: dir });
+      await host.emit("session_start");
+
+      writeFileSync(
+        join(dir, "models.json"),
+        JSON.stringify(
+          {
+            providers: {
+              gateway: {
+                models: [
+                  { id: "router/step-alpha", name: "Step Alpha", reasoning: true },
+                  { id: "nextgen/v2-pro", name: "NextGen V2 Pro", reasoning: true },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "settings.json"),
+        JSON.stringify(
+          {
+            packages: ["/tmp/pkg-a"],
+            defaultProvider: "gateway",
+            defaultModel: "nextgen/v2-pro",
+            defaultThinkingLevel: "max",
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      await host.emit("before_agent_start", {
+        prompt: "[telegram] 继续",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/router/step-alpha",
+      );
+      assert.equal(host.getActiveThinking(), "high");
+      assert.ok(!host.modelCalls.includes("gateway/nextgen/v2-pro"));
+      assert.ok(
+        host.statuses.some(
+          ({ text }) =>
+            text.includes("poke model warn") &&
+            text.includes("not available in the host registry"),
+        ),
+      );
+
+      await host.emit("session_shutdown");
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -889,6 +1080,291 @@ describe("Slim v2 unified persona, config & model control plane", () => {
       assert.equal(offlineScopedSnap.modules.memewiki.effective.enabled, false);
       assert.equal(offlineScopedSnap.modules.memewiki.effective.maxInject, 1);
       assert.equal(offlineScopedSnap.modules.moegirl.effective.enabled, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("awaits async registry refresh across /poke model, /poke scope set, and non-persisted busy model staging", async () => {
+    const dir = createTempWorkspace();
+    const host = createMockHost(dir, { asyncRefresh: true });
+
+    try {
+      pokeStyleExtension(host.pi, { agentDir: dir });
+      await host.emit("session_start");
+
+      writeFileSync(
+        join(dir, "models.json"),
+        JSON.stringify(
+          {
+            providers: {
+              gateway: {
+                models: [
+                  { id: "router/step-alpha", name: "Step Alpha", reasoning: true },
+                  { id: "auto/flash-lite", name: "Flash Lite", reasoning: true },
+                  { id: "nextgen/v2-pro", name: "NextGen V2 Pro", reasoning: true },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      await host.runPokeCmd("model list");
+      assert.match(host.notifications.at(-1).msg, /gateway\/nextgen\/v2-pro/);
+
+      await host.runPokeCmd("model nextgen/v2-pro:low --scope telegram:dm|88");
+      assert.equal(
+        getControlSnapshot({ scope: "telegram:dm|88", agentDir: dir }).effective.model,
+        "gateway/nextgen/v2-pro:low",
+      );
+
+      writeFileSync(
+        join(dir, "models.json"),
+        JSON.stringify(
+          {
+            providers: {
+              gateway: {
+                models: [
+                  { id: "router/step-alpha", name: "Step Alpha", reasoning: true },
+                  { id: "auto/flash-lite", name: "Flash Lite", reasoning: true },
+                  { id: "nextgen/v2-pro", name: "NextGen V2 Pro", reasoning: true },
+                  { id: "nextgen/v3-ultra", name: "NextGen V3 Ultra", reasoning: true },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      await host.runPokeCmd("scope set onebot:group:88 model=nextgen/v3-ultra:medium");
+      assert.equal(
+        getControlSnapshot({ scope: "onebot:group:88", agentDir: dir }).effective.model,
+        "gateway/nextgen/v3-ultra:medium",
+      );
+
+      host.setIdle(false);
+      await switchModel("nextgen/v2-pro:max", {
+        persistDefault: false,
+        agentDir: dir,
+      });
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/router/step-alpha",
+      );
+      assert.equal(readHostModelDefaults(dir).canonicalId, "gateway/router/step-alpha");
+
+      host.setIdle(true);
+      await host.emit("before_agent_start", {
+        prompt: "[telegram|dm|42] 应用暂存模型",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/nextgen/v2-pro",
+      );
+      assert.equal(host.getActiveThinking(), "max");
+
+      await host.emit("session_shutdown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces startup model warnings across turn lifecycle and self-heals when models.json adds the missing default", async () => {
+    const dir = createTempWorkspace();
+    writeFileSync(
+      join(dir, "settings.json"),
+      JSON.stringify(
+        {
+          packages: ["/tmp/pkg-a"],
+          defaultProvider: "gateway",
+          defaultModel: "nextgen/v2-pro",
+          defaultThinkingLevel: "max",
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    const host = createMockHost(dir, { asyncRefresh: true });
+
+    try {
+      pokeStyleExtension(host.pi, { agentDir: dir });
+      await host.emit("session_start");
+
+      assert.match(host.statuses.at(-1).text, /poke model warn: .*gateway\/nextgen\/v2-pro/);
+      assert.match(
+        getControlSnapshot({ agentDir: dir }).model.warning ?? "",
+        /gateway\/nextgen\/v2-pro/,
+      );
+
+      await host.emit("input", { text: "[telegram] 你好" });
+      await host.emit("before_agent_start", {
+        prompt: "[telegram] 你好",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+      await host.emit("message_end", {
+        message: {
+          role: "assistant",
+          stopReason: "endTurn",
+          content: [{ type: "text", text: "在呢" }],
+        },
+      });
+      assert.match(host.statuses.at(-1).text, /poke model warn: .*gateway\/nextgen\/v2-pro/);
+
+      writeFileSync(
+        join(dir, "models.json"),
+        JSON.stringify(
+          {
+            providers: {
+              gateway: {
+                models: [
+                  { id: "router/step-alpha", name: "Step Alpha", reasoning: true },
+                  { id: "nextgen/v2-pro", name: "NextGen V2 Pro", reasoning: true },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      await host.emit("input", { text: "[telegram] 再试一次" });
+      await host.emit("before_agent_start", {
+        prompt: "[telegram] 再试一次",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      });
+      assert.equal(
+        `${host.getActiveModel().provider}/${host.getActiveModel().id}`,
+        "gateway/nextgen/v2-pro",
+      );
+      assert.equal(host.getActiveThinking(), "max");
+      assert.equal(getControlSnapshot({ agentDir: dir }).model.warning, undefined);
+      assert.equal(host.statuses.at(-1).text, "poke: perlica");
+
+      await host.emit("session_shutdown");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("guards modelsStamp across missing ctx or transient refresh errors and handles setModel rejections safely", async () => {
+    const dir = createTempWorkspace();
+    try {
+      let currentModel = { provider: "gateway", id: "router/step-alpha", name: "Step Alpha" };
+      let currentThinking = "high";
+      let failNextRefresh = false;
+      let failSetModelFor = "";
+      let refreshCalls = 0;
+      const appliedModels = [];
+      let registryModels = listModels({ agentDir: dir }).map((m) => ({
+        provider: m.provider,
+        id: m.id,
+        name: m.name,
+      }));
+
+      const ctx = {
+        get model() {
+          return currentModel;
+        },
+        modelRegistry: {
+          async refresh() {
+            refreshCalls++;
+            if (failNextRefresh) {
+              failNextRefresh = false;
+              throw new Error("transient disk read failure");
+            }
+            registryModels = listModels({ agentDir: dir }).map((m) => ({
+              provider: m.provider,
+              id: m.id,
+              name: m.name,
+            }));
+          },
+          getAvailable() {
+            return registryModels;
+          },
+        },
+      };
+
+      const router = createSessionModelRouter({
+        pi: {
+          async setModel(model) {
+            const cid = `${model.provider}/${model.id}`;
+            if (cid === failSetModelFor) {
+              throw new Error(`No API key for ${cid}`);
+            }
+            currentModel = model;
+            appliedModels.push(cid);
+            return true;
+          },
+          getThinkingLevel: () => currentThinking,
+          setThinkingLevel: (lvl) => {
+            currentThinking = lvl;
+          },
+        },
+        getAgentDir: () => dir,
+      });
+
+      await router.syncOnSessionStart(ctx);
+      assert.equal(refreshCalls, 0);
+
+      writeFileSync(
+        join(dir, "models.json"),
+        JSON.stringify(
+          {
+            providers: {
+              gateway: {
+                models: [
+                  { id: "router/step-alpha", name: "Step Alpha", reasoning: true },
+                  { id: "nextgen/v2-pro", name: "NextGen V2 Pro", reasoning: true },
+                ],
+              },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      router.getAvailableModels(undefined);
+      failNextRefresh = true;
+      await router.refreshAvailableModels(ctx);
+      assert.equal(refreshCalls, 1);
+
+      const refreshed = await router.refreshAvailableModels(ctx);
+      assert.equal(refreshCalls, 2);
+      assert.ok(refreshed.some((m) => m.id === "nextgen/v2-pro"));
+
+      failSetModelFor = "gateway/nextgen/v2-pro";
+      const rejectedTurn = await router.ensureTurnModel({
+        scopeModel: "gateway/nextgen/v2-pro:low",
+        ctx,
+      });
+      assert.equal(rejectedTurn.switched, false);
+      assert.equal(rejectedTurn.source, "none");
+      assert.match(rejectedTurn.warning ?? "", /Host Pi rejected model "gateway\/nextgen\/v2-pro"/);
+      assert.equal(router.getActiveState(ctx).overrideActive, false);
+      assert.equal(currentThinking, "high");
+
+      const unlistedRes = await router.switchGlobalModel("gateway/unregistered", ctx, {
+        allowUnlisted: true,
+      });
+      assert.equal(unlistedRes.ok, false);
+      assert.match(unlistedRes.error ?? "", /not available in the host registry/);
+      assert.ok(!appliedModels.includes("gateway/unregistered"));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

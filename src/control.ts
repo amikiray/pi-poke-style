@@ -69,6 +69,7 @@ export interface ControlModelState {
   };
   overrideActive: boolean;
   overrideSource?: "scope" | "persona";
+  warning?: string;
   defaults: HostModelDefaults;
   available: HostModelInfo[];
 }
@@ -406,6 +407,7 @@ export function getControlSnapshot(opts?: {
         baseline?: { model: RuntimeModelLike; thinking?: ThinkingLevel };
         overrideActive?: boolean;
         overrideSource?: "scope" | "persona";
+        warning?: string;
       }
     | undefined;
 
@@ -448,6 +450,7 @@ export function getControlSnapshot(opts?: {
       ...(liveModel?.baseline ? { baseline: liveModel.baseline } : {}),
       overrideActive: liveModel?.overrideActive ?? false,
       ...(liveModel?.overrideSource ? { overrideSource: liveModel.overrideSource } : {}),
+      ...(liveModel?.warning ? { warning: liveModel.warning } : {}),
       defaults,
       available,
     },

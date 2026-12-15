@@ -303,19 +303,6 @@ export function listHostModels(agentDir?: string): HostModelInfo[] {
     }
   } catch {}
 
-  if (defaults.provider && defaults.id && defaults.canonicalId) {
-    const key = defaults.canonicalId.toLowerCase();
-    if (!byCanonical.has(key)) {
-      byCanonical.set(key, {
-        provider: defaults.provider,
-        id: defaults.id,
-        canonicalId: defaults.canonicalId,
-        ...(defaults.thinking ? { configuredThinking: defaults.thinking } : {}),
-        isDefault: true,
-      });
-    }
-  }
-
   return [...byCanonical.values()];
 }
 
@@ -359,6 +346,8 @@ export async function writeHostModelDefaults(
 }
 
 interface FileStatStamp {
+  ino: number;
+  ctimeMs: number;
   mtimeMs: number;
   size: number;
 }
@@ -366,21 +355,33 @@ interface FileStatStamp {
 function readStatStamp(path: string): FileStatStamp {
   try {
     const st = statSync(path);
-    return { mtimeMs: st.mtimeMs, size: st.size };
+    return {
+      ino: Number(st.ino),
+      ctimeMs: st.ctimeMs,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+    };
   } catch {
-    return { mtimeMs: -1, size: -1 };
+    return { ino: -1, ctimeMs: -1, mtimeMs: -1, size: -1 };
   }
 }
 
 function sameStamp(a: FileStatStamp | undefined, b: FileStatStamp): boolean {
-  return !!a && a.mtimeMs === b.mtimeMs && a.size === b.size;
+  return (
+    !!a &&
+    a.ino === b.ino &&
+    a.ctimeMs === b.ctimeMs &&
+    a.mtimeMs === b.mtimeMs &&
+    a.size === b.size
+  );
 }
 
 export interface ModelRuntimeContextLike {
   model?: RuntimeModelLike;
   modelRegistry?: {
-    refresh?: () => void;
+    refresh?: (options?: { allowNetwork?: boolean }) => void | Promise<unknown>;
     getAvailable?: () => RuntimeModelLike[];
+    find?: (provider: string, modelId: string) => RuntimeModelLike | undefined;
   };
 }
 
@@ -396,26 +397,29 @@ export interface BaselineModelSnapshot {
 }
 
 export interface SessionModelRouter {
-  syncOnSessionStart(ctx?: ModelRuntimeContextLike): void;
+  syncOnSessionStart(ctx?: ModelRuntimeContextLike): Promise<{ warning?: string }>;
   onExternalModelSelect(model: RuntimeModelLike | undefined, ctx?: ModelRuntimeContextLike): void;
   getAvailableModels(ctx?: ModelRuntimeContextLike): RuntimeModelLike[];
+  refreshAvailableModels(ctx?: ModelRuntimeContextLike): Promise<RuntimeModelLike[]>;
   getActiveState(ctx?: ModelRuntimeContextLike): {
     activeModel?: RuntimeModelLike;
     activeThinking?: ThinkingLevel;
     baseline?: BaselineModelSnapshot;
     overrideActive: boolean;
     overrideSource?: "scope" | "persona";
+    warning?: string;
   };
   switchGlobalModel(
     spec: string,
     ctx?: ModelRuntimeContextLike,
-    opts?: { persistDefault?: boolean; allowUnlisted?: boolean },
+    opts?: { persistDefault?: boolean; allowUnlisted?: boolean; deferApply?: boolean },
   ): Promise<{
     ok: boolean;
     error?: string;
     model?: RuntimeModelLike;
     thinking?: ThinkingLevel;
     persisted: boolean;
+    stagedForNextTurn?: boolean;
   }>;
   ensureTurnModel(params: {
     scopeModel?: string | null;
@@ -429,17 +433,35 @@ export interface SessionModelRouter {
   }>;
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return !!value && typeof (value as { then?: unknown }).then === "function";
+}
+
 export function createSessionModelRouter(deps: {
   pi: ModelRuntimeApiLike;
   getAgentDir: () => string | undefined;
 }): SessionModelRouter {
   let baseline: BaselineModelSnapshot | undefined;
+  let stagedBaseline: BaselineModelSnapshot | undefined;
   let activeModelMirror: RuntimeModelLike | undefined;
   let overrideActive = false;
   let overrideSource: "scope" | "persona" | undefined;
   let applyingInternalSwitch = false;
-  let modelsStamp: FileStatStamp | undefined;
+  let modelsStamp: FileStatStamp | undefined = readStatStamp(
+    modelsJsonPath(deps.getAgentDir()),
+  );
   let settingsStamp: FileStatStamp | undefined;
+  let diskDefaultWarning: string | undefined;
+  let turnModelWarning: string | undefined;
+  let pendingDiskDefault = false;
+  let modelsRefreshPromise: Promise<void> | undefined;
+
+  const composeWarning = (): string | undefined => {
+    if (diskDefaultWarning && turnModelWarning) {
+      return `${diskDefaultWarning}; ${turnModelWarning}`;
+    }
+    return diskDefaultWarning ?? turnModelWarning;
+  };
 
   const getCurrentThinking = (): ThinkingLevel | undefined => {
     try {
@@ -451,63 +473,143 @@ export function createSessionModelRouter(deps: {
     return undefined;
   };
 
-  const getAvailableModels = (ctx?: ModelRuntimeContextLike): RuntimeModelLike[] => {
-    const mPath = modelsJsonPath(deps.getAgentDir());
-    const nextStamp = readStatStamp(mPath);
-    if (!sameStamp(modelsStamp, nextStamp)) {
-      modelsStamp = nextStamp;
-      try {
-        ctx?.modelRegistry?.refresh?.();
-      } catch {}
+  const refreshModelsIfChanged = (ctx?: ModelRuntimeContextLike): Promise<void> => {
+    const registry = ctx?.modelRegistry;
+    const refreshFn = registry?.refresh;
+    if (typeof refreshFn !== "function") {
+      return modelsRefreshPromise ?? Promise.resolve();
     }
+
+    const mPath = modelsJsonPath(deps.getAgentDir());
+    if (modelsRefreshPromise) {
+      const chained = modelsRefreshPromise.then(async () => {
+        for (let pass = 0; pass < 2; pass++) {
+          const latestStamp = readStatStamp(mPath);
+          if (sameStamp(modelsStamp, latestStamp)) return;
+          try {
+            await refreshFn.call(registry, { allowNetwork: false });
+            modelsStamp = latestStamp;
+          } catch {
+            return;
+          }
+        }
+      });
+      modelsRefreshPromise = chained;
+      void chained.then(() => {
+        if (modelsRefreshPromise === chained) modelsRefreshPromise = undefined;
+      });
+      return chained;
+    }
+
+    const targetStamp = readStatStamp(mPath);
+    if (sameStamp(modelsStamp, targetStamp)) {
+      return Promise.resolve();
+    }
+
+    let pending: unknown;
+    try {
+      pending = refreshFn.call(registry, { allowNetwork: false });
+    } catch {
+      return Promise.resolve();
+    }
+
+    if (!isPromiseLike(pending)) {
+      modelsStamp = targetStamp;
+      return Promise.resolve();
+    }
+
+    const run = Promise.resolve(pending).then(
+      async () => {
+        modelsStamp = targetStamp;
+        for (let pass = 0; pass < 2; pass++) {
+          const latestStamp = readStatStamp(mPath);
+          if (sameStamp(modelsStamp, latestStamp)) return;
+          try {
+            await refreshFn.call(registry, { allowNetwork: false });
+            modelsStamp = latestStamp;
+          } catch {
+            return;
+          }
+        }
+      },
+      () => undefined,
+    );
+    modelsRefreshPromise = run;
+    void run.then(() => {
+      if (modelsRefreshPromise === run) modelsRefreshPromise = undefined;
+    });
+    return run;
+  };
+
+  const readAvailableModels = (ctx?: ModelRuntimeContextLike): RuntimeModelLike[] => {
     try {
       const fromCtx = ctx?.modelRegistry?.getAvailable?.();
-      if (Array.isArray(fromCtx) && fromCtx.length > 0) {
-        return fromCtx;
-      }
+      if (Array.isArray(fromCtx)) return fromCtx;
     } catch {}
     return listHostModels(deps.getAgentDir());
+  };
+
+  const getAvailableModels = (ctx?: ModelRuntimeContextLike): RuntimeModelLike[] => {
+    void refreshModelsIfChanged(ctx);
+    return readAvailableModels(ctx);
+  };
+
+  const refreshAvailableModels = async (
+    ctx?: ModelRuntimeContextLike,
+  ): Promise<RuntimeModelLike[]> => {
+    await refreshModelsIfChanged(ctx);
+    return readAvailableModels(ctx);
   };
 
   const getCurrentModel = (ctx?: ModelRuntimeContextLike): RuntimeModelLike | undefined =>
     activeModelMirror ?? ctx?.model;
 
   const resolveFromDiskDefaults = (
-    ctx?: ModelRuntimeContextLike,
-  ): BaselineModelSnapshot | undefined => {
+    available: readonly RuntimeModelLike[],
+  ): { baseline?: BaselineModelSnapshot; warning?: string } => {
     const defaults = readHostModelDefaults(deps.getAgentDir());
-    if (!defaults.canonicalId) return undefined;
-    const available = getAvailableModels(ctx);
+    if (!defaults.canonicalId) return {};
     const hit = resolveModelFromAvailable(defaults.canonicalId, available, defaults.thinking);
     if (hit.status === "matched") {
       return {
-        model: hit.model,
-        ...(hit.thinking ? { thinking: hit.thinking } : {}),
+        baseline: {
+          model: hit.model,
+          ...(hit.thinking ? { thinking: hit.thinking } : {}),
+        },
       };
     }
-    if (defaults.provider && defaults.id) {
-      return {
-        model: { provider: defaults.provider, id: defaults.id },
-        ...(defaults.thinking ? { thinking: defaults.thinking } : {}),
-      };
-    }
-    return undefined;
+    return {
+      warning: `Default model "${defaults.canonicalId}" is not available in the host registry; check models.json and provider auth. Keeping the current model.`,
+    };
   };
 
   const applyRuntimeTarget = async (
     target: BaselineModelSnapshot,
     ctx?: ModelRuntimeContextLike,
     opts?: { restoreUndefinedThinkingToOff?: boolean },
-  ): Promise<boolean> => {
+  ): Promise<{ ok: boolean; changed: boolean; error?: string }> => {
     let changed = false;
     const current = getCurrentModel(ctx);
     if (typeof deps.pi.setModel === "function" && !modelsMatch(current, target.model)) {
       applyingInternalSwitch = true;
       try {
         const ok = await deps.pi.setModel(target.model as never);
-        if (ok === false) return false;
+        if (ok === false) {
+          return {
+            ok: false,
+            changed: false,
+            error: `Host Pi rejected model "${canonicalModelId(target.model)}".`,
+          };
+        }
         activeModelMirror = target.model;
         changed = true;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          changed: false,
+          error: `Host Pi rejected model "${canonicalModelId(target.model)}": ${reason}`,
+        };
       } finally {
         applyingInternalSwitch = false;
       }
@@ -531,26 +633,32 @@ export function createSessionModelRouter(deps: {
         changed = true;
       }
     }
-    return changed;
+    return { ok: true, changed };
   };
 
   return {
-    syncOnSessionStart(ctx?: ModelRuntimeContextLike) {
+    async syncOnSessionStart(ctx?: ModelRuntimeContextLike) {
       overrideActive = false;
       overrideSource = undefined;
       applyingInternalSwitch = false;
-      modelsStamp = readStatStamp(modelsJsonPath(deps.getAgentDir()));
+      stagedBaseline = undefined;
+      turnModelWarning = undefined;
+      const available = await refreshAvailableModels(ctx);
       settingsStamp = readStatStamp(settingsJsonPath(deps.getAgentDir()));
       activeModelMirror = ctx?.model;
-      const diskBaseline = resolveFromDiskDefaults(ctx);
+      const diskResult = resolveFromDiskDefaults(available);
+      diskDefaultWarning = diskResult.warning;
+      pendingDiskDefault = Boolean(diskResult.warning);
       if (ctx?.model) {
         baseline = {
           model: ctx.model,
-          thinking: getCurrentThinking() ?? diskBaseline?.thinking,
+          thinking: getCurrentThinking() ?? diskResult.baseline?.thinking,
         };
       } else {
-        baseline = diskBaseline;
+        baseline = diskResult.baseline;
       }
+      const warning = composeWarning();
+      return warning ? { warning } : {};
     },
 
     onExternalModelSelect(model: RuntimeModelLike | undefined, _ctx?: ModelRuntimeContextLike) {
@@ -563,22 +671,32 @@ export function createSessionModelRouter(deps: {
       };
       overrideActive = false;
       overrideSource = undefined;
+      stagedBaseline = undefined;
+      diskDefaultWarning = undefined;
+      turnModelWarning = undefined;
+      pendingDiskDefault = false;
     },
 
     getAvailableModels,
 
+    refreshAvailableModels,
+
     getActiveState(ctx?: ModelRuntimeContextLike) {
+      const warning = composeWarning();
       return {
         activeModel: getCurrentModel(ctx) ?? baseline?.model,
         activeThinking: getCurrentThinking() ?? baseline?.thinking,
         baseline: baseline ? { ...baseline } : undefined,
         overrideActive,
         ...(overrideActive && overrideSource ? { overrideSource } : {}),
+        ...(warning ? { warning } : {}),
       };
     },
 
     async switchGlobalModel(spec, ctx, opts) {
-      const available = getAvailableModels(ctx);
+      const available = await refreshAvailableModels(ctx);
+      const hasAuthoritativeRegistry =
+        typeof ctx?.modelRegistry?.getAvailable === "function";
       const outcome = resolveModelFromAvailable(spec, available);
       let targetModel: RuntimeModelLike | undefined;
       let targetThinking: ThinkingLevel | undefined;
@@ -602,10 +720,23 @@ export function createSessionModelRouter(deps: {
             persisted: false,
           };
         }
-        targetModel = {
-          provider: parsed.modelQuery.slice(0, slash).trim(),
-          id: parsed.modelQuery.slice(slash + 1).trim(),
-        };
+        const provider = parsed.modelQuery.slice(0, slash).trim();
+        const id = parsed.modelQuery.slice(slash + 1).trim();
+        const registered = ctx?.modelRegistry?.find?.(provider, id);
+        if (registered) {
+          targetModel = registered;
+        } else if (
+          hasAuthoritativeRegistry &&
+          typeof deps.pi.setModel === "function"
+        ) {
+          return {
+            ok: false,
+            error: `Model "${provider}/${id}" is not available in the host registry; check models.json and provider auth.`,
+            persisted: false,
+          };
+        } else {
+          targetModel = { provider, id };
+        }
         targetThinking = parsed.thinking;
       } else {
         const hint =
@@ -614,6 +745,39 @@ export function createSessionModelRouter(deps: {
           ok: false,
           error: `Model not found: "${outcome.query}".${hint}`,
           persisted: false,
+        };
+      }
+
+      if (opts?.deferApply) {
+        const resolvedThinking =
+          targetThinking ?? baseline?.thinking ?? getCurrentThinking();
+        stagedBaseline = {
+          model: targetModel,
+          ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
+        };
+        diskDefaultWarning = undefined;
+        pendingDiskDefault = false;
+
+        let persisted = false;
+        if (opts.persistDefault !== false) {
+          await writeHostModelDefaults(
+            {
+              provider: targetModel.provider,
+              id: targetModel.id,
+              thinking: targetThinking,
+            },
+            deps.getAgentDir(),
+          );
+          settingsStamp = readStatStamp(settingsJsonPath(deps.getAgentDir()));
+          persisted = true;
+        }
+
+        return {
+          ok: true,
+          stagedForNextTurn: true,
+          model: targetModel,
+          thinking: targetThinking ?? resolvedThinking,
+          persisted,
         };
       }
 
@@ -629,6 +793,13 @@ export function createSessionModelRouter(deps: {
             };
           }
           activeModelMirror = targetModel;
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            error: `Host Pi rejected model "${canonicalModelId(targetModel)}": ${reason}`,
+            persisted: false,
+          };
         } finally {
           applyingInternalSwitch = false;
         }
@@ -644,8 +815,12 @@ export function createSessionModelRouter(deps: {
         model: targetModel,
         thinking: targetThinking ?? getCurrentThinking() ?? baseline?.thinking,
       };
+      stagedBaseline = undefined;
       overrideActive = false;
       overrideSource = undefined;
+      diskDefaultWarning = undefined;
+      turnModelWarning = undefined;
+      pendingDiskDefault = false;
 
       let persisted = false;
       if (opts?.persistDefault !== false) {
@@ -670,18 +845,35 @@ export function createSessionModelRouter(deps: {
     },
 
     async ensureTurnModel({ scopeModel, personaModel, personaThinking, ctx }) {
-      const available = getAvailableModels(ctx);
+      const available = await refreshAvailableModels(ctx);
 
       const sPath = settingsJsonPath(deps.getAgentDir());
       const nextSettingsStamp = readStatStamp(sPath);
+      const settingsChanged = !sameStamp(settingsStamp, nextSettingsStamp);
       let diskBaselineChanged = false;
-      if (!sameStamp(settingsStamp, nextSettingsStamp)) {
+
+      if (settingsChanged) {
+        stagedBaseline = undefined;
         const hadPriorStamp = settingsStamp !== undefined;
         settingsStamp = nextSettingsStamp;
-        const fromDisk = resolveFromDiskDefaults(ctx);
-        if (fromDisk && (hadPriorStamp || !baseline)) {
-          baseline = fromDisk;
+        const fromDisk = resolveFromDiskDefaults(available);
+        diskDefaultWarning = fromDisk.warning;
+        pendingDiskDefault = Boolean(fromDisk.warning);
+        if (fromDisk.baseline && (hadPriorStamp || !baseline)) {
+          baseline = fromDisk.baseline;
           diskBaselineChanged = hadPriorStamp;
+        }
+      } else if (stagedBaseline) {
+        baseline = stagedBaseline;
+        stagedBaseline = undefined;
+        diskBaselineChanged = true;
+      } else if (pendingDiskDefault) {
+        const fromDisk = resolveFromDiskDefaults(available);
+        diskDefaultWarning = fromDisk.warning;
+        pendingDiskDefault = Boolean(fromDisk.warning);
+        if (fromDisk.baseline) {
+          baseline = fromDisk.baseline;
+          diskBaselineChanged = true;
         }
       }
 
@@ -721,36 +913,86 @@ export function createSessionModelRouter(deps: {
           desiredFallbackThinking,
         );
         if (outcome.status !== "matched") {
-          const reason =
+          turnModelWarning =
             outcome.status === "ambiguous"
               ? `Ambiguous ${desiredSource} model "${desiredSpec}" (${outcome.candidates.join(", ")})`
               : `Unknown ${desiredSource} model "${desiredSpec}"`;
-          return { switched: false, source: "none", warning: reason };
+          const warning = composeWarning();
+          return {
+            switched: false,
+            source: "none",
+            ...(warning ? { warning } : {}),
+          };
         }
-        const switched = await applyRuntimeTarget(
+        const applied = await applyRuntimeTarget(
           {
             model: outcome.model,
             thinking: outcome.thinking ?? baseline?.thinking,
           },
           ctx,
         );
+        if (!applied.ok) {
+          turnModelWarning = applied.error;
+          const warning = composeWarning();
+          return {
+            switched: false,
+            source: "none",
+            ...(warning ? { warning } : {}),
+          };
+        }
+        turnModelWarning = undefined;
         overrideActive = true;
         overrideSource = desiredSource;
-        return { switched, source: desiredSource };
+        const warning = composeWarning();
+        return {
+          switched: applied.changed,
+          source: desiredSource,
+          ...(warning ? { warning } : {}),
+        };
       }
 
       if ((overrideActive || diskBaselineChanged) && baseline) {
-        const switched = await applyRuntimeTarget(baseline, ctx, {
+        const applied = await applyRuntimeTarget(baseline, ctx, {
           restoreUndefinedThinkingToOff: true,
         });
+        if (!applied.ok) {
+          turnModelWarning = applied.error;
+          if (diskBaselineChanged && !overrideActive) {
+            const curr = ctx?.model ?? activeModelMirror;
+            if (curr) {
+              baseline = {
+                model: curr,
+                thinking: getCurrentThinking() ?? baseline.thinking,
+              };
+            }
+          }
+          const warning = composeWarning();
+          return {
+            switched: false,
+            source: "none",
+            ...(warning ? { warning } : {}),
+          };
+        }
+        turnModelWarning = undefined;
         overrideActive = false;
         overrideSource = undefined;
-        return { switched, source: "baseline" };
+        const warning = composeWarning();
+        return {
+          switched: applied.changed,
+          source: "baseline",
+          ...(warning ? { warning } : {}),
+        };
       }
 
+      turnModelWarning = undefined;
       overrideActive = false;
       overrideSource = undefined;
-      return { switched: false, source: "none" };
+      const warning = composeWarning();
+      return {
+        switched: false,
+        source: "none",
+        ...(warning ? { warning } : {}),
+      };
     },
   };
 }

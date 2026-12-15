@@ -35,7 +35,7 @@ import {
   createSessionModelRouter,
   formatModelSpec,
   resolveModelFromAvailable,
-  writeHostModelDefaults,
+  type ModelRuntimeContextLike,
   type RuntimeModelLike,
 } from "./models.ts";
 import {
@@ -433,6 +433,7 @@ export default function pokeStyleExtension(
   let configLoaded = false;
   let lastSeenRevision = -1;
   let lastConfigParseError: string | undefined;
+  let lastModelWarning: string | undefined;
   let lastCtx: ExtensionContext | undefined;
   const convStates = new Map<string, ConversationTurnState>();
   let lastConvKey = "local:default";
@@ -452,6 +453,19 @@ export default function pokeStyleExtension(
   let unregisterObEventHandler: (() => void) | undefined;
 
   const resolvedAgentDir = () => resolveAgentDir(extOptions?.agentDir);
+  const asModelCtx = (
+    c: ExtensionContext | undefined,
+  ): ModelRuntimeContextLike | undefined =>
+    c as unknown as ModelRuntimeContextLike | undefined;
+  const formatCurrentStatus = (
+    cfg: Pick<PokeConfig, "enabled" | "persona">,
+    lintCount = 0,
+  ): string => {
+    if (lintCount > 0) return `poke lint ${lintCount}`;
+    if (lastConfigParseError) return `poke config warn: ${lastConfigParseError}`;
+    if (lastModelWarning) return `poke model warn: ${lastModelWarning}`;
+    return formatActiveStatus(cfg, extOptions?.agentDir);
+  };
 
   const telegramCtrl: TelegramBubbleController = createTelegramBubbleFetch({
     ackDelayMs: extOptions?.ackDelayMs,
@@ -708,12 +722,7 @@ export default function pokeStyleExtension(
           else refreshRuntime();
         }
       }
-      setStatus(
-        lastCtx,
-        loaded.parseError
-          ? `poke config warn: ${loaded.parseError}`
-          : formatActiveStatus(config, extOptions?.agentDir),
-      );
+      setStatus(lastCtx, formatCurrentStatus(config));
       return true;
     }
     if (loaded.parseError) {
@@ -738,13 +747,14 @@ export default function pokeStyleExtension(
       scopeModel: effective.enabled ? effective.model : undefined,
       personaModel: resolvedP?.model,
       personaThinking: resolvedP?.thinking,
-      ctx: ctx as unknown as {
-        model?: RuntimeModelLike;
-        modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-      },
+      ctx: asModelCtx(ctx),
     });
-    if (modelRes.warning) {
-      setStatus(ctx ?? lastCtx, `poke model warn: ${modelRes.warning}`);
+    const prevModelWarn = lastModelWarning;
+    lastModelWarning = modelRes.warning;
+    if (lastModelWarning) {
+      setStatus(ctx ?? lastCtx, `poke model warn: ${lastModelWarning}`);
+    } else if (prevModelWarn) {
+      setStatus(ctx ?? lastCtx, formatCurrentStatus(effective));
     }
     return effective;
   };
@@ -767,12 +777,7 @@ export default function pokeStyleExtension(
         resolvedPersonaId: resolvedP?.id ?? null,
         lastScopeKey: lastConvKey,
         ...(lastConfigParseError ? { parseError: lastConfigParseError } : {}),
-        model: modelRouter.getActiveState(
-          lastCtx as unknown as {
-            model?: RuntimeModelLike;
-            modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-          },
-        ),
+        model: modelRouter.getActiveState(asModelCtx(lastCtx)),
       };
     },
     async patchConfig(patch: Record<string, unknown>, opts?: { scope?: string }) {
@@ -852,7 +857,7 @@ export default function pokeStyleExtension(
           pendingRuntimeRefresh = false;
           refreshRuntime();
         }
-        setStatus(lastCtx, formatActiveStatus(config, extOptions?.agentDir));
+        setStatus(lastCtx, formatCurrentStatus(config));
       });
       return moduleEntry.getState(targetScope);
     },
@@ -867,48 +872,19 @@ export default function pokeStyleExtension(
         return { ok: false, error: "Model spec must not be empty." };
       }
       const isBusy = isTurnInFlight(lastCtx);
-
-      if (isBusy) {
-        const available = modelRouter.getAvailableModels(
-          lastCtx as unknown as {
-            model?: RuntimeModelLike;
-            modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-          },
-        );
-        const match = resolveModelFromAvailable(spec, available);
-        if (match.status !== "matched") {
-          return {
-            ok: false,
-            error:
-              match.status === "ambiguous"
-                ? `Ambiguous model "${match.query}" (${match.candidates.join(", ")})`
-                : `Model not found: "${match.query}"`,
-          };
+      const modelCtx = asModelCtx(lastCtx);
+      const res = await modelRouter.switchGlobalModel(spec, modelCtx, {
+        ...opts,
+        deferApply: isBusy,
+      });
+      if (res.ok) {
+        const prevWarn = lastModelWarning;
+        lastModelWarning = modelRouter.getActiveState(modelCtx).warning;
+        if (prevWarn && !lastModelWarning) {
+          setStatus(lastCtx, formatCurrentStatus(config));
         }
-        await writeHostModelDefaults(
-          {
-            provider: match.model.provider,
-            id: match.model.id,
-            thinking: match.thinking,
-          },
-          extOptions?.agentDir,
-        );
-        return {
-          ok: true,
-          stagedForNextTurn: true,
-          model: match.model,
-          thinking: match.thinking,
-        };
       }
-
-      return modelRouter.switchGlobalModel(
-        spec,
-        lastCtx as unknown as {
-          model?: RuntimeModelLike;
-          modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-        },
-        opts,
-      );
+      return res;
     },
   };
 
@@ -1100,25 +1076,17 @@ export default function pokeStyleExtension(
     activeTurnConfig = undefined;
     pendingRuntimeRefresh = false;
     sessionTimeZone = undefined;
-    modelRouter.syncOnSessionStart(
-      ctx as unknown as {
-        model?: RuntimeModelLike;
-        modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-      },
-    );
+    const startModel = await modelRouter.syncOnSessionStart(asModelCtx(ctx));
+    lastModelWarning = startModel.warning;
     disarmAll();
     refreshRuntime();
-    setStatus(
-      ctx,
-      loaded.parseError
-        ? `poke config warn: ${loaded.parseError}`
-        : formatActiveStatus(config, extOptions?.agentDir),
-    );
+    setStatus(ctx, formatCurrentStatus(config));
   });
 
   pi.on("session_shutdown", async () => {
     unregisterModule();
     lastCtx = undefined;
+    lastModelWarning = undefined;
     activeBusyPlatform = undefined;
     activeTurnConfig = undefined;
     pendingRuntimeRefresh = false;
@@ -1137,13 +1105,13 @@ export default function pokeStyleExtension(
   pi.on("model_select", async (event, ctx) => {
     if (ctx) lastCtx = ctx;
     const selected = (event as { model?: RuntimeModelLike }).model;
-    modelRouter.onExternalModelSelect(
-      selected,
-      ctx as unknown as {
-        model?: RuntimeModelLike;
-        modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-      },
-    );
+    const modelCtx = asModelCtx(ctx);
+    const prevWarn = lastModelWarning;
+    modelRouter.onExternalModelSelect(selected, modelCtx);
+    lastModelWarning = modelRouter.getActiveState(modelCtx).warning;
+    if (prevWarn && !lastModelWarning) {
+      setStatus(ctx ?? lastCtx, formatCurrentStatus(config));
+    }
   });
 
   pi.on("input", async (event, ctx) => {
@@ -1185,21 +1153,17 @@ export default function pokeStyleExtension(
         const extMem = getExternalMemoryProvider(resolvedAgentDir());
         const mem = extMem ? extMem.inspectMemory({ prompt: lastRawPrompt }) : inspectWorkspaceMemory(extOptions?.agentDir);
         const pendingLint = convStates.get(lastConvKey)?.previousIssues.length ?? 0;
-        const mState = modelRouter.getActiveState(
-          ctx as unknown as {
-            model?: RuntimeModelLike;
-            modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-          },
-        );
+        const mState = modelRouter.getActiveState(asModelCtx(ctx));
         const modelLabel = mState.activeModel
           ? `${formatModelSpec(mState.activeModel, mState.activeThinking)}${
               mState.overrideActive ? ` (${mState.overrideSource} override)` : ""
             }`
           : "host-default";
         const scopeCount = Object.keys(config.scopes ?? {}).length;
-        const errSuffix = lastConfigParseError
-          ? `; config warning: ${lastConfigParseError}`
-          : "";
+        const errSuffix = [
+          lastConfigParseError ? `; config warning: ${lastConfigParseError}` : "",
+          mState.warning ? `; model warning: ${mState.warning}` : "",
+        ].join("");
         const personaMemSuffix =
           extMem && "personaItems" in mem && Array.isArray(mem.personaItems) && mem.personaRelPath
             ? `, persona=${mem.personaItems.length}`
@@ -1557,11 +1521,8 @@ export default function pokeStyleExtension(
           "--persona",
           "-p",
         ]);
-        const modelCtx = ctx as unknown as {
-          model?: RuntimeModelLike;
-          modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-        };
-        const available = modelRouter.getAvailableModels(modelCtx);
+        const modelCtx = asModelCtx(ctx);
+        const available = await modelRouter.refreshAvailableModels(modelCtx);
 
         if (!modelArg || modelArg.toLowerCase() === "list" || modelArg.toLowerCase() === "status") {
           const st = modelRouter.getActiveState(modelCtx);
@@ -1757,13 +1718,12 @@ export default function pokeStyleExtension(
             typeof parsed.patch.model === "string" &&
             parsed.patch.model.trim()
           ) {
-            const available = modelRouter.getAvailableModels(
-              ctx as unknown as {
-                model?: RuntimeModelLike;
-                modelRegistry?: { refresh?: () => void; getAvailable?: () => RuntimeModelLike[] };
-              },
-            );
-            if (available.length > 0) {
+            const modelCtx = asModelCtx(ctx);
+            const available = await modelRouter.refreshAvailableModels(modelCtx);
+            if (
+              typeof modelCtx?.modelRegistry?.getAvailable === "function" ||
+              available.length > 0
+            ) {
               const mRes = resolveModelFromAvailable(parsed.patch.model, available);
               if (mRes.status !== "matched") {
                 ctx.ui.notify(
@@ -2254,13 +2214,7 @@ export default function pokeStyleExtension(
       }
     }
 
-    if (issues.length > 0) {
-      setStatus(ctx, `poke lint ${issues.length}`);
-    } else if (lastConfigParseError) {
-      setStatus(ctx, `poke config warn: ${lastConfigParseError}`);
-    } else {
-      setStatus(ctx, formatActiveStatus(snap, extOptions?.agentDir));
-    }
+    setStatus(ctx, formatCurrentStatus(snap, issues.length));
 
     if (lastTurnPlatform && snap[lastTurnPlatform].bubbles) {
       const ctrl = controllers[lastTurnPlatform];
