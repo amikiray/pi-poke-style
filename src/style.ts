@@ -8,19 +8,24 @@ import {
   extractConversationScopeKey,
   extractPromptTime,
   formatWebScopeKey,
+  formatWeChatScopeKey,
   isOneBotPrompt,
   isTelegramPrompt,
   isWebPrompt,
+  isWeChatPrompt,
   parseOneBotEnvelopeRoute,
   parseWebEnvelopeRoute,
+  parseWeChatEnvelopeRoute,
   stripChatEnvelope,
   stripOneBotEnvelope,
   stripTelegramEnvelope,
   stripWebEnvelope,
+  stripWeChatEnvelope,
   type EnvelopePlatformId,
   type OneBotEnvelopeRouteHint,
   type ParsedPromptTime,
   type WebEnvelopeRouteHint,
+  type WeChatEnvelopeRouteHint,
 } from "./envelope.ts";
 import { extractRecentAssistantHooks, formatLintFeedback, type LintIssue } from "./lint.ts";
 import { loadWorkspaceMemoryBlock } from "./memory.ts";
@@ -30,7 +35,6 @@ import {
   type Persona,
   type PersonaLookupOptions,
 } from "./personas.ts";
-import type { ChatPlatformId } from "./platforms/types.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
@@ -78,19 +82,24 @@ export {
   extractConversationScopeKey,
   extractPromptTime,
   formatWebScopeKey,
+  formatWeChatScopeKey,
   isOneBotPrompt,
   isTelegramPrompt,
   isWebPrompt,
+  isWeChatPrompt,
   parseOneBotEnvelopeRoute,
   parseWebEnvelopeRoute,
+  parseWeChatEnvelopeRoute,
   stripChatEnvelope,
   stripOneBotEnvelope,
   stripTelegramEnvelope,
   stripWebEnvelope,
+  stripWeChatEnvelope,
   type EnvelopePlatformId,
   type OneBotEnvelopeRouteHint,
   type ParsedPromptTime,
   type WebEnvelopeRouteHint,
+  type WeChatEnvelopeRouteHint,
 };
 
 function timeOfDayBucket(hour: number, minute: number): string {
@@ -189,6 +198,7 @@ function workProgressNotes(progressBubbles: boolean): string {
 function platformDeliveryNotes(
   platform: EnvelopePlatformId,
   progressBubbles?: boolean,
+  bubblesEnabled = true,
 ): string {
   const progressLine =
     progressBubbles !== undefined ? [workProgressNotes(progressBubbles)] : [];
@@ -217,6 +227,21 @@ function platformDeliveryNotes(
     ].join("\n");
   }
 
+  if (platform === "wechat") {
+    const bubbleLine = bubblesEnabled
+      ? "- Default to 1 crisp single-sentence bubble (~5–22 Chinese chars) when one understated line lands cleanly; use a blank line to split into 2 short bubbles only when there is a genuinely distinct second thought."
+      : "- Single-message UIA delivery is active: keep your reply in one compact, natural message (~5–30 Chinese chars for casual banter) without splitting into multi-bubble paragraphs unless listing concrete items.";
+    return [
+      "",
+      "WeChat delivery notes:",
+      "- Plain assistant text is delivered straight to the active WeChat chat automatically; do NOT call `wechat_send` just to reply to the current conversation. Call `wechat_send` only when sending a local file (`filePath`) or messaging a different target alias.",
+      "- Headless lookup rule: never load `browser-skill` / `bsk` during WeChat turns; use `web_search` / `fetch_content` / `fetch_acg_live` directly in 1–2 quick calls.",
+      bubbleLine,
+      "- Plain-text chat formatting: never use Markdown headings (`#`), bold asterisks (`**...**`), or `[text](url)` link syntax in WeChat replies because WeChat desktop renders them literally.",
+      ...progressLine,
+    ].join("\n");
+  }
+
   return [
     "",
     "OneBot delivery notes:",
@@ -236,6 +261,7 @@ export function buildStyleSection(opts: {
   recentReplies?: string[];
   recentUserTexts?: string[];
   platform?: EnvelopePlatformId | null;
+  platformBubbles?: boolean;
   progressBubbles?: boolean;
   telegram?: boolean;
   localTime?: string;
@@ -307,7 +333,13 @@ export function buildStyleSection(opts: {
     opts.platform !== undefined ? opts.platform : opts.telegram ? "telegram" : null;
 
   if (effectivePlatform) {
-    parts.push(platformDeliveryNotes(effectivePlatform, opts.progressBubbles));
+    parts.push(
+      platformDeliveryNotes(
+        effectivePlatform,
+        opts.progressBubbles,
+        opts.platformBubbles ?? true,
+      ),
+    );
   } else if (opts.progressBubbles !== undefined) {
     parts.push("\n" + workProgressNotes(opts.progressBubbles));
   }

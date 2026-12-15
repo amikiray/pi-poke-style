@@ -72,6 +72,7 @@ import {
   isWebPrompt,
   parseOneBotEnvelopeRoute,
   parseWebEnvelopeRoute,
+  parseWeChatEnvelopeRoute,
   type EnvelopePlatformId,
 } from "./style.ts";
 import {
@@ -87,6 +88,10 @@ import {
   steerIdentityKey,
   telegramMessageHasMedia,
 } from "./telegram-steer.ts";
+import {
+  createWeChatBubbleController,
+  type WeChatBubbleController,
+} from "./wechat/delivery-controller.ts";
 
 const POKE_SECTION = "poke_style";
 const POKE_OPEN = `<${POKE_SECTION}>`;
@@ -94,7 +99,7 @@ const POKE_CLOSE = `</${POKE_SECTION}>`;
 const STANDALONE_BLOCK_RE = /(?:^|\r?\n+)<poke_style>\r?\n[\s\S]*?\r?\n<\/poke_style>(?:\r?\n+|$)/g;
 const MAX_ACTIVE_CONVERSATIONS = 64;
 
-const PLATFORM_IDS: readonly ChatPlatformId[] = ["telegram", "onebot"];
+const PLATFORM_IDS: readonly ChatPlatformId[] = ["telegram", "onebot", "wechat"];
 const DISABLED_PLATFORM_FLAGS: PlatformFeatureConfig = {
   bubbles: false,
   steer: false,
@@ -454,10 +459,15 @@ export default function pokeStyleExtension(
   const onebotCtrl: OneBotBubbleController = createOneBotBubbleController({
     ackDelayMs: extOptions?.ackDelayMs,
   });
+  const wechatCtrl: WeChatBubbleController = createWeChatBubbleController({
+    agentDir: extOptions?.agentDir,
+    ackDelayMs: extOptions?.ackDelayMs,
+  });
 
   const controllers: Record<ChatPlatformId, PlatformTransportController> = {
     telegram: telegramCtrl,
     onebot: onebotCtrl,
+    wechat: wechatCtrl,
   };
 
   const modelRouter = createSessionModelRouter({
@@ -471,7 +481,7 @@ export default function pokeStyleExtension(
 
   const currentTurnOrGlobalConfig = (): Pick<
     EffectivePokeConfig,
-    "enabled" | "persona" | "telegram" | "onebot"
+    "enabled" | "persona" | "telegram" | "onebot" | "wechat"
   > => activeTurnConfig ?? config;
 
   const isTurnInFlight = (ctx?: ExtensionContext): boolean => {
@@ -625,6 +635,16 @@ export default function pokeStyleExtension(
     }
   };
 
+  const syncWeChatTransport = (): void => {
+    wechatCtrl.configure(config.wechat);
+    wechatCtrl.setStyleActive(config.enabled);
+    if (canPlatformBeActiveInAnyScope(config, "wechat")) {
+      wechatCtrl.install();
+    } else {
+      wechatCtrl.uninstall();
+    }
+  };
+
   const disarmAll = (): void => {
     for (const id of PLATFORM_IDS) controllers[id].disarm();
   };
@@ -639,6 +659,7 @@ export default function pokeStyleExtension(
     }
     syncTelegramTransport();
     syncOneBotTransport();
+    syncWeChatTransport();
   };
 
   const endAllTurns = (): void => {
@@ -782,6 +803,10 @@ export default function pokeStyleExtension(
             patch.onebot && typeof patch.onebot === "object"
               ? { ...config.onebot, ...(patch.onebot as Partial<OneBotFeatureConfig>) }
               : config.onebot;
+          const nextWx =
+            patch.wechat && typeof patch.wechat === "object"
+              ? { ...config.wechat, ...(patch.wechat as Partial<PlatformFeatureConfig>) }
+              : config.wechat;
           const nextWeb =
             patch.web && typeof patch.web === "object"
               ? { ...config.web, ...(patch.web as Partial<PlatformFeatureConfig>) }
@@ -795,6 +820,7 @@ export default function pokeStyleExtension(
             ...patch,
             telegram: nextTg,
             onebot: nextOb,
+            wechat: nextWx,
             web: nextWeb,
             personaModels: nextPersonaModels,
           });
@@ -1040,6 +1066,7 @@ export default function pokeStyleExtension(
   };
 
   onebotCtrl.install();
+  wechatCtrl.install();
 
   pi.on("session_start", async (_event, ctx) => {
     lastCtx = ctx;
@@ -1089,6 +1116,7 @@ export default function pokeStyleExtension(
     unregisterTgUpdateHandler = undefined;
     disarmAll();
     endAllTurns();
+    wechatCtrl.uninstall();
     onebotCtrl.uninstall();
     telegramCtrl.uninstall();
   });
@@ -1118,7 +1146,7 @@ export default function pokeStyleExtension(
 
   pi.registerCommand("poke", {
     description:
-      "Poke-style tone, persona & model routing: /poke on|off|status|progress [ack|bubbles|on|off]|bubbles|tui|telegram|onebot|web|persona [list|<name>|none] [--scope <k>]|model [list|<spec>|clear] [--scope <k>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
+      "Poke-style tone, persona & model routing: /poke on|off|status|progress [ack|bubbles|on|off]|bubbles|tui|telegram|onebot|wechat|web|persona [list|<name>|none] [--scope <k>]|model [list|<spec>|clear] [--scope <k>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
     handler: async (args, ctx) => {
       lastCtx = ctx;
       refreshConfigFromDisk();
@@ -1138,6 +1166,7 @@ export default function pokeStyleExtension(
             : `${config.persona} (missing)`;
         const tg = config.telegram;
         const ob = config.onebot;
+        const wx = config.wechat;
         const usersLabel = ob.allowedUsers.length > 0 ? ob.allowedUsers.length : "all";
         const groupsLabel = ob.allowedGroups.length > 0 ? ob.allowedGroups.length : "all";
         const extMem = getExternalMemoryProvider(resolvedAgentDir());
@@ -1172,7 +1201,7 @@ export default function pokeStyleExtension(
             ob.bubbles ? "on" : "off"
           }, steer=${ob.steer ? "on" : "off"}, ack=${ob.slowAck ? "on" : "off"}, progress=${ob.progressBubbles ? "bubbles" : "ack"}, punct=${
             ob.normalizePunctuation ? "on" : "off"
-          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); web (bubbles=${wb.bubbles ? "on" : "off"}, steer=${wb.steer ? "on" : "off"}, ack=${wb.slowAck ? "on" : "off"}, progress=${wb.progressBubbles ? "bubbles" : "ack"}, punct=${wb.normalizePunctuation ? "on" : "off"}); pending lint issues: ${pendingLint}${errSuffix}`,
+          }, at=${ob.groupRequireAt ? "on" : "off"}, users=${usersLabel}, groups=${groupsLabel}); wechat (bubbles=${wx.bubbles ? "on" : "off"}, steer=${wx.steer ? "on" : "off"}, ack=${wx.slowAck ? "on" : "off"}, progress=${wx.progressBubbles ? "bubbles" : "ack"}, punct=${wx.normalizePunctuation ? "on" : "off"}); web (bubbles=${wb.bubbles ? "on" : "off"}, steer=${wb.steer ? "on" : "off"}, ack=${wb.slowAck ? "on" : "off"}, progress=${wb.progressBubbles ? "bubbles" : "ack"}, punct=${wb.normalizePunctuation ? "on" : "off"}); pending lint issues: ${pendingLint}${errSuffix}`,
           "info",
         );
         return;
@@ -1201,7 +1230,7 @@ export default function pokeStyleExtension(
             onebot: { bubbles: true },
             web: { bubbles: true },
           });
-          ctx.ui.notify("bubbles on (terminal + telegram + onebot + web)", "info");
+          ctx.ui.notify("bubbles on (terminal + telegram + onebot + web; use /poke wechat bubbles on for WeChat UIA)", "info");
           return;
         }
         if (sub === "off") {
@@ -1209,10 +1238,11 @@ export default function pokeStyleExtension(
             terminalBubbles: false,
             telegram: { bubbles: false },
             onebot: { bubbles: false },
+            wechat: { bubbles: false },
             web: { bubbles: false },
           });
           disarmAll();
-          ctx.ui.notify("bubbles off (terminal + telegram + onebot + web)", "info");
+          ctx.ui.notify("bubbles off (terminal + telegram + onebot + wechat + web)", "info");
           return;
         }
       }
@@ -1256,6 +1286,9 @@ export default function pokeStyleExtension(
               onebot: {
                 progressBubbles: parsed,
                 ...(isAckExplicit ? { slowAck: true } : {}),
+              },
+              wechat: {
+                progressBubbles: parsed,
               },
               web: {
                 progressBubbles: parsed,
@@ -1314,6 +1347,50 @@ export default function pokeStyleExtension(
           if (targetKey === "bubbles" && !parsedVal) telegramCtrl.disarm();
           await moduleEntry.patchConfig({ telegram: { [targetKey]: parsedVal } });
           ctx.ui.notify(`telegram.${feature} ${parsedVal ? "on" : "off"}`, "info");
+          return;
+        }
+      }
+
+      if (cmd === "wechat" || cmd === "wx") {
+        const subParts = rest ? rest.toLowerCase().split(/\s+/) : [];
+        const feature = subParts[0] ?? "";
+        const val = subParts[1] ?? "";
+        if (feature === "on" || feature === "off") {
+          const on = feature === "on";
+          if (!on) {
+            if (activeBusyPlatform === "wechat") activeBusyPlatform = undefined;
+            wechatCtrl.endTurn();
+            wechatCtrl.disarm();
+          }
+          await moduleEntry.patchConfig({
+            wechat: {
+              ...(on ? {} : { bubbles: false, slowAck: false, progressBubbles: false }),
+              steer: on,
+              normalizePunctuation: on,
+            },
+          });
+          ctx.ui.notify(`wechat features ${on ? "on" : "off"}`, "info");
+          return;
+        }
+        const keyMap: Record<string, keyof PlatformFeatureConfig> = {
+          bubbles: "bubbles",
+          steer: "steer",
+          ack: "slowAck",
+          progress: "progressBubbles",
+          punct: "normalizePunctuation",
+        };
+        const targetKey = keyMap[feature];
+        const parsedVal =
+          targetKey === "progressBubbles"
+            ? val
+              ? parseProgressModeToken(val)
+              : !config.wechat.progressBubbles
+            : !val
+              ? !config.wechat[targetKey!]
+              : parseBoolToken(val);
+        if (targetKey && parsedVal !== undefined) {
+          await moduleEntry.patchConfig({ wechat: { [targetKey]: parsedVal } });
+          ctx.ui.notify(`wechat.${feature} ${parsedVal ? "on" : "off"}`, "info");
           return;
         }
       }
@@ -1879,7 +1956,7 @@ export default function pokeStyleExtension(
       }
 
       ctx.ui.notify(
-        "usage: /poke on|off|status|bubbles [on|off]|tui [on|off]|telegram [on|off|bubbles|steer|ack|punct] [on|off]|onebot [on|off|bubbles|steer|ack|punct|at|allow-user|allow-group] ...|persona [list|<name>|none] [--scope <key>]|model [list|<spec>|clear] [--scope <key>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
+        "usage: /poke on|off|status|bubbles [on|off]|tui [on|off]|telegram [on|off|bubbles|steer|ack|punct] [on|off]|onebot [on|off|bubbles|steer|ack|punct|at|allow-user|allow-group] ...|wechat [on|off|bubbles|steer|ack|progress|punct] [on|off]|web [on|off|bubbles|steer|ack|progress|punct] [on|off]|persona [list|<name>|none] [--scope <key>]|model [list|<spec>|clear] [--scope <key>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
         "warning",
       );
     },
@@ -1909,6 +1986,8 @@ export default function pokeStyleExtension(
       activeBusyPlatform = undefined;
       telegramCtrl.configure(DISABLED_PLATFORM_FLAGS);
       onebotCtrl.configure({ ...turnConfig.onebot, ...DISABLED_PLATFORM_FLAGS });
+      wechatCtrl.setStyleActive(false);
+      wechatCtrl.configure(DISABLED_PLATFORM_FLAGS);
       for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
       if (options.sections) delete options.sections[POKE_SECTION];
       if (options.forceSystemPrompt && options.forceSystemPrompt.includes(POKE_OPEN)) {
@@ -1918,13 +1997,16 @@ export default function pokeStyleExtension(
     }
 
     const obRoute = parseOneBotEnvelopeRoute(prompt);
+    const wxRoute = parseWeChatEnvelopeRoute(prompt);
     const webRoute = parseWebEnvelopeRoute(prompt);
     lastTurnGroupId =
       obRoute?.chatType === "group" || obRoute?.groupId
         ? obRoute.groupId || "public"
-        : webRoute?.isGroup
-          ? webRoute.groupId || webRoute.guestId || webRoute.threadId || "public"
-          : undefined;
+        : wxRoute && (wxRoute.chatType === "group" || !wxRoute.isOwner)
+          ? wxRoute.alias || "wechat-restricted"
+          : webRoute?.isGroup
+            ? webRoute.groupId || webRoute.guestId || webRoute.threadId || "public"
+            : undefined;
     const convState = getConversationState(convStates, lastConvKey);
 
     lastUserFeatures = featuresFromPrompt(prompt);
@@ -1932,6 +2014,8 @@ export default function pokeStyleExtension(
 
     telegramCtrl.configure(turnConfig.telegram);
     onebotCtrl.configure(turnConfig.onebot);
+    wechatCtrl.setStyleActive(true);
+    wechatCtrl.configure(turnConfig.wechat);
 
     if (lastTurnPlatform && anyPlatformFeatureEnabled(turnConfig[lastTurnPlatform])) {
       activeBusyPlatform = lastTurnPlatform;
@@ -1953,11 +2037,15 @@ export default function pokeStyleExtension(
     const envelopePlatform: EnvelopePlatformId | null =
       lastTurnPlatform ?? (isWebPrompt(prompt) ? "web" : null);
     const deliveryPlatform: EnvelopePlatformId | null =
-      lastTurnPlatform && turnConfig[lastTurnPlatform].bubbles
-        ? lastTurnPlatform
-        : isWebPrompt(prompt) && turnConfig.web.bubbles
-          ? "web"
-          : null;
+      lastTurnPlatform === "wechat"
+        ? "wechat"
+        : lastTurnPlatform && turnConfig[lastTurnPlatform].bubbles
+          ? lastTurnPlatform
+          : isWebPrompt(prompt) && turnConfig.web.bubbles
+            ? "web"
+            : null;
+    const platformBubbles =
+      deliveryPlatform !== null ? turnConfig[deliveryPlatform].bubbles : true;
     const turnProgressBubbles =
       envelopePlatform !== null
         ? turnConfig[envelopePlatform].progressBubbles
@@ -1972,6 +2060,7 @@ export default function pokeStyleExtension(
       recentReplies: convState.recentReplies,
       recentUserTexts: convState.recentUserTexts,
       platform: deliveryPlatform,
+      platformBubbles,
       progressBubbles: turnProgressBubbles,
       localTime: timeCtx.bucketLine,
       includeMemory: !hasExternalMemory,
@@ -2036,7 +2125,9 @@ export default function pokeStyleExtension(
         stepHadModelText = true;
         lastProgressPhrase = cleanSanitizedOutboundText(trimmed).trim();
         lastProgressAt = Date.now();
-        if (pFlags.bubbles && ctrl.installed) {
+        if (lastTurnPlatform === "wechat") {
+          wechatCtrl.deliverIntermediateProgress(currentStepText);
+        } else if (pFlags.bubbles && ctrl.installed) {
           ctrl.arm(currentStepText);
         }
       } else {
@@ -2116,7 +2207,9 @@ export default function pokeStyleExtension(
         const ctrl = controllers[lastTurnPlatform];
         if (pFlags.progressBubbles) {
           stepHadModelText = true;
-          if (pFlags.bubbles && ctrl.installed) {
+          if (lastTurnPlatform === "wechat") {
+            wechatCtrl.deliverIntermediateProgress(rawText);
+          } else if (pFlags.bubbles && ctrl.installed) {
             ctrl.arm(rawText);
           }
         } else {

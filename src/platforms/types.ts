@@ -1,6 +1,6 @@
 import type { ChatCapabilities, EnhancedMessageSink } from "../delivery-core.ts";
 
-export type ChatPlatformId = "telegram" | "onebot";
+export type ChatPlatformId = "telegram" | "onebot" | "wechat";
 
 export interface PlatformFeatureConfig {
   bubbles: boolean;

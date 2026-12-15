@@ -1,0 +1,409 @@
+import { cleanSanitizedOutboundText, toBubbles } from "../bubbles.ts";
+import { resolveAgentDir } from "../config.ts";
+import { BUBBLE_PAUSE_MS, pickAckPhrase } from "../delivery-core.ts";
+import { parseWeChatEnvelopeRoute, stripChatEnvelope } from "../envelope.ts";
+import type {
+  PlatformFeatureConfig,
+  PlatformTransportController,
+} from "../platforms/types.ts";
+import { normalizeChinesePunctuation, stripTrailingChatPeriod } from "../punctuation.ts";
+import { norm } from "../telegram/chunks.ts";
+import { richMarkdownToPlainText } from "../telegram/rich-to-plain.ts";
+
+const WECHAT_BUBBLE_CHAR_LIMIT = 1800;
+const BRIDGE_REGISTRY_KEY = "__piWeChatBridgeRegistry__";
+const STEER_TTL_MS = 120_000;
+
+interface WeChatBridgeSendResult {
+  status: "sent" | "rejected" | "failed" | "held";
+  reason: string | null;
+  uncertainDelivery: boolean;
+}
+
+interface WeChatBridgeEndpoint {
+  readonly agentDir: string;
+  getActiveTurnTarget():
+    | { chat: string; kind: "private" | "group"; scopeKey: string }
+    | undefined;
+  sendBridgeText(
+    chat: string,
+    text: string,
+    kind?: "reply" | "ack" | "progress",
+  ): Promise<WeChatBridgeSendResult>;
+}
+
+type WeChatStyleDeliverer = (opts: {
+  chat: string;
+  scopeKey: string;
+  rawText: string;
+  send: (bubbleText: string) => Promise<WeChatBridgeSendResult>;
+}) => Promise<{
+  handled: boolean;
+  sentCount?: number;
+  lastResult?: WeChatBridgeSendResult;
+}>;
+
+interface WeChatBridgeRegistryLike {
+  readonly version: 1;
+  registerEndpoint: (endpoint: WeChatBridgeEndpoint) => () => void;
+  getEndpoint: (agentDir: string) => WeChatBridgeEndpoint | undefined;
+  registerStyleDeliverer: (
+    agentDir: string,
+    deliverer: WeChatStyleDeliverer,
+  ) => () => void;
+  getStyleDeliverer: (agentDir: string) => WeChatStyleDeliverer | undefined;
+}
+
+function ensureSharedWeChatBridgeRegistry(): WeChatBridgeRegistryLike {
+  const g = globalThis as Record<string, unknown>;
+  const existing = g[BRIDGE_REGISTRY_KEY];
+  if (
+    existing &&
+    typeof existing === "object" &&
+    (existing as { version?: unknown }).version === 1
+  ) {
+    return existing as WeChatBridgeRegistryLike;
+  }
+
+  const endpoints = new Map<string, WeChatBridgeEndpoint>();
+  const deliverers = new Map<string, WeChatStyleDeliverer>();
+
+  const registry: WeChatBridgeRegistryLike = {
+    version: 1,
+    registerEndpoint(endpoint) {
+      const key = resolveAgentDir(endpoint.agentDir);
+      endpoints.set(key, endpoint);
+      return () => {
+        if (endpoints.get(key) === endpoint) endpoints.delete(key);
+      };
+    },
+    getEndpoint(agentDir) {
+      return endpoints.get(resolveAgentDir(agentDir));
+    },
+    registerStyleDeliverer(agentDir, deliverer) {
+      const key = resolveAgentDir(agentDir);
+      deliverers.set(key, deliverer);
+      return () => {
+        if (deliverers.get(key) === deliverer) deliverers.delete(key);
+      };
+    },
+    getStyleDeliverer(agentDir) {
+      return deliverers.get(resolveAgentDir(agentDir));
+    },
+  };
+
+  g[BRIDGE_REGISTRY_KEY] = registry;
+  return registry;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
+function chunkPlainSingleMessage(text: string, maxChars: number): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChars) return [trimmed];
+  const lines = trimmed.split("\n");
+  const chunks: string[] = [];
+  let current = "";
+  for (const line of lines) {
+    const candidate = current ? `${current}\n${line}` : line;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      chunks.push(current);
+      current = "";
+    }
+    if (line.length <= maxChars) {
+      current = line;
+    } else {
+      for (let i = 0; i < line.length; i += maxChars) {
+        chunks.push(line.slice(i, i + maxChars));
+      }
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+export interface WeChatBubbleController extends PlatformTransportController {
+  readonly platform: "wechat";
+  configure(features: Partial<PlatformFeatureConfig>): void;
+  setStyleActive(active: boolean): void;
+  deliverIntermediateProgress(rawText: string): void;
+}
+
+export function createWeChatBubbleController(options?: {
+  agentDir?: string;
+  ackDelayMs?: number;
+  bubblePauseMs?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+  nowFn?: () => number;
+  randomFn?: () => number;
+  features?: Partial<PlatformFeatureConfig>;
+}): WeChatBubbleController {
+  const resolvedDir = () => resolveAgentDir(options?.agentDir);
+  const ackDelayMs = options?.ackDelayMs ?? 10_000;
+  const bubblePauseMs = options?.bubblePauseMs ?? BUBBLE_PAUSE_MS;
+  const sleepFn = options?.sleepFn ?? defaultSleep;
+  const nowFn = options?.nowFn ?? Date.now;
+  const randomFn = options?.randomFn ?? Math.random;
+
+  let features: PlatformFeatureConfig = {
+    bubbles: false,
+    steer: true,
+    slowAck: false,
+    progressBubbles: false,
+    normalizePunctuation: true,
+    ...options?.features,
+  };
+
+  let styleActive = true;
+  let unregisterDeliverer: (() => void) | undefined;
+  let turnActive = false;
+  let activeChatAlias: string | undefined;
+  let activeUserText = "";
+  let visibleSentInTurn = false;
+  let lastAckPhrase = "";
+  let lastIntermediateNorm = "";
+  let ackTimer: ReturnType<typeof setTimeout> | undefined;
+  let inFlightAuxiliary: Promise<unknown> = Promise.resolve();
+  const steeredAt = new Map<string, number>();
+
+  const cancelPendingAck = (): void => {
+    if (ackTimer) {
+      clearTimeout(ackTimer);
+      ackTimer = undefined;
+    }
+  };
+
+  const formatSingleOutboundLine = (raw: string): string => {
+    const cleaned = cleanSanitizedOutboundText(raw);
+    let plain = richMarkdownToPlainText(cleaned).trim();
+    if (!plain) return "";
+    if (features.normalizePunctuation) {
+      plain = stripTrailingChatPeriod(normalizeChinesePunctuation(plain)).trim();
+    }
+    return plain;
+  };
+
+  const formatFinalOutboundMessages = (rawText: string): string[] => {
+    const cleaned = cleanSanitizedOutboundText(rawText).trim();
+    if (!cleaned) return [];
+
+    if (features.bubbles) {
+      const split = toBubbles(cleaned, {
+        limit: WECHAT_BUBBLE_CHAR_LIMIT,
+        splitSingleNewlines: false,
+      });
+      return split
+        .map((part) => formatSingleOutboundLine(part))
+        .filter((part) => part.length > 0);
+    }
+
+    let plain = richMarkdownToPlainText(cleaned).trim();
+    if (!plain) return [];
+    if (features.normalizePunctuation) {
+      plain = stripTrailingChatPeriod(normalizeChinesePunctuation(plain)).trim();
+    }
+    return chunkPlainSingleMessage(plain, WECHAT_BUBBLE_CHAR_LIMIT);
+  };
+
+  const resolveActiveChat = (): { endpoint: WeChatBridgeEndpoint; chat: string } | undefined => {
+    const endpoint = ensureSharedWeChatBridgeRegistry().getEndpoint(resolvedDir());
+    if (!endpoint) return undefined;
+    const chat = activeChatAlias || endpoint.getActiveTurnTarget()?.chat;
+    if (!chat) return undefined;
+    return { endpoint, chat };
+  };
+
+  const enqueueAuxiliarySend = (
+    rawText: string,
+    kind: "ack" | "progress",
+  ): void => {
+    const formatted = formatSingleOutboundLine(rawText);
+    if (!formatted) return;
+    const target = resolveActiveChat();
+    if (!target) return;
+    cancelPendingAck();
+    visibleSentInTurn = true;
+    const job = inFlightAuxiliary
+      .catch(() => {})
+      .then(async () => {
+        if (!turnActive) return;
+        await target.endpoint.sendBridgeText(target.chat, formatted, kind);
+      })
+      .catch(() => {});
+    inFlightAuxiliary = job;
+  };
+
+  const deliverer: WeChatStyleDeliverer = async ({ rawText, send }) => {
+    cancelPendingAck();
+    await inFlightAuxiliary.catch(() => {});
+
+    if (!styleActive) {
+      return { handled: false };
+    }
+
+    const messages = formatFinalOutboundMessages(rawText);
+    if (messages.length === 0) {
+      return { handled: true, sentCount: 0 };
+    }
+
+    visibleSentInTurn = true;
+    let sentCount = 0;
+    let lastResult: WeChatBridgeSendResult | undefined;
+
+    for (let i = 0; i < messages.length; i++) {
+      if (i > 0 && bubblePauseMs > 0) {
+        await sleepFn(bubblePauseMs);
+      }
+      lastResult = await send(messages[i]!);
+      if (lastResult.status !== "sent") {
+        break;
+      }
+      sentCount++;
+    }
+
+    return {
+      handled: true,
+      sentCount,
+      ...(lastResult ? { lastResult } : {}),
+    };
+  };
+
+  const pruneSteered = (): void => {
+    const now = nowFn();
+    for (const [k, ts] of steeredAt) {
+      if (now - ts > STEER_TTL_MS) steeredAt.delete(k);
+    }
+  };
+
+  return {
+    platform: "wechat",
+
+    get installed() {
+      return unregisterDeliverer !== undefined;
+    },
+
+    install() {
+      if (unregisterDeliverer) return;
+      unregisterDeliverer = ensureSharedWeChatBridgeRegistry().registerStyleDeliverer(
+        resolvedDir(),
+        deliverer,
+      );
+    },
+
+    uninstall() {
+      cancelPendingAck();
+      unregisterDeliverer?.();
+      unregisterDeliverer = undefined;
+      turnActive = false;
+      activeChatAlias = undefined;
+      activeUserText = "";
+      visibleSentInTurn = false;
+      lastIntermediateNorm = "";
+      steeredAt.clear();
+    },
+
+    configure(next: Partial<PlatformFeatureConfig>) {
+      features = { ...features, ...next };
+      if (!features.slowAck) {
+        cancelPendingAck();
+      }
+    },
+
+    setStyleActive(active: boolean) {
+      styleActive = active;
+      if (!active) cancelPendingAck();
+    },
+
+    arm(_text: string) {},
+
+    disarm() {},
+
+    suppressIntermediate(_text: string) {},
+
+    deliverIntermediateProgress(rawText: string) {
+      if (!turnActive || !styleActive || !features.progressBubbles) return;
+      const candidate = norm(rawText);
+      if (!candidate || candidate === lastIntermediateNorm) return;
+      lastIntermediateNorm = candidate;
+      const pieces = features.bubbles
+        ? toBubbles(rawText, { limit: WECHAT_BUBBLE_CHAR_LIMIT, splitSingleNewlines: false })
+        : [rawText];
+      for (const piece of pieces) {
+        enqueueAuxiliarySend(piece, "progress");
+      }
+    },
+
+    sendProgressBubble(text: string) {
+      if (!turnActive || !styleActive || !features.progressBubbles) return;
+      enqueueAuxiliarySend(text, "progress");
+    },
+
+    beginTurn(promptHint?: string) {
+      cancelPendingAck();
+      turnActive = true;
+      visibleSentInTurn = false;
+      lastIntermediateNorm = "";
+      const route = parseWeChatEnvelopeRoute(promptHint);
+      activeChatAlias = route?.alias;
+      activeUserText = stripChatEnvelope(promptHint);
+    },
+
+    beginOtherTurn() {
+      cancelPendingAck();
+      turnActive = false;
+      activeChatAlias = undefined;
+      activeUserText = "";
+      visibleSentInTurn = false;
+      lastIntermediateNorm = "";
+    },
+
+    noteToolStart() {
+      if (!turnActive || !styleActive || !features.slowAck || features.progressBubbles) {
+        return;
+      }
+      if (visibleSentInTurn || ackTimer) return;
+      ackTimer = setTimeout(() => {
+        ackTimer = undefined;
+        if (!turnActive || !styleActive || !features.slowAck || visibleSentInTurn) {
+          return;
+        }
+        const phrase = pickAckPhrase(activeUserText, {
+          lastPhrase: lastAckPhrase,
+          randomFn,
+        });
+        lastAckPhrase = phrase;
+        enqueueAuxiliarySend(phrase, "ack");
+      }, ackDelayMs);
+      ackTimer.unref?.();
+    },
+
+    endTurn() {
+      cancelPendingAck();
+      turnActive = false;
+      activeChatAlias = undefined;
+      activeUserText = "";
+      visibleSentInTurn = false;
+      lastIntermediateNorm = "";
+    },
+
+    noteSteered(key: string) {
+      pruneSteered();
+      steeredAt.set(key, nowFn());
+    },
+
+    wasSteered(key: string) {
+      pruneSteered();
+      return steeredAt.has(key);
+    },
+  };
+}

@@ -230,7 +230,16 @@ async function main() {
         const k = kv.slice(0, eq).trim();
         const v = kv.slice(eq + 1).trim();
         const vl = v.toLowerCase();
-        if (k === "persona") {
+        const dot = k.indexOf(".");
+        if (
+          dot > 0 &&
+          ["telegram", "onebot", "wechat", "web"].includes(k.slice(0, dot).toLowerCase())
+        ) {
+          const plat = k.slice(0, dot).toLowerCase();
+          const subRaw = k.slice(dot + 1);
+          const parsedSub = parsePokeScopeField(subRaw, v);
+          patch[plat] = { ...(patch[plat] ?? {}), [parsedSub.field]: parsedSub.value };
+        } else if (k === "persona") {
           patch.persona = vl === "none" || vl === "off" || vl === "null" ? null : v;
         } else if (vl === "true" || vl === "on" || vl === "1") {
           patch[k] = true;
