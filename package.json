@@ -10,10 +10,12 @@
     "./control": "./src/control.ts",
     "./bubbles": "./src/bubbles.ts",
     "./punctuation": "./src/punctuation.ts",
-    "./envelope": "./src/envelope.ts"
+    "./envelope": "./src/envelope.ts",
+    "./wechat-suggest": "./src/wechat-suggest/index.ts"
   },
   "bin": {
-    "poke-ctl": "./scripts/poke-ctl.mjs"
+    "poke-ctl": "./scripts/poke-ctl.mjs",
+    "poke-wechat-suggest": "./scripts/wechat-suggest.mjs"
   },
   "keywords": [
     "pi-package",
