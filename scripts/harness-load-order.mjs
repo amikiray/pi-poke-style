@@ -8,15 +8,18 @@
 import { pathToFileURL } from "node:url";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const sp = await import(
-  pathToFileURL(
-    join(root, "node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js"),
-  ).href,
-);
+const spRel = "@earendil-works/pi-coding-agent/dist/core/system-prompt.js";
+const spCandidates = [
+  join(root, "node_modules", spRel),
+  join("/opt/homebrew/lib/node_modules", spRel),
+  join("/usr/local/lib/node_modules", spRel),
+];
+const spPath = spCandidates.find((p) => existsSync(p)) ?? spCandidates[0];
+const sp = await import(pathToFileURL(spPath).href);
 
 const TG_SUFFIX = "\n\nTelegram bridge extension is active.\n- Messages prefixed with [telegram].";
 
