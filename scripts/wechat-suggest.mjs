@@ -5,17 +5,22 @@ import {
   createEmptyState,
   createJsonLogger,
   formatIncomingSummary,
-  generatePokeSuggestions,
   loadMultiSuggestState,
   loadWeChatSuggestConfig,
+  mergeReadOnlyCursorSnapshot,
   MultiSourceSuggestRunner,
+  openSyncedCursorStore,
   saveMultiSuggestState,
+  SuggestSessionPool,
   WeChatAgentClient,
   WeChatAgentHttpError,
 } from "../src/wechat-suggest/index.ts";
 
 function detectLocalImageMime(buf) {
-  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+  if (
+    buf.length >= 8 &&
+    buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  ) {
     return "image/png";
   }
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
@@ -83,11 +88,11 @@ function usage() {
     "",
     "Commands:",
     "  run [--config <path>]                                          Run the WeChat reply-suggest watcher daemon",
-    "  status [--config <path>]                                       Probe wechat-agent health/status and per-source cursor state",
+    "  status [--config <path>]                                       Probe wechat-agent health/status, Pi session sandbox & cursors",
     "  once [--config <path>] [--dry-run]                             Run a single poll+generate cycle across all sources",
     "  dry-run [text] [--image <file>] [--msg-key <svr:...>] [--source <alias>] [--no-context]",
-    "                                                                 Generate 3 Poke-style candidates (supports image recognition)",
-    "  reset-cursor [--config <path>] [--source <alias>]              Reset cursor state for one or all sources",
+    "                                                                 Generate 3 Poke-style candidates on an ephemeral Pi branch",
+    "  reset-cursor [--config <path>] [--source <alias>]              Reset cursor & shadow session DAG for one or all sources",
   ].join("\n");
 }
 
@@ -105,69 +110,112 @@ async function main() {
 
   if (cmd === "status") {
     const client = new WeChatAgentClient({
+      agentDir: config.agentDir,
       wechat: config.wechat,
       delivery: config.delivery,
     });
-    const store = loadMultiSuggestState(config.stateFile, targets, {
-      contextWindowMessages: config.polling.contextWindowMessages,
-      recentCandidatesLimit: config.polling.recentCandidatesLimit,
-    });
-    let health = null;
-    let status = null;
-    let agentError = null;
+    const pool = new SuggestSessionPool(config, { inMemoryOnly: true });
     try {
-      health = await client.health();
-      status = await client.status();
-    } catch (err) {
-      agentError = err instanceof Error ? err.message : String(err);
+      const store = loadMultiSuggestState(config.stateFile, targets, {
+        contextWindowMessages: config.polling.contextWindowMessages,
+        recentCandidatesLimit: config.polling.recentCandidatesLimit,
+      });
+      mergeReadOnlyCursorSnapshot(config.cursorFile, store.sources);
+
+      let health = null;
+      let status = null;
+      let agentError = null;
+      try {
+        health = await client.health();
+        status = await client.status();
+      } catch (err) {
+        agentError = err instanceof Error ? err.message : String(err);
+      }
+
+      const primary = config.wechat.sources[0];
+      let runtimeInfo = null;
+      if (primary) {
+        try {
+          const snap = await pool.inspectSourceSession(
+            primary.target,
+            primary.displayName,
+            store.sources[primary.target]?.trunkLeafId,
+          );
+          runtimeInfo = {
+            activeTools: snap.activeTools,
+            loadedExtensions: snap.loadedExtensions,
+          };
+        } catch (err) {
+          runtimeInfo = { error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+
+      const sourceStates = {};
+      for (const src of config.wechat.sources) {
+        const st = store.sources[src.target] ?? createEmptyState(src.target);
+        sourceStates[src.target] = {
+          displayName: src.displayName,
+          persona: src.persona !== undefined ? src.persona : config.style.persona,
+          bootstrapped: st.bootstrapped,
+          afterSeq: st.afterSeq,
+          trunkLeafId: st.trunkLeafId,
+          seenKeysCount: st.seenKeys.length,
+          recentMessagesCount: st.recentMessages.length,
+          recentCandidatesCount: st.recentCandidates.length,
+          lastDeliveredAt: st.lastDeliveredAt,
+          lastError: st.lastError,
+        };
+      }
+
+      console.log(
+        JSON.stringify(
+          {
+            configPath: config.configPath,
+            enabled: config.enabled,
+            agentDir: config.agentDir,
+            sessionDir: config.sessionDir,
+            cursorFile: config.cursorFile,
+            wechat: {
+              agentUrl: config.wechat.agentUrl,
+              sources: config.wechat.sources,
+              sinkTarget: config.wechat.sinkTarget,
+              fetchImages: config.wechat.fetchImages,
+              maxImagesPerBurst: config.wechat.maxImagesPerBurst,
+            },
+            llm: {
+              provider: config.llm.provider ?? null,
+              baseUrl: config.llm.baseUrl,
+              model: config.llm.model,
+              visionModel: config.llm.visionModel ?? config.llm.model,
+              reasoningEffort: config.llm.reasoningEffort ?? null,
+            },
+            polling: {
+              debounceMs: config.polling.debounceMs,
+              maxDebounceMs: config.polling.maxDebounceMs,
+              skipLowSignalAck: config.polling.skipLowSignalAck,
+              maxSessionEntries: config.polling.maxSessionEntries,
+            },
+            style: {
+              persona: config.style.persona,
+              allowWebSearch: config.style.allowWebSearch,
+              candidateCount: config.style.candidateCount,
+            },
+            piRuntime: runtimeInfo,
+            agent: { health, status, error: agentError },
+            state: {
+              stateFile: config.stateFile,
+              sources: sourceStates,
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      return agentError ? 1 : 0;
+    } finally {
+      await pool.dispose();
+      await client.close();
     }
-    const sourceStates = {};
-    for (const src of config.wechat.sources) {
-      const st = store.sources[src.target] ?? createEmptyState(src.target);
-      sourceStates[src.target] = {
-        displayName: src.displayName,
-        bootstrapped: st.bootstrapped,
-        afterSeq: st.afterSeq,
-        seenKeysCount: st.seenKeys.length,
-        recentMessagesCount: st.recentMessages.length,
-        recentCandidatesCount: st.recentCandidates.length,
-        lastDeliveredAt: st.lastDeliveredAt,
-        lastError: st.lastError,
-      };
-    }
-    console.log(
-      JSON.stringify(
-        {
-          configPath: config.configPath,
-          enabled: config.enabled,
-          wechat: {
-            agentUrl: config.wechat.agentUrl,
-            sources: config.wechat.sources,
-            sinkTarget: config.wechat.sinkTarget,
-            fetchImages: config.wechat.fetchImages,
-            maxImagesPerBurst: config.wechat.maxImagesPerBurst,
-          },
-          llm: {
-            baseUrl: config.llm.baseUrl,
-            model: config.llm.model,
-            visionModel: config.llm.visionModel ?? config.llm.model,
-            visionMaxTokens: config.llm.visionMaxTokens,
-          },
-          style: {
-            persona: config.style.persona,
-            candidateCount: config.style.candidateCount,
-          },
-          agent: { health, status, error: agentError },
-          state: {
-            stateFile: config.stateFile,
-            sources: sourceStates,
-          },
-        },
-        null,
-        2,
-      ),
-    );
-    return agentError ? 1 : 0;
   }
 
   if (cmd === "reset-cursor") {
@@ -185,9 +233,38 @@ async function main() {
       store.sources[t] = createEmptyState(t);
     }
     await saveMultiSuggestState(config.stateFile, store);
+
+    const cursors = await openSyncedCursorStore({
+      cursorFile: config.cursorFile,
+      agentDir: config.agentDir,
+      states: {},
+    }).catch(() => null);
+    if (cursors) {
+      if (onlySource) {
+        await cursors.reset(onlySource);
+      } else {
+        await cursors.reset("all");
+      }
+    }
+
+    const pool = new SuggestSessionPool(config);
+    try {
+      for (const t of toReset) {
+        await pool.resetSourceSession(t);
+      }
+    } finally {
+      await pool.dispose();
+    }
+
     console.log(
       JSON.stringify(
-        { ok: true, stateFile: config.stateFile, resetSources: toReset },
+        {
+          ok: true,
+          stateFile: config.stateFile,
+          cursorFile: config.cursorFile,
+          sessionDir: config.sessionDir,
+          resetSources: toReset,
+        },
         null,
         2,
       ),
@@ -212,73 +289,33 @@ async function main() {
       return 2;
     }
 
-    const nowSec = Math.floor(Date.now() / 1000);
-    const burstMessages = [];
-    const images = [];
-    let seqOffset = 0;
+    const client = new WeChatAgentClient({
+      agentDir: config.agentDir,
+      wechat: config.wechat,
+      delivery: config.delivery,
+    });
+    const useContext = !flags["no-context"];
+    const dryConfig = useContext
+      ? config
+      : {
+          ...config,
+          sessionDir: join(config.sessionDir, ".ephemeral-nocontext"),
+        };
+    const pool = new SuggestSessionPool(dryConfig, { inMemoryOnly: true });
 
-    for (const imgPath of imagePaths) {
-      const fullPath = resolve(imgPath);
-      const bytes = readFileSync(fullPath);
-      const mimeType = detectLocalImageMime(bytes);
-      const key = `dry:img:${nowSec}:${seqOffset}`;
-      burstMessages.push({
-        key,
-        sort_seq: nowSec * 1000 + seqOffset++,
-        ts: nowSec,
-        kind: "image",
-        sender_role: "peer",
-        sender_name: src.displayName,
-        text: "",
-        redacted: false,
-      });
-      images.push({
-        key,
-        dataUrl: `data:${mimeType};base64,${bytes.toString("base64")}`,
-        mimeType,
-        byteLength: bytes.length,
-        variant: "local",
-      });
-    }
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const burstMessages = [];
+      const images = [];
+      let seqOffset = 0;
 
-    if (msgKeys.length > 0) {
-      const client = new WeChatAgentClient({
-        wechat: config.wechat,
-        delivery: config.delivery,
-      });
-      for (const mkey of msgKeys) {
-        let media;
-        try {
-          media = await client.fetchMedia({
-            chat: src.target,
-            key: mkey,
-            variant: "auto",
-            fresh: false,
-          });
-        } catch (err) {
-          if (err instanceof WeChatAgentHttpError && err.code === "media_too_large") {
-            media = await client.fetchMedia({
-              chat: src.target,
-              key: mkey,
-              variant: "thumb",
-              fresh: false,
-            });
-          } else if (
-            err instanceof WeChatAgentHttpError &&
-            (err.code === "media_not_found" || err.code === "media_decrypt_failed")
-          ) {
-            media = await client.fetchMedia({
-              chat: src.target,
-              key: mkey,
-              variant: "auto",
-              fresh: true,
-            });
-          } else {
-            throw err;
-          }
-        }
+      for (const imgPath of imagePaths) {
+        const fullPath = resolve(imgPath);
+        const bytes = readFileSync(fullPath);
+        const mimeType = detectLocalImageMime(bytes);
+        const key = `dry:img:${nowSec}:${seqOffset}`;
         burstMessages.push({
-          key: mkey,
+          key,
           sort_seq: nowSec * 1000 + seqOffset++,
           ts: nowSec,
           kind: "image",
@@ -288,99 +325,178 @@ async function main() {
           redacted: false,
         });
         images.push({
-          key: mkey,
-          dataUrl: `data:${media.contentType};base64,${media.bytes.toString("base64")}`,
-          mimeType: media.contentType,
-          byteLength: media.bytes.length,
-          variant: media.variant,
+          key,
+          dataUrl: `data:${mimeType};base64,${bytes.toString("base64")}`,
+          mimeType,
+          byteLength: bytes.length,
+          variant: "local",
         });
       }
-    }
 
-    if (sampleText) {
-      burstMessages.push({
-        key: `dry:txt:${nowSec}:${seqOffset}`,
-        sort_seq: nowSec * 1000 + seqOffset++,
-        ts: nowSec,
-        kind: "text",
-        sender_role: "peer",
-        sender_name: src.displayName,
-        text: sampleText,
-        redacted: false,
+      if (msgKeys.length > 0) {
+        for (const mkey of msgKeys) {
+          let media;
+          try {
+            media = await client.fetchMedia({
+              chat: src.target,
+              key: mkey,
+              variant: "auto",
+              fresh: false,
+            });
+          } catch (err) {
+            if (err instanceof WeChatAgentHttpError && err.code === "media_too_large") {
+              media = await client.fetchMedia({
+                chat: src.target,
+                key: mkey,
+                variant: "thumb",
+                fresh: false,
+              });
+            } else if (
+              err instanceof WeChatAgentHttpError &&
+              (err.code === "media_not_found" || err.code === "media_decrypt_failed")
+            ) {
+              media = await client.fetchMedia({
+                chat: src.target,
+                key: mkey,
+                variant: "auto",
+                fresh: true,
+              });
+            } else {
+              throw err;
+            }
+          }
+          burstMessages.push({
+            key: mkey,
+            sort_seq: nowSec * 1000 + seqOffset++,
+            ts: nowSec,
+            kind: "image",
+            sender_role: "peer",
+            sender_name: src.displayName,
+            text: "",
+            redacted: false,
+          });
+          images.push({
+            key: mkey,
+            dataUrl: `data:${media.contentType};base64,${media.bytes.toString("base64")}`,
+            mimeType: media.contentType,
+            byteLength: media.bytes.length,
+            variant: media.variant,
+          });
+        }
+      }
+
+      if (sampleText) {
+        burstMessages.push({
+          key: `dry:txt:${nowSec}:${seqOffset}`,
+          sort_seq: nowSec * 1000 + seqOffset++,
+          ts: nowSec,
+          kind: "text",
+          sender_role: "peer",
+          sender_name: src.displayName,
+          text: sampleText,
+          redacted: false,
+        });
+      }
+
+      const store = useContext
+        ? loadMultiSuggestState(config.stateFile, targets, {
+            contextWindowMessages: config.polling.contextWindowMessages,
+            recentCandidatesLimit: config.polling.recentCandidatesLimit,
+          })
+        : null;
+      const srcState = store?.sources[src.target];
+      let trunkLeafId = srcState?.trunkLeafId ?? null;
+
+      if (useContext && srcState && srcState.recentMessages.length > 0) {
+        trunkLeafId = await pool.seedHistoryIfEmpty({
+          sourceTarget: src.target,
+          sourceDisplayName: src.displayName,
+          items: srcState.recentMessages,
+          trunkLeafId,
+        });
+      }
+
+      const result = await pool.draftSuggestions({
+        sourceTarget: src.target,
+        sourceDisplayName: src.displayName,
+        burstMessages,
+        recentCandidates: srcState?.recentCandidates ?? [],
+        images,
+        trunkLeafId,
+        ephemeralOnly: true,
       });
-    }
 
-    const useContext = !flags["no-context"];
-    const store = useContext
-      ? loadMultiSuggestState(config.stateFile, targets, {
-          contextWindowMessages: config.polling.contextWindowMessages,
-          recentCandidatesLimit: config.polling.recentCandidatesLimit,
-        })
-      : null;
-    const srcState = store?.sources[src.target];
-    const result = await generatePokeSuggestions({
-      sourceDisplayName: src.displayName,
-      burstMessages,
-      recentMessages: srcState?.recentMessages ?? [],
-      recentCandidates: srcState?.recentCandidates ?? [],
-      images,
-      style: config.style,
-      llm: config.llm,
-      sessionGapMinutes: config.polling.sessionGapMinutes,
-      contextMaxChars: config.polling.contextMaxChars,
-    });
-    const summaryText = formatIncomingSummary({
-      sourceDisplayName: src.displayName,
-      burstMessages,
-      candidates: result.candidates,
-      imageSummary: result.imageSummary,
-      fetchedImageKeys: new Set(images.map((img) => img.key).filter(Boolean)),
-      summaryMaxChars: config.delivery.summaryMaxChars,
-      includeAngleHintInSummary: config.delivery.includeAngleHintInSummary,
-      timeZone: config.style.timeZone,
-    });
-    console.log(
-      JSON.stringify(
-        {
-          source: src,
-          imageCount: images.length,
-          imageSummary: result.imageSummary,
-          attempts: result.attempts,
-          repaired: result.repaired,
-          messagesToSend: [summaryText, ...result.candidates.map((c) => c.text)],
-          candidates: result.candidates,
-        },
-        null,
-        2,
-      ),
-    );
-    return 0;
+      const summaryText = formatIncomingSummary({
+        sourceDisplayName: src.displayName,
+        burstMessages,
+        candidates: result.candidates,
+        imageSummary: result.imageSummary,
+        fetchedImageKeys: new Set(images.map((img) => img.key).filter(Boolean)),
+        summaryMaxChars: config.delivery.summaryMaxChars,
+        includeAngleHintInSummary: config.delivery.includeAngleHintInSummary,
+        timeZone: config.style.timeZone,
+      });
+
+      console.log(
+        JSON.stringify(
+          {
+            source: src,
+            persona: src.persona !== undefined ? src.persona : config.style.persona,
+            turnDynamics: result.turnDynamics,
+            activeTools: result.activeTools,
+            imageCount: images.length,
+            imageSummary: result.imageSummary,
+            attempts: result.attempts,
+            repaired: result.repaired,
+            messagesToSend: [summaryText, ...result.candidates.map((c) => c.text)],
+            candidates: result.candidates,
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    } finally {
+      if (!useContext) {
+        await pool.resetSourceSession(src.target).catch(() => {});
+      }
+      await pool.dispose();
+      await client.close();
+    }
   }
 
   if (cmd === "once") {
     const dryRun = Boolean(flags["dry-run"]);
-    const runner = new MultiSourceSuggestRunner(config, { logger: createJsonLogger(process.stderr) });
-    const records = await runner.pollOnce({ flushImmediately: true, dryRun });
-    const states = runner.getStates();
-    const stateSummary = {};
-    for (const [target, st] of Object.entries(states)) {
-      stateSummary[target] = {
-        bootstrapped: st.bootstrapped,
-        afterSeq: st.afterSeq,
-        pendingCount: runner.getRunner(target)?.getPendingCount() ?? 0,
-      };
+    const runner = new MultiSourceSuggestRunner(config, {
+      logger: createJsonLogger(process.stderr),
+      inMemorySessionPool: dryRun,
+    });
+    try {
+      const records = await runner.pollOnce({ flushImmediately: true, dryRun });
+      const states = runner.getStates();
+      const stateSummary = {};
+      for (const [target, st] of Object.entries(states)) {
+        stateSummary[target] = {
+          bootstrapped: st.bootstrapped,
+          afterSeq: st.afterSeq,
+          trunkLeafId: st.trunkLeafId,
+          pendingCount: runner.getRunner(target)?.getPendingCount() ?? 0,
+        };
+      }
+      console.log(
+        JSON.stringify(
+          {
+            records,
+            states: stateSummary,
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    } finally {
+      await runner.stop();
     }
-    console.log(
-      JSON.stringify(
-        {
-          records,
-          states: stateSummary,
-        },
-        null,
-        2,
-      ),
-    );
-    return 0;
   }
 
   if (cmd === "run") {
@@ -388,9 +504,7 @@ async function main() {
     if (existsSync(reloadSentinel)) {
       try {
         unlinkSync(reloadSentinel);
-      } catch {
-        // Ignore stale sentinel cleanup error.
-      }
+      } catch {}
     }
     const runner = new MultiSourceSuggestRunner(config);
     let stopping = false;
@@ -409,9 +523,7 @@ async function main() {
       if (existsSync(reloadSentinel)) {
         try {
           unlinkSync(reloadSentinel);
-        } catch {
-          // Ignore unlink race.
-        }
+        } catch {}
         void shutdown();
       }
     }, 1500);

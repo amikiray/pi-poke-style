@@ -423,12 +423,19 @@ function mergePersonaModelsField(
 export interface PokeExtensionOptions {
   ackDelayMs?: number;
   agentDir?: string;
+  disableTransportInstall?: boolean;
+  resolveDefaultPersona?: (opts: {
+    scopeKey: string;
+    config: PokeConfig;
+    hasExplicitScopePersona: boolean;
+  }) => string | null | undefined;
 }
 
 export default function pokeStyleExtension(
   pi: ExtensionAPI,
   extOptions?: PokeExtensionOptions,
 ): void {
+  const shadowMode = Boolean(extOptions?.disableTransportInstall);
   let config: PokeConfig = clonePokeConfig(DEFAULT_POKE_CONFIG);
   let configLoaded = false;
   let lastSeenRevision = -1;
@@ -677,6 +684,7 @@ export default function pokeStyleExtension(
   };
 
   const refreshRuntime = (): void => {
+    if (extOptions?.disableTransportInstall) return;
     if (config.enabled && config.terminalBubbles) {
       pi.registerMarkdownTransformer(terminalBubbleTransform, {
         messageTypes: ["assistant"],
@@ -738,6 +746,22 @@ export default function pokeStyleExtension(
     refreshConfigFromDisk();
     const scopeKey = extractConversationScopeKey(rawPrompt);
     const effective = resolveEffectivePokeConfig(config, scopeKey);
+    if (extOptions?.resolveDefaultPersona) {
+      const hasExplicitScopePersona = effective.matchedScopes.some(
+        (k) => config.scopes?.[k]?.persona !== undefined,
+      );
+      const fallbackPersona = extOptions.resolveDefaultPersona({
+        scopeKey,
+        config,
+        hasExplicitScopePersona,
+      });
+      if (fallbackPersona !== undefined) {
+        effective.persona = fallbackPersona;
+      }
+    }
+    if (shadowMode) {
+      return effective;
+    }
     const rawPersona =
       effective.enabled && effective.persona && !isPersonaDisabled(effective.persona)
         ? resolvePersona(effective.persona, { agentDir: extOptions?.agentDir })
@@ -888,9 +912,15 @@ export default function pokeStyleExtension(
     },
   };
 
-  let unregisterModule = registerStyleModule(moduleEntry);
+  let unregisterModule = extOptions?.disableTransportInstall
+    ? () => {}
+    : registerStyleModule(moduleEntry);
 
-  if (typeof pi.registerTool === "function" && !getExternalMemoryProvider(resolvedAgentDir())) {
+  if (
+    !extOptions?.disableTransportInstall &&
+    typeof pi.registerTool === "function" &&
+    !getExternalMemoryProvider(resolvedAgentDir())
+  ) {
     pi.registerTool({
       name: "remember_chat_fact",
       label: "Update Workspace Chat Memory (USER.md / MEMORY.md)",
@@ -1054,13 +1084,17 @@ export default function pokeStyleExtension(
     );
   };
 
-  onebotCtrl.install();
-  wechatCtrl.install();
+  if (!extOptions?.disableTransportInstall) {
+    onebotCtrl.install();
+    wechatCtrl.install();
+  }
 
   pi.on("session_start", async (_event, ctx) => {
     lastCtx = ctx;
     unregisterModule();
-    unregisterModule = registerStyleModule(moduleEntry);
+    if (!shadowMode) {
+      unregisterModule = registerStyleModule(moduleEntry);
+    }
     const loaded = loadConfigSync(extOptions?.agentDir);
     config = loaded.config;
     lastSeenRevision = loaded.revision;
@@ -1076,11 +1110,13 @@ export default function pokeStyleExtension(
     activeTurnConfig = undefined;
     pendingRuntimeRefresh = false;
     sessionTimeZone = undefined;
-    const startModel = await modelRouter.syncOnSessionStart(asModelCtx(ctx));
-    lastModelWarning = startModel.warning;
-    disarmAll();
-    refreshRuntime();
-    setStatus(ctx, formatCurrentStatus(config));
+    if (!shadowMode) {
+      const startModel = await modelRouter.syncOnSessionStart(asModelCtx(ctx));
+      lastModelWarning = startModel.warning;
+      disarmAll();
+      refreshRuntime();
+      setStatus(ctx, formatCurrentStatus(config));
+    }
   });
 
   pi.on("session_shutdown", async () => {
@@ -1095,14 +1131,17 @@ export default function pokeStyleExtension(
     unregisterObEventHandler = undefined;
     unregisterTgUpdateHandler?.();
     unregisterTgUpdateHandler = undefined;
-    disarmAll();
-    endAllTurns();
-    wechatCtrl.uninstall();
-    onebotCtrl.uninstall();
-    telegramCtrl.uninstall();
+    if (!shadowMode) {
+      disarmAll();
+      endAllTurns();
+      wechatCtrl.uninstall();
+      onebotCtrl.uninstall();
+      telegramCtrl.uninstall();
+    }
   });
 
   pi.on("model_select", async (event, ctx) => {
+    if (shadowMode) return;
     if (ctx) lastCtx = ctx;
     const selected = (event as { model?: RuntimeModelLike }).model;
     const modelCtx = asModelCtx(ctx);
@@ -1115,6 +1154,7 @@ export default function pokeStyleExtension(
   });
 
   pi.on("input", async (event, ctx) => {
+    if (shadowMode) return;
     if (ctx) lastCtx = ctx;
     const text =
       event && typeof (event as { text?: unknown }).text === "string"
@@ -1125,7 +1165,7 @@ export default function pokeStyleExtension(
     await applyTurnModelForPrompt(text, ctx);
   });
 
-  pi.registerCommand("poke", {
+  if (!shadowMode) pi.registerCommand("poke", {
     description:
       "Poke-style tone, persona & model routing: /poke on|off|status|progress [ack|bubbles|on|off]|bubbles|tui|telegram|onebot|wechat|web|persona [list|<name>|none] [--scope <k>]|model [list|<spec>|clear] [--scope <k>|--persona <id>]|scope [list|set|clear]|memory [show|user|add|del|clear]",
     handler: async (args, ctx) => {
@@ -1957,11 +1997,13 @@ export default function pokeStyleExtension(
 
     if (!turnConfig.enabled) {
       activeBusyPlatform = undefined;
-      telegramCtrl.configure(DISABLED_PLATFORM_FLAGS);
-      onebotCtrl.configure({ ...turnConfig.onebot, ...DISABLED_PLATFORM_FLAGS });
-      wechatCtrl.setStyleActive(false);
-      wechatCtrl.configure(DISABLED_PLATFORM_FLAGS);
-      for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
+      if (!shadowMode) {
+        telegramCtrl.configure(DISABLED_PLATFORM_FLAGS);
+        onebotCtrl.configure({ ...turnConfig.onebot, ...DISABLED_PLATFORM_FLAGS });
+        wechatCtrl.setStyleActive(false);
+        wechatCtrl.configure(DISABLED_PLATFORM_FLAGS);
+        for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
+      }
       if (options.sections) delete options.sections[POKE_SECTION];
       if (options.forceSystemPrompt && options.forceSystemPrompt.includes(POKE_OPEN)) {
         return { systemPrompt: stripPokeSection(options.forceSystemPrompt) };
@@ -1985,20 +2027,22 @@ export default function pokeStyleExtension(
     lastUserFeatures = featuresFromPrompt(prompt);
     lastTurnPlatform = detectChatPlatform(prompt);
 
-    telegramCtrl.configure(turnConfig.telegram);
-    onebotCtrl.configure(turnConfig.onebot);
-    wechatCtrl.setStyleActive(true);
-    wechatCtrl.configure(turnConfig.wechat);
+    if (!shadowMode) {
+      telegramCtrl.configure(turnConfig.telegram);
+      onebotCtrl.configure(turnConfig.onebot);
+      wechatCtrl.setStyleActive(true);
+      wechatCtrl.configure(turnConfig.wechat);
 
-    if (lastTurnPlatform && anyPlatformFeatureEnabled(turnConfig[lastTurnPlatform])) {
-      activeBusyPlatform = lastTurnPlatform;
-      for (const id of PLATFORM_IDS) {
-        if (id === lastTurnPlatform) controllers[id].beginTurn(prompt);
-        else controllers[id].beginOtherTurn();
+      if (lastTurnPlatform && anyPlatformFeatureEnabled(turnConfig[lastTurnPlatform])) {
+        activeBusyPlatform = lastTurnPlatform;
+        for (const id of PLATFORM_IDS) {
+          if (id === lastTurnPlatform) controllers[id].beginTurn(prompt);
+          else controllers[id].beginOtherTurn();
+        }
+      } else {
+        activeBusyPlatform = undefined;
+        for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
       }
-    } else {
-      activeBusyPlatform = undefined;
-      for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
     }
 
     const timeCtx = formatLocalTimeContext({
@@ -2023,18 +2067,17 @@ export default function pokeStyleExtension(
       envelopePlatform !== null
         ? turnConfig[envelopePlatform].progressBubbles
         : undefined;
-
-    const hasExternalMemory = Boolean(getExternalMemoryProvider(resolvedAgentDir()));
+    const hasExternalMemory = shadowMode || Boolean(getExternalMemoryProvider(resolvedAgentDir()));
     const section = buildStyleSection({
       persona: turnConfig.persona,
       personaLookup: { agentDir: extOptions?.agentDir },
       features: lastUserFeatures,
-      previousIssues: convState.previousIssues,
-      recentReplies: convState.recentReplies,
+      previousIssues: shadowMode ? [] : convState.previousIssues,
+      recentReplies: shadowMode ? [] : convState.recentReplies,
       recentUserTexts: convState.recentUserTexts,
-      platform: deliveryPlatform,
+      platform: shadowMode ? null : deliveryPlatform,
       platformBubbles,
-      progressBubbles: turnProgressBubbles,
+      progressBubbles: shadowMode ? false : turnProgressBubbles,
       localTime: timeCtx.bucketLine,
       includeMemory: !hasExternalMemory,
       includeUserMemory: !lastTurnGroupId,
@@ -2068,6 +2111,7 @@ export default function pokeStyleExtension(
   });
 
   pi.on("message_update", async (event) => {
+    if (shadowMode) return;
     const snap = currentTurnOrGlobalConfig();
     if (!snap.enabled) return;
     const sub = (
@@ -2110,6 +2154,7 @@ export default function pokeStyleExtension(
   });
 
   pi.on("tool_execution_start", async (event) => {
+    if (shadowMode) return;
     const snap = currentTurnOrGlobalConfig();
     if (!snap.enabled || !lastTurnPlatform) return;
     const pFlags = snap[lastTurnPlatform];
@@ -2155,6 +2200,7 @@ export default function pokeStyleExtension(
   });
 
   pi.on("message_end", async (event, ctx) => {
+    if (shadowMode) return undefined;
     if (ctx) lastCtx = ctx;
     const snap = currentTurnOrGlobalConfig();
     if (!snap.enabled) return;

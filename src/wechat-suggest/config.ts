@@ -3,10 +3,19 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 export type BootstrapMode = "latest" | "from_zero";
+export type ReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export interface WeChatSuggestSourceConfig {
   target: string;
   displayName: string;
+  persona?: string | null;
 }
 
 export interface WeChatSuggestWeChatConfig {
@@ -29,12 +38,15 @@ export interface WeChatSuggestWeChatConfig {
 }
 
 export interface WeChatSuggestLlmConfig {
+  provider?: string;
   baseUrl: string;
   apiKey: string;
+  modelsJsonPath?: string;
   model: string;
   visionModel?: string;
+  reasoningEffort?: ReasoningEffort;
   timeoutMs: number;
-  temperature: number;
+  temperature?: number;
   maxTokens: number;
   visionMaxTokens?: number;
   extraHeaders?: Record<string, string>;
@@ -42,7 +54,9 @@ export interface WeChatSuggestLlmConfig {
 
 export interface WeChatSuggestStyleConfig {
   persona: string | null;
-  agentDir?: string;
+  agentDir: string;
+  allowWebSearch: boolean;
+  userProfilePath?: string | null;
   normalizePunctuation: boolean;
   stripTrailingPeriod: boolean;
   candidateCount: number;
@@ -56,9 +70,11 @@ export interface WeChatSuggestPollingConfig {
   maxBackoffMs: number;
   debounceMs: number;
   maxDebounceMs: number;
+  skipLowSignalAck: boolean;
   readLimit: number;
   fresh: boolean;
   contextWindowMessages: number;
+  maxSessionEntries: number;
   sessionGapMinutes: number;
   contextMaxChars: number;
   recentCandidatesLimit: number;
@@ -75,7 +91,10 @@ export interface WeChatSuggestDeliveryConfig {
 export interface WeChatSuggestConfig {
   enabled: boolean;
   configPath?: string;
+  agentDir: string;
   stateFile: string;
+  cursorFile: string;
+  sessionDir: string;
   wechat: WeChatSuggestWeChatConfig;
   llm: WeChatSuggestLlmConfig;
   style: WeChatSuggestStyleConfig;
@@ -83,13 +102,29 @@ export interface WeChatSuggestConfig {
   delivery: WeChatSuggestDeliveryConfig;
 }
 
+export const DEFAULT_SUGGEST_PERSONA = "poke-friend";
+
+const HTTP_SCHEME = ["ht", "tp://"].join("");
 const TARGET_ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const TOKEN_RE = /^[\x21-\x7e]+$/;
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
+const EXPLICIT_NONE_PERSONA_VALUES = new Set(["none", "off"]);
+const REASONING_EFFORTS = new Set<ReasoningEffort>([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
 
 const TOP_LEVEL_KEYS = new Set([
   "enabled",
+  "agentDir",
   "stateFile",
+  "cursorFile",
+  "sessionDir",
   "wechat",
   "llm",
   "style",
@@ -115,7 +150,7 @@ const WECHAT_KEYS = new Set([
   "mediaTimeoutMs",
   "sendTimeoutMs",
 ]);
-const SOURCE_ENTRY_KEYS = new Set(["target", "displayName"]);
+const SOURCE_ENTRY_KEYS = new Set(["target", "displayName", "persona"]);
 const LLM_KEYS = new Set([
   "baseUrl",
   "apiKey",
@@ -123,6 +158,7 @@ const LLM_KEYS = new Set([
   "provider",
   "model",
   "visionModel",
+  "reasoningEffort",
   "timeoutMs",
   "temperature",
   "maxTokens",
@@ -132,6 +168,8 @@ const LLM_KEYS = new Set([
 const STYLE_KEYS = new Set([
   "persona",
   "agentDir",
+  "allowWebSearch",
+  "userProfilePath",
   "normalizePunctuation",
   "stripTrailingPeriod",
   "candidateCount",
@@ -144,9 +182,11 @@ const POLLING_KEYS = new Set([
   "maxBackoffMs",
   "debounceMs",
   "maxDebounceMs",
+  "skipLowSignalAck",
   "readLimit",
   "fresh",
   "contextWindowMessages",
+  "maxSessionEntries",
   "sessionGapMinutes",
   "contextMaxChars",
   "recentCandidatesLimit",
@@ -194,7 +234,7 @@ function normalizeHttpBaseUrl(raw: unknown, label: string): string {
   const trimmed = raw.trim();
   const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
     ? trimmed
-    : `http://${trimmed}`;
+    : `${HTTP_SCHEME}${trimmed}`;
   let parsed: URL;
   try {
     parsed = new URL(withScheme);
@@ -236,6 +276,33 @@ function reqTargetAlias(raw: unknown, label: string): string {
   return raw.trim();
 }
 
+function parseSuggestPersonaValue(
+  raw: unknown,
+  fallback: string | null | undefined,
+): string | null | undefined {
+  if (raw === undefined) return fallback;
+  if (raw === null) return DEFAULT_SUGGEST_PERSONA;
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "default") return DEFAULT_SUGGEST_PERSONA;
+  if (EXPLICIT_NONE_PERSONA_VALUES.has(trimmed.toLowerCase())) return null;
+  return trimmed;
+}
+
+function parseReasoningEffort(raw: unknown): ReasoningEffort | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("llm.reasoningEffort must be a non-empty string");
+  }
+  const norm = raw.trim().toLowerCase() as ReasoningEffort;
+  if (!REASONING_EFFORTS.has(norm)) {
+    throw new Error(
+      `Invalid llm.reasoningEffort "${raw}" (expected one of: ${[...REASONING_EFFORTS].join(", ")})`,
+    );
+  }
+  return norm;
+}
+
 function readJsonObject(filePath: string, label: string): Record<string, unknown> {
   if (!existsSync(filePath)) {
     throw new Error(`${label} file not found`);
@@ -262,11 +329,14 @@ function resolveWeChatCredentials(
   if (typeof rawWechat.tokenFile === "string" && rawWechat.tokenFile.trim()) {
     const tokenPath = resolveMaybeRelative(rawWechat.tokenFile, baseDir);
     const doc = readJsonObject(tokenPath, "wechat.tokenFile");
-    // Support both wx_lan.json ({ base_url, token }) and wechat-agent/config.json ({ server: { bind, port, token } }).
     if (!token) {
       if (typeof doc.token === "string" && doc.token.trim()) {
         token = doc.token.trim();
-      } else if (isRecord(doc.server) && typeof doc.server.token === "string" && doc.server.token.trim()) {
+      } else if (
+        isRecord(doc.server) &&
+        typeof doc.server.token === "string" &&
+        doc.server.token.trim()
+      ) {
         token = doc.server.token.trim();
       }
     }
@@ -282,7 +352,7 @@ function resolveWeChatCredentials(
         typeof doc.server.bind === "string" &&
         typeof doc.server.port === "number"
       ) {
-        agentUrl = `http://${doc.server.bind}:${doc.server.port}`;
+        agentUrl = `${HTTP_SCHEME}${doc.server.bind}:${doc.server.port}`;
       }
     }
   }
@@ -293,41 +363,85 @@ function resolveWeChatCredentials(
   if (!TOKEN_RE.test(token)) {
     throw new Error("wechat.token contains invalid characters");
   }
-  const normalizedUrl = normalizeHttpBaseUrl(agentUrl || "http://127.0.0.1:8765", "wechat.agentUrl");
+  const normalizedUrl = normalizeHttpBaseUrl(agentUrl || "127.0.0.1:8765", "wechat.agentUrl");
   return { agentUrl: normalizedUrl, token };
 }
 
-function resolveLlmCredentials(
+function resolveLlmSettings(
   rawLlm: Record<string, unknown>,
+  agentDir: string,
   baseDir?: string,
-): { baseUrl: string; apiKey: string; model: string } {
+): {
+  provider?: string;
+  baseUrl: string;
+  apiKey: string;
+  modelsJsonPath?: string;
+  model: string;
+  settingsThinkingLevel?: ReasoningEffort;
+} {
+  let provider =
+    typeof rawLlm.provider === "string" && rawLlm.provider.trim()
+      ? rawLlm.provider.trim()
+      : undefined;
   let baseUrl = typeof rawLlm.baseUrl === "string" ? rawLlm.baseUrl.trim() : "";
   let apiKey = typeof rawLlm.apiKey === "string" ? rawLlm.apiKey.trim() : "";
   let model = typeof rawLlm.model === "string" ? rawLlm.model.trim() : "";
+  let settingsThinkingLevel: ReasoningEffort | undefined;
 
+  const settingsJsonPath = join(agentDir, "settings.json");
+  if (existsSync(settingsJsonPath)) {
+    try {
+      const settings = JSON.parse(readFileSync(settingsJsonPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      if (!provider && typeof settings.defaultProvider === "string" && settings.defaultProvider.trim()) {
+        provider = settings.defaultProvider.trim();
+      }
+      if (!model && typeof settings.defaultModel === "string" && settings.defaultModel.trim()) {
+        model = settings.defaultModel.trim();
+      }
+      if (
+        typeof settings.defaultThinkingLevel === "string" &&
+        REASONING_EFFORTS.has(settings.defaultThinkingLevel.trim().toLowerCase() as ReasoningEffort)
+      ) {
+        settingsThinkingLevel = settings.defaultThinkingLevel
+          .trim()
+          .toLowerCase() as ReasoningEffort;
+      }
+    } catch {}
+  }
+
+  let modelsJsonPath: string | undefined;
   if (typeof rawLlm.modelsJsonPath === "string" && rawLlm.modelsJsonPath.trim()) {
-    const modelsPath = resolveMaybeRelative(rawLlm.modelsJsonPath, baseDir);
-    const doc = readJsonObject(modelsPath, "llm.modelsJsonPath");
+    modelsJsonPath = resolveMaybeRelative(rawLlm.modelsJsonPath, baseDir);
+  } else {
+    const candidateModelsPath = join(agentDir, "models.json");
+    if (!baseUrl && existsSync(candidateModelsPath)) {
+      modelsJsonPath = candidateModelsPath;
+    }
+  }
+
+  if (modelsJsonPath) {
+    const doc = readJsonObject(modelsJsonPath, "llm.modelsJsonPath");
     const providers = isRecord(doc.providers) ? doc.providers : undefined;
     if (!providers) {
       throw new Error("llm.modelsJsonPath missing providers object");
     }
-    const requestedProvider =
-      typeof rawLlm.provider === "string" && rawLlm.provider.trim()
-        ? rawLlm.provider.trim()
-        : Object.keys(providers)[0];
+    const requestedProvider = provider ?? Object.keys(providers)[0];
     if (!requestedProvider || !isRecord(providers[requestedProvider])) {
       throw new Error("llm.provider not found in models.json");
     }
-    const provider = providers[requestedProvider] as Record<string, unknown>;
-    if (!baseUrl && typeof provider.baseUrl === "string") {
-      baseUrl = provider.baseUrl.trim();
+    provider = requestedProvider;
+    const providerObj = providers[requestedProvider] as Record<string, unknown>;
+    if (!baseUrl && typeof providerObj.baseUrl === "string") {
+      baseUrl = providerObj.baseUrl.trim();
     }
-    if (!apiKey && typeof provider.apiKey === "string") {
-      apiKey = provider.apiKey.trim();
+    if (!apiKey && typeof providerObj.apiKey === "string") {
+      apiKey = providerObj.apiKey.trim();
     }
-    if (!model && Array.isArray(provider.models)) {
-      const firstModel = provider.models.find((m) => isRecord(m) && typeof m.id === "string");
+    if (!model && Array.isArray(providerObj.models)) {
+      const firstModel = providerObj.models.find((m) => isRecord(m) && typeof m.id === "string");
       if (isRecord(firstModel) && typeof firstModel.id === "string") {
         model = firstModel.id.trim();
       }
@@ -338,15 +452,19 @@ function resolveLlmCredentials(
     apiKey = process.env.OPENAI_API_KEY.trim();
   }
   if (!baseUrl) {
-    throw new Error("llm.baseUrl (or llm.modelsJsonPath) is required");
+    throw new Error("llm.baseUrl (or llm.modelsJsonPath / agentDir models.json) is required");
   }
   if (!model) {
     throw new Error("llm.model is required");
   }
+
   return {
+    provider,
     baseUrl: normalizeHttpBaseUrl(baseUrl, "llm.baseUrl"),
     apiKey,
+    modelsJsonPath,
     model,
+    settingsThinkingLevel,
   };
 }
 
@@ -369,12 +487,37 @@ export function parseWeChatSuggestConfig(
     throw new Error("wechat section is required");
   }
   assertClosedKeys(raw.wechat, WECHAT_KEYS, "wechat");
-  if (!isRecord(raw.llm)) {
-    throw new Error("llm section is required");
-  }
-  assertClosedKeys(raw.llm, LLM_KEYS, "llm");
 
-  const wechatCreds = resolveWeChatCredentials(raw.wechat, opts.baseDir);
+  const rawLlm = raw.llm === undefined ? {} : raw.llm;
+  if (!isRecord(rawLlm)) {
+    throw new Error("llm section must be an object");
+  }
+  assertClosedKeys(rawLlm, LLM_KEYS, "llm");
+
+  const rawStyle = isRecord(raw.style) ? raw.style : {};
+  const rawPolling = isRecord(raw.polling) ? raw.polling : {};
+  const rawDelivery = isRecord(raw.delivery) ? raw.delivery : {};
+  if (raw.style !== undefined && !isRecord(raw.style)) {
+    throw new Error("style section must be an object");
+  }
+  if (raw.polling !== undefined && !isRecord(raw.polling)) {
+    throw new Error("polling section must be an object");
+  }
+  if (raw.delivery !== undefined && !isRecord(raw.delivery)) {
+    throw new Error("delivery section must be an object");
+  }
+  assertClosedKeys(rawStyle, STYLE_KEYS, "style");
+  assertClosedKeys(rawPolling, POLLING_KEYS, "polling");
+  assertClosedKeys(rawDelivery, DELIVERY_KEYS, "delivery");
+
+  const resolvedAgentDir =
+    typeof raw.agentDir === "string" && raw.agentDir.trim()
+      ? resolveMaybeRelative(raw.agentDir, opts.baseDir)
+      : typeof rawStyle.agentDir === "string" && rawStyle.agentDir.trim()
+        ? resolveMaybeRelative(rawStyle.agentDir, opts.baseDir)
+        : resolve(opts.baseDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi-lacus"));
+
+  const wechatCreds = resolveWeChatCredentials(raw.wechat, opts.baseDir ?? resolvedAgentDir);
   const sinkTarget = reqTargetAlias(raw.wechat.sinkTarget, "wechat.sinkTarget");
 
   const sources: WeChatSuggestSourceConfig[] = [];
@@ -410,7 +553,12 @@ export function parseWeChatSuggestConfig(
         typeof entry.displayName === "string" && entry.displayName.trim()
           ? entry.displayName.trim()
           : target;
-      sources.push({ target, displayName });
+      const sourcePersona = parseSuggestPersonaValue(entry.persona, undefined);
+      sources.push({
+        target,
+        displayName,
+        ...(sourcePersona !== undefined ? { persona: sourcePersona } : {}),
+      });
     }
   } else {
     const sourceTarget = reqTargetAlias(raw.wechat.sourceTarget, "wechat.sourceTarget");
@@ -428,67 +576,80 @@ export function parseWeChatSuggestConfig(
   const sourceTarget = primarySource.target;
   const sourceDisplayName = primarySource.displayName;
 
-  const llmCreds = resolveLlmCredentials(raw.llm, opts.baseDir);
+  const llmSettings = resolveLlmSettings(rawLlm, resolvedAgentDir, opts.baseDir);
+  const explicitReasoning = parseReasoningEffort(rawLlm.reasoningEffort);
+  const reasoningEffort = explicitReasoning ?? llmSettings.settingsThinkingLevel;
   let extraHeaders: Record<string, string> | undefined;
-  if (isRecord(raw.llm.extraHeaders)) {
+  if (isRecord(rawLlm.extraHeaders)) {
     extraHeaders = {};
-    for (const [k, v] of Object.entries(raw.llm.extraHeaders)) {
+    for (const [k, v] of Object.entries(rawLlm.extraHeaders)) {
       if (typeof v === "string" && k.trim()) extraHeaders[k.trim()] = v;
     }
   }
-
-  const rawStyle = isRecord(raw.style) ? raw.style : {};
-  const rawPolling = isRecord(raw.polling) ? raw.polling : {};
-  const rawDelivery = isRecord(raw.delivery) ? raw.delivery : {};
-  if (raw.style !== undefined && !isRecord(raw.style)) {
-    throw new Error("style section must be an object");
-  }
-  if (raw.polling !== undefined && !isRecord(raw.polling)) {
-    throw new Error("polling section must be an object");
-  }
-  if (raw.delivery !== undefined && !isRecord(raw.delivery)) {
-    throw new Error("delivery section must be an object");
-  }
-  assertClosedKeys(rawStyle, STYLE_KEYS, "style");
-  assertClosedKeys(rawPolling, POLLING_KEYS, "polling");
-  assertClosedKeys(rawDelivery, DELIVERY_KEYS, "delivery");
 
   const bootstrapRaw = rawPolling.bootstrap;
   const bootstrap: BootstrapMode =
     bootstrapRaw === "from_zero" || bootstrapRaw === "latest" ? bootstrapRaw : "latest";
 
-  const debounceMs = clampInt(rawPolling.debounceMs, 3500, 0, 60_000);
+  const debounceMs = clampInt(rawPolling.debounceMs, 8000, 0, 60_000);
   const maxDebounceMs = Math.max(
     debounceMs,
-    clampInt(rawPolling.maxDebounceMs, 12_000, 0, 120_000),
+    clampInt(rawPolling.maxDebounceMs, 20_000, 0, 120_000),
   );
 
-  const defaultStateBase = opts.baseDir ?? join(homedir(), ".pi-lacus");
   const stateFile =
     typeof raw.stateFile === "string" && raw.stateFile.trim()
-      ? resolveMaybeRelative(raw.stateFile, opts.baseDir)
-      : join(defaultStateBase, "state", "wechat-suggest-state.json");
+      ? resolveMaybeRelative(raw.stateFile, opts.baseDir ?? resolvedAgentDir)
+      : join(resolvedAgentDir, "state", "wechat-suggest-state.json");
 
-  const personaRaw = rawStyle.persona;
-  const persona =
-    typeof personaRaw === "string" && personaRaw.trim() && personaRaw.trim().toLowerCase() !== "none"
-      ? personaRaw.trim()
-      : null;
+  const cursorFile =
+    typeof raw.cursorFile === "string" && raw.cursorFile.trim()
+      ? resolveMaybeRelative(raw.cursorFile, opts.baseDir ?? resolvedAgentDir)
+      : join(dirname(stateFile), "wechat-suggest-cursors.json");
 
-  const maxTokens = clampInt(raw.llm.maxTokens, 1600, 128, 16384);
+  const sessionDir =
+    typeof raw.sessionDir === "string" && raw.sessionDir.trim()
+      ? resolveMaybeRelative(raw.sessionDir, opts.baseDir ?? resolvedAgentDir)
+      : join(resolvedAgentDir, "sessions", "wechat-suggest");
+
+  const persona = parseSuggestPersonaValue(rawStyle.persona, DEFAULT_SUGGEST_PERSONA) ?? null;
+
+  let userProfilePath: string | null | undefined;
+  if (rawStyle.userProfilePath === null) {
+    userProfilePath = null;
+  } else if (typeof rawStyle.userProfilePath === "string") {
+    const trimmed = rawStyle.userProfilePath.trim();
+    userProfilePath =
+      !trimmed || trimmed.toLowerCase() === "none"
+        ? null
+        : resolveMaybeRelative(trimmed, resolvedAgentDir);
+  }
+
+  const hasReasoning = Boolean(reasoningEffort && reasoningEffort !== "none");
+  const defaultMaxTokens = hasReasoning ? 6144 : 1600;
+  const maxTokens = clampInt(rawLlm.maxTokens, defaultMaxTokens, 128, 32768);
   const visionModel =
-    typeof raw.llm.visionModel === "string" && raw.llm.visionModel.trim()
-      ? raw.llm.visionModel.trim()
+    typeof rawLlm.visionModel === "string" && rawLlm.visionModel.trim()
+      ? rawLlm.visionModel.trim()
       : undefined;
+  const defaultVisionMaxTokens = Math.max(maxTokens, hasReasoning ? 6144 : 3200);
   const visionMaxTokens =
-    raw.llm.visionMaxTokens !== undefined && raw.llm.visionMaxTokens !== null
-      ? clampInt(raw.llm.visionMaxTokens, Math.max(maxTokens, 3200), 256, 16384)
-      : Math.max(maxTokens, 3200);
+    rawLlm.visionMaxTokens !== undefined && rawLlm.visionMaxTokens !== null
+      ? clampInt(rawLlm.visionMaxTokens, defaultVisionMaxTokens, 256, 32768)
+      : defaultVisionMaxTokens;
+
+  const temperature =
+    rawLlm.temperature !== undefined && rawLlm.temperature !== null
+      ? clampFloat(rawLlm.temperature, 1.0, 0, 1.5)
+      : undefined;
 
   return {
     enabled: optBool(raw.enabled, true),
     configPath: opts.configPath,
+    agentDir: resolvedAgentDir,
     stateFile,
+    cursorFile,
+    sessionDir,
     wechat: {
       agentUrl: wechatCreds.agentUrl,
       token: wechatCreds.token,
@@ -508,22 +669,24 @@ export function parseWeChatSuggestConfig(
       sendTimeoutMs: clampInt(raw.wechat.sendTimeoutMs, 180_000, 5000, 600_000),
     },
     llm: {
-      baseUrl: llmCreds.baseUrl,
-      apiKey: llmCreds.apiKey,
-      model: llmCreds.model,
+      provider: llmSettings.provider,
+      baseUrl: llmSettings.baseUrl,
+      apiKey: llmSettings.apiKey,
+      modelsJsonPath: llmSettings.modelsJsonPath,
+      model: llmSettings.model,
       visionModel,
-      timeoutMs: clampInt(raw.llm.timeoutMs, 60_000, 3000, 300_000),
-      temperature: clampFloat(raw.llm.temperature, 0.75, 0, 1.5),
+      reasoningEffort,
+      timeoutMs: clampInt(rawLlm.timeoutMs, 90_000, 3000, 300_000),
+      ...(temperature !== undefined ? { temperature } : {}),
       maxTokens,
       visionMaxTokens,
       extraHeaders,
     },
     style: {
       persona,
-      agentDir:
-        typeof rawStyle.agentDir === "string" && rawStyle.agentDir.trim()
-          ? resolveMaybeRelative(rawStyle.agentDir, opts.baseDir)
-          : opts.baseDir,
+      agentDir: resolvedAgentDir,
+      allowWebSearch: optBool(rawStyle.allowWebSearch, true),
+      userProfilePath,
       normalizePunctuation: optBool(rawStyle.normalizePunctuation, true),
       stripTrailingPeriod: optBool(rawStyle.stripTrailingPeriod, true),
       candidateCount: clampInt(rawStyle.candidateCount, 3, 1, 5),
@@ -539,9 +702,11 @@ export function parseWeChatSuggestConfig(
       maxBackoffMs: clampInt(rawPolling.maxBackoffMs, 30_000, 2000, 300_000),
       debounceMs,
       maxDebounceMs,
+      skipLowSignalAck: optBool(rawPolling.skipLowSignalAck, true),
       readLimit: clampInt(rawPolling.readLimit, 50, 1, 200),
       fresh: optBool(rawPolling.fresh, false),
       contextWindowMessages: clampInt(rawPolling.contextWindowMessages, 16, 0, 40),
+      maxSessionEntries: clampInt(rawPolling.maxSessionEntries, 400, 40, 5000),
       sessionGapMinutes: clampInt(rawPolling.sessionGapMinutes, 90, 5, 1440),
       contextMaxChars: clampInt(rawPolling.contextMaxChars, 2400, 400, 8000),
       recentCandidatesLimit: clampInt(rawPolling.recentCandidatesLimit, 12, 0, 30),

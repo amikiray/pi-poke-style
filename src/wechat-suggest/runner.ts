@@ -1,22 +1,26 @@
 import type { WeChatSuggestConfig } from "./config.ts";
 import {
-  callOpenAiChatCompletion,
   formatClockHHMM,
-  generatePokeSuggestions,
   renderWeChatMessageText,
-  type ChatCompletionFn,
   type IncomingImageAttachment,
   type ReplyCandidate,
-} from "./generator.ts";
+} from "./drafter-ext.ts";
+import {
+  SuggestSessionPool,
+  type DraftSuggestionsInput,
+  type DraftSuggestionsResult,
+} from "./session-pool.ts";
 import {
   appendContextMessage,
   appendRecentCandidates,
   loadMultiSuggestState,
   loadSuggestState,
+  openSyncedCursorStore,
   rememberSeenKey,
   saveMultiSuggestState,
   saveSuggestState,
   type MultiSourceSuggestState,
+  type StoredContextMessage,
   type WeChatSuggestState,
 } from "./state.ts";
 import {
@@ -24,7 +28,7 @@ import {
   WeChatAgentHttpError,
   type WeChatMessageItem,
   type WeChatSendOutcome,
-} from "./wechat-client.ts";
+} from "./transport.ts";
 
 export interface SuggestLogger {
   info(event: string, fields?: Record<string, unknown>): void;
@@ -45,9 +49,22 @@ export interface BurstDeliveryRecord {
   attempts: number;
 }
 
+export type DraftSuggestionsFn = (
+  input: DraftSuggestionsInput,
+) => Promise<DraftSuggestionsResult>;
+
 export interface WeChatSuggestRunnerDeps {
   client?: WeChatAgentClient;
-  completeFn?: ChatCompletionFn;
+  sessionPool?: SuggestSessionPool;
+  inMemorySessionPool?: boolean;
+  draftFn?: DraftSuggestionsFn;
+  ownsClient?: boolean;
+  ownsSessionPool?: boolean;
+  syncCursorFn?: (
+    target: string,
+    afterSeq: number,
+    observedKeys: readonly string[],
+  ) => Promise<void>;
   logger?: SuggestLogger;
   nowFn?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
@@ -76,6 +93,16 @@ const RETRYABLE_FLUSH_REASONS = new Set([
 const MAX_BOOTSTRAP_PAGES = 200;
 const DEFAULT_MAX_IMAGES_PER_BURST = 3;
 const MAX_FLUSH_RETRIES = 2;
+const CLOSING_ACK_MAX_LAG_SEC = 1800;
+
+const TERMINAL_CLOSING_ACK_RE =
+  /^(?:666+|哈哈哈+|啊哈哈+|呵呵+|嗯+|嗯嗯+|哦+|噢+|好|好的|好滴|好嘞|行|行吧|可以|收到|明白|了解了?|确实|也是|那确实|有道理|没毛病|ok|okay|kk|lol|lmao|[~～。.]+)$/iu;
+
+const SELF_QUESTION_TAIL_RE =
+  /[?？¿]|(?:吗|呢|啥|哪|谁|怎么|咋|几|多少|要不要|好不好|行不行|是不是|对不对|没)[~～。.！!）)\s]*$/u;
+
+const PENDING_INTERJECTION_RE =
+  /^(?:啊+|诶+|欸+|唉+|哎+|咦+|唔+|不是|那个|卧槽)[！!~～，,。.]*$/u;
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -98,6 +125,36 @@ export function createJsonLogger(stream: NodeJS.WritableStream = process.stdout)
     warn: (event, fields) => write("warn", event, fields),
     error: (event, fields) => write("error", event, fields),
   };
+}
+
+function isVisualOnlyBurst(burst: readonly WeChatMessageItem[]): boolean {
+  if (!burst.some((m) => m.kind === "image")) return false;
+  return burst.every(
+    (m) => (m.kind === "image" && !(m.text ?? "").trim()) || m.kind === "emoji",
+  );
+}
+
+export function shouldSkipClosingAckBurst(opts: {
+  burst: readonly WeChatMessageItem[];
+  recentMessages: readonly StoredContextMessage[];
+  skipLowSignalAck: boolean;
+}): boolean {
+  if (!opts.skipLowSignalAck || opts.burst.length !== 1) return false;
+  const msg = opts.burst[0]!;
+  if (msg.kind !== "text") return false;
+  const text = (msg.text ?? "").trim();
+  if (!text || !TERMINAL_CLOSING_ACK_RE.test(text)) return false;
+  if (opts.recentMessages.length === 0) return false;
+  const prev = opts.recentMessages[opts.recentMessages.length - 1]!;
+  if (prev.role !== "self") return false;
+  if (msg.ts > 0 && prev.ts > 0 && msg.ts - prev.ts > CLOSING_ACK_MAX_LAG_SEC) {
+    return false;
+  }
+  const prevText = (prev.text ?? "").trim();
+  if (!prevText || SELF_QUESTION_TAIL_RE.test(prevText)) {
+    return false;
+  }
+  return true;
 }
 
 function findTargetImageIndex(
@@ -130,9 +187,7 @@ export function formatIncomingSummary(opts: {
   const latestTs =
     opts.burstMessages[opts.burstMessages.length - 1]?.ts || Math.floor(Date.now() / 1000);
   const clock = formatClockHHMM(latestTs, opts.timeZone);
-  const header = clock
-    ? `${opts.sourceDisplayName} · ${clock}`
-    : opts.sourceDisplayName;
+  const header = clock ? `${opts.sourceDisplayName} · ${clock}` : opts.sourceDisplayName;
 
   const lastImgIdx = opts.imageSummary
     ? findTargetImageIndex(opts.burstMessages, opts.fetchedImageKeys)
@@ -167,7 +222,11 @@ export function formatIncomingSummary(opts: {
 export class WeChatSuggestRunner {
   private readonly config: WeChatSuggestConfig;
   private readonly client: WeChatAgentClient;
-  private readonly completeFn: ChatCompletionFn;
+  private readonly sessionPool: SuggestSessionPool;
+  private readonly draftFn: DraftSuggestionsFn;
+  private readonly hasCustomDraftFn: boolean;
+  private readonly ownsClient: boolean;
+  private readonly ownsSessionPool: boolean;
   private readonly logger: SuggestLogger;
   private readonly nowFn: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
@@ -175,6 +234,13 @@ export class WeChatSuggestRunner {
   private readonly withReadLock: <T>(fn: () => Promise<T>) => Promise<T>;
   private readonly withDeliveryLock: <T>(fn: () => Promise<T>) => Promise<T>;
   private readonly initialPollDelayMs: number;
+  private syncCursorFn?: (
+    target: string,
+    afterSeq: number,
+    observedKeys: readonly string[],
+  ) => Promise<void>;
+  private cursorStoreInitPromise: Promise<void> | null = null;
+  private trunkSeeded = false;
 
   private state: WeChatSuggestState;
   private running = false;
@@ -190,6 +256,11 @@ export class WeChatSuggestRunner {
   private burstLastAt = 0;
   private burstFlushRetries = 0;
   private burstRetryNotBefore = 0;
+  private cachedBurstDraft: {
+    signature: string;
+    genResult: DraftSuggestionsResult;
+    images: IncomingImageAttachment[];
+  } | null = null;
 
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -197,14 +268,22 @@ export class WeChatSuggestRunner {
 
   constructor(config: WeChatSuggestConfig, deps: WeChatSuggestRunnerDeps = {}) {
     this.config = config;
+    this.ownsClient = deps.ownsClient ?? !deps.client;
     this.client =
       deps.client ??
       new WeChatAgentClient({
+        agentDir: config.agentDir,
         wechat: config.wechat,
         delivery: config.delivery,
         sleepFn: deps.sleepFn,
       });
-    this.completeFn = deps.completeFn ?? callOpenAiChatCompletion;
+    this.ownsSessionPool = deps.ownsSessionPool ?? !deps.sessionPool;
+    this.sessionPool =
+      deps.sessionPool ??
+      new SuggestSessionPool(config, { inMemoryOnly: deps.inMemorySessionPool });
+    this.hasCustomDraftFn = Boolean(deps.draftFn);
+    this.draftFn = deps.draftFn ?? ((input) => this.sessionPool.draftSuggestions(input));
+    this.syncCursorFn = deps.syncCursorFn;
     this.logger = deps.logger ?? createJsonLogger();
     this.nowFn = deps.nowFn ?? (() => Date.now());
     this.sleepFn = deps.sleepFn ?? defaultSleep;
@@ -225,8 +304,61 @@ export class WeChatSuggestRunner {
     return this.state;
   }
 
+  getSessionPool(): SuggestSessionPool {
+    return this.sessionPool;
+  }
+
   getPendingCount(): number {
     return this.pendingBurst.length;
+  }
+
+  private async ensureRuntimeStoresInitialized(dryRun = false): Promise<void> {
+    if (!dryRun && !this.syncCursorFn && !this.cursorStoreInitPromise) {
+      this.cursorStoreInitPromise = (async () => {
+        try {
+          const store = await openSyncedCursorStore({
+            cursorFile: this.config.cursorFile,
+            agentDir: this.config.agentDir,
+            states: { [this.config.wechat.sourceTarget]: this.state },
+          });
+          this.syncCursorFn = async (target, afterSeq, keys) => {
+            await store.advance(target, afterSeq, keys);
+          };
+        } catch {
+          this.syncCursorFn = async () => {};
+        }
+      })();
+    }
+    if (this.cursorStoreInitPromise) {
+      await this.cursorStoreInitPromise;
+    }
+
+    if (!this.trunkSeeded && !this.hasCustomDraftFn && !dryRun) {
+      this.trunkSeeded = true;
+      if (this.state.recentMessages.length > 0 || this.state.trunkLeafId) {
+        const nextLeaf = await this.sessionPool.seedHistoryIfEmpty({
+          sourceTarget: this.config.wechat.sourceTarget,
+          sourceDisplayName: this.config.wechat.sourceDisplayName,
+          items: this.state.recentMessages,
+          trunkLeafId: this.state.trunkLeafId,
+        });
+        if (nextLeaf !== this.state.trunkLeafId) {
+          this.state.trunkLeafId = nextLeaf;
+          await this.persistStateFn(this.state);
+        }
+      }
+    }
+  }
+
+  private async persistAndSyncState(observedKeys: readonly string[] = []): Promise<void> {
+    await this.persistStateFn(this.state);
+    if (this.syncCursorFn) {
+      await this.syncCursorFn(
+        this.config.wechat.sourceTarget,
+        this.state.afterSeq,
+        observedKeys.length > 0 ? observedKeys : this.state.seenKeys.slice(-32),
+      );
+    }
   }
 
   private clearTimers(): void {
@@ -248,10 +380,24 @@ export class WeChatSuggestRunner {
     this.burstLastAt = 0;
     this.burstFlushRetries = 0;
     this.burstRetryNotBefore = 0;
+    this.cachedBurstDraft = null;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
+  }
+
+  private effectiveDebounceMs(): number {
+    const base = this.config.polling.debounceMs;
+    if (
+      base >= 4000 &&
+      this.pendingBurst.length === 1 &&
+      this.pendingBurst[0]?.kind === "text" &&
+      PENDING_INTERJECTION_RE.test((this.pendingBurst[0].text ?? "").trim())
+    ) {
+      return Math.min(this.config.polling.maxDebounceMs, base + 3000);
+    }
+    return base;
   }
 
   private scheduleNextPoll(delayMs: number): void {
@@ -266,7 +412,8 @@ export class WeChatSuggestRunner {
   private scheduleFlushCheck(): void {
     if (!this.running || this.stopRequested || this.pendingBurst.length === 0) return;
     const now = this.nowFn();
-    const waitQuiet = Math.max(0, this.burstLastAt + this.config.polling.debounceMs - now);
+    const effDebounce = this.effectiveDebounceMs();
+    const waitQuiet = Math.max(0, this.burstLastAt + effDebounce - now);
     const waitCap = Math.max(0, this.burstFirstAt + this.config.polling.maxDebounceMs - now);
     const debounceDelay = Math.min(waitQuiet, waitCap);
     const retryWait = Math.max(0, this.burstRetryNotBefore - now);
@@ -282,7 +429,7 @@ export class WeChatSuggestRunner {
     if (this.pendingBurst.length === 0) return false;
     const now = this.nowFn();
     if (now < this.burstRetryNotBefore) return false;
-    const quietElapsed = now - this.burstLastAt >= this.config.polling.debounceMs;
+    const quietElapsed = now - this.burstLastAt >= this.effectiveDebounceMs();
     const maxElapsed = now - this.burstFirstAt >= this.config.polling.maxDebounceMs;
     return quietElapsed || maxElapsed;
   }
@@ -328,10 +475,13 @@ export class WeChatSuggestRunner {
     if (this.running) return;
     this.running = true;
     this.stopRequested = false;
+    await this.ensureRuntimeStoresInitialized(false);
     this.logger.info("daemon_start", {
       sourceTarget: this.config.wechat.sourceTarget,
       sinkTarget: this.config.wechat.sinkTarget,
       model: this.config.llm.model,
+      persona: this.config.style.persona,
+      reasoningEffort: this.config.llm.reasoningEffort ?? null,
       bootstrap: this.config.polling.bootstrap,
       afterSeq: this.state.afterSeq,
       bootstrapped: this.state.bootstrapped,
@@ -350,16 +500,27 @@ export class WeChatSuggestRunner {
     if (this.activeCyclePromise) {
       await this.activeCyclePromise;
     }
+    if (this.ownsSessionPool) {
+      await this.sessionPool.dispose().catch(() => {});
+    }
+    if (this.ownsClient) {
+      await this.client.close().catch(() => {});
+    }
     this.logger.info("daemon_stop", {
       afterSeq: this.state.afterSeq,
       pendingCount: this.pendingBurst.length,
     });
   }
 
-  async bootstrapLatest(): Promise<{ advancedPages: number; afterSeq: number; seededContext: number }> {
+  async bootstrapLatest(): Promise<{
+    advancedPages: number;
+    afterSeq: number;
+    seededContext: number;
+  }> {
     let cursor = this.state.afterSeq;
     let pages = 0;
     let hasMore = true;
+    const observedKeys: string[] = [];
 
     while (hasMore && pages < MAX_BOOTSTRAP_PAGES) {
       const res = await this.withReadLock(() =>
@@ -367,11 +528,12 @@ export class WeChatSuggestRunner {
           chat: this.config.wechat.sourceTarget,
           afterSeq: cursor,
           limit: this.config.polling.readLimit,
-          fresh: pages === 0 ? this.config.polling.fresh : false,
+          fresh: pages === 0 ? true : false,
         }),
       );
       pages++;
       for (const item of res.items) {
+        if (item.key) observedKeys.push(item.key);
         rememberSeenKey(this.state, item.key);
         if (item.sort_seq > cursor) cursor = item.sort_seq;
         if (item.sender_role === "self" || item.sender_role === "peer") {
@@ -395,16 +557,27 @@ export class WeChatSuggestRunner {
       hasMore = Boolean(res.has_more) && res.items.length > 0;
     }
 
+    if (!this.hasCustomDraftFn && this.state.recentMessages.length > 0) {
+      this.state.trunkLeafId = await this.sessionPool.seedHistoryIfEmpty({
+        sourceTarget: this.config.wechat.sourceTarget,
+        sourceDisplayName: this.config.wechat.sourceDisplayName,
+        items: this.state.recentMessages,
+        trunkLeafId: this.state.trunkLeafId,
+      });
+      this.trunkSeeded = true;
+    }
+
     this.state.afterSeq = cursor;
     this.state.bootstrapped = true;
     this.state.lastError = null;
-    await this.persistStateFn(this.state);
+    await this.persistAndSyncState(observedKeys);
 
     this.logger.info("bootstrap_complete", {
       sourceTarget: this.config.wechat.sourceTarget,
       advancedPages: pages,
       afterSeq: cursor,
       seededContext: this.state.recentMessages.length,
+      trunkLeafId: this.state.trunkLeafId,
     });
     return {
       advancedPages: pages,
@@ -505,9 +678,7 @@ export class WeChatSuggestRunner {
   ): Promise<IncomingImageAttachment[]> {
     if (!this.config.wechat.fetchImages) return [];
     const maxImages = this.config.wechat.maxImagesPerBurst ?? DEFAULT_MAX_IMAGES_PER_BURST;
-    const imageItems = burst
-      .filter((m) => m.kind === "image" && m.key)
-      .slice(-maxImages);
+    const imageItems = burst.filter((m) => m.kind === "image" && m.key).slice(-maxImages);
     const out: IncomingImageAttachment[] = [];
     for (const item of imageItems) {
       if (this.stopRequested && !dryRun) break;
@@ -527,18 +698,23 @@ export class WeChatSuggestRunner {
     fetchedImageKeys: ReadonlySet<string>,
     lastError: string | null,
     delivered: boolean,
+    trunkLeafId?: string | null,
+    renderOpts?: { imageUnloaded?: boolean },
   ): Promise<void> {
     const lastImgIdx = imageSummary
       ? findTargetImageIndex(burst, fetchedImageKeys)
       : -1;
+    const observedKeys: string[] = [];
     for (let idx = 0; idx < burst.length; idx++) {
       const item = burst[idx]!;
+      if (item.key) observedKeys.push(item.key);
       rememberSeenKey(this.state, item.key);
       if (item.sort_seq > this.state.afterSeq) {
         this.state.afterSeq = item.sort_seq;
       }
       const rendered = renderWeChatMessageText(item, {
         imageSummary: idx === lastImgIdx ? imageSummary : null,
+        imageUnloaded: Boolean(renderOpts?.imageUnloaded && item.kind === "image"),
       });
       if (rendered) {
         appendContextMessage(
@@ -557,6 +733,9 @@ export class WeChatSuggestRunner {
     if (maxSeq > this.state.afterSeq) {
       this.state.afterSeq = maxSeq;
     }
+    if (trunkLeafId !== undefined) {
+      this.state.trunkLeafId = trunkLeafId;
+    }
     if (candidates.length > 0) {
       appendRecentCandidates(
         this.state,
@@ -568,7 +747,7 @@ export class WeChatSuggestRunner {
       this.state.lastDeliveredAt = this.nowFn();
     }
     this.state.lastError = lastError;
-    await this.persistStateFn(this.state);
+    await this.persistAndSyncState(observedKeys);
   }
 
   async flushPendingBurst(opts: { dryRun?: boolean } = {}): Promise<BurstDeliveryRecord | null> {
@@ -577,52 +756,157 @@ export class WeChatSuggestRunner {
     const maxSeq = this.pendingMaxSeq;
     const dryRun = Boolean(opts.dryRun);
 
-    const images = await this.fetchBurstImages(burst, dryRun);
+    if (
+      !dryRun &&
+      shouldSkipClosingAckBurst({
+        burst,
+        recentMessages: this.state.recentMessages,
+        skipLowSignalAck: this.config.polling.skipLowSignalAck,
+      })
+    ) {
+      this.logger.info("burst_skipped_closing_ack", {
+        sourceTarget: this.config.wechat.sourceTarget,
+        key: burst[0]?.key,
+        text: burst[0]?.text,
+      });
+      let nextLeaf = this.state.trunkLeafId;
+      if (!this.hasCustomDraftFn) {
+        nextLeaf = await this.sessionPool.commitPeerMessagesToTrunk({
+          sourceTarget: this.config.wechat.sourceTarget,
+          sourceDisplayName: this.config.wechat.sourceDisplayName,
+          messages: burst,
+          trunkLeafId: this.state.trunkLeafId,
+        });
+      }
+      await this.commitBurstToState(burst, maxSeq, [], null, new Set(), null, false, nextLeaf);
+      this.clearPendingBurst();
+      return null;
+    }
+
+    const burstSignature = burst.map((m) => `${m.key}:${m.sort_seq}`).join("|");
+    const reusableDraft =
+      !dryRun && this.cachedBurstDraft?.signature === burstSignature
+        ? this.cachedBurstDraft
+        : null;
+
+    const images = reusableDraft
+      ? reusableDraft.images
+      : await this.fetchBurstImages(burst, dryRun);
     if (this.stopRequested && !dryRun) {
       return null;
     }
+
+    if (
+      !dryRun &&
+      !reusableDraft &&
+      this.config.wechat.fetchImages &&
+      isVisualOnlyBurst(burst) &&
+      images.length === 0
+    ) {
+      this.logger.warn("burst_skipped_unreadable_image", {
+        sourceTarget: this.config.wechat.sourceTarget,
+        burstCount: burst.length,
+        keys: burst.map((m) => m.key),
+      });
+      let nextLeaf = this.state.trunkLeafId;
+      if (!this.hasCustomDraftFn) {
+        nextLeaf = await this.sessionPool
+          .commitPeerMessagesToTrunk({
+            sourceTarget: this.config.wechat.sourceTarget,
+            sourceDisplayName: this.config.wechat.sourceDisplayName,
+            messages: burst,
+            trunkLeafId: this.state.trunkLeafId,
+            imageUnloaded: true,
+          })
+          .catch(() => this.state.trunkLeafId);
+      }
+      await this.commitBurstToState(
+        burst,
+        maxSeq,
+        [],
+        null,
+        new Set(),
+        "image_unavailable_skipped",
+        false,
+        nextLeaf,
+        { imageUnloaded: true },
+      );
+      this.clearPendingBurst();
+      return null;
+    }
+
     const fetchedImageKeys = new Set(
       images.map((img) => img.key).filter((k): k is string => Boolean(k)),
     );
     const startedAt = this.nowFn();
 
-    let genResult;
-    try {
-      genResult = await generatePokeSuggestions(
-        {
+    let genResult: DraftSuggestionsResult;
+    if (reusableDraft) {
+      genResult = reusableDraft.genResult;
+    } else {
+      try {
+        genResult = await this.draftFn({
+          sourceTarget: this.config.wechat.sourceTarget,
           sourceDisplayName: this.config.wechat.sourceDisplayName,
           burstMessages: burst,
-          recentMessages: this.state.recentMessages,
           recentCandidates: this.state.recentCandidates,
           images,
-          style: this.config.style,
-          llm: this.config.llm,
-          sessionGapMinutes: this.config.polling.sessionGapMinutes,
-          contextMaxChars: this.config.polling.contextMaxChars,
+          trunkLeafId: this.state.trunkLeafId,
+          ephemeralOnly: dryRun,
           now: new Date(this.nowFn()),
-        },
-        this.completeFn,
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.burstFlushRetries++;
-      this.logger.error("generation_failed", {
-        sourceTarget: this.config.wechat.sourceTarget,
-        burstCount: burst.length,
-        imageCount: images.length,
-        retry: this.burstFlushRetries,
-        error: msg,
-      });
-      if (this.burstFlushRetries > MAX_FLUSH_RETRIES) {
-        await this.commitBurstToState(burst, maxSeq, [], null, fetchedImageKeys, `generation_failed:${msg}`, false);
-        this.clearPendingBurst();
-      } else {
-        const now = this.nowFn();
-        this.burstLastAt = now;
-        this.burstRetryNotBefore =
-          now + Math.max(this.config.polling.debounceMs, this.config.delivery.busyRetryDelayMs * this.burstFlushRetries);
+        });
+        if (!dryRun) {
+          this.cachedBurstDraft = {
+            signature: burstSignature,
+            genResult,
+            images,
+          };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.burstFlushRetries++;
+        this.logger.error("generation_failed", {
+          sourceTarget: this.config.wechat.sourceTarget,
+          burstCount: burst.length,
+          imageCount: images.length,
+          retry: this.burstFlushRetries,
+          error: msg,
+        });
+        if (this.burstFlushRetries > MAX_FLUSH_RETRIES) {
+          let nextLeaf = this.state.trunkLeafId;
+          if (!this.hasCustomDraftFn && !dryRun) {
+            nextLeaf = await this.sessionPool
+              .commitPeerMessagesToTrunk({
+                sourceTarget: this.config.wechat.sourceTarget,
+                sourceDisplayName: this.config.wechat.sourceDisplayName,
+                messages: burst,
+                trunkLeafId: this.state.trunkLeafId,
+              })
+              .catch(() => this.state.trunkLeafId);
+          }
+          await this.commitBurstToState(
+            burst,
+            maxSeq,
+            [],
+            null,
+            fetchedImageKeys,
+            `generation_failed:${msg}`,
+            false,
+            nextLeaf,
+          );
+          this.clearPendingBurst();
+        } else {
+          const now = this.nowFn();
+          this.burstLastAt = now;
+          this.burstRetryNotBefore =
+            now +
+            Math.max(
+              this.config.polling.debounceMs,
+              this.config.delivery.busyRetryDelayMs * this.burstFlushRetries,
+            );
+        }
+        return null;
       }
-      return null;
     }
 
     if (this.stopRequested && !dryRun) {
@@ -665,7 +949,16 @@ export class WeChatSuggestRunner {
 
           if (outcome.status === "sent") {
             if (i === 0) {
-              await this.commitBurstToState(burst, maxSeq, [], genResult.imageSummary, fetchedImageKeys, null, true);
+              await this.commitBurstToState(
+                burst,
+                maxSeq,
+                [],
+                genResult.imageSummary,
+                fetchedImageKeys,
+                null,
+                true,
+                genResult.trunkLeafId,
+              );
             }
             continue;
           }
@@ -715,7 +1008,11 @@ export class WeChatSuggestRunner {
       const now = this.nowFn();
       this.burstLastAt = now;
       this.burstRetryNotBefore =
-        now + Math.max(this.config.polling.debounceMs, this.config.delivery.busyRetryDelayMs * this.burstFlushRetries);
+        now +
+        Math.max(
+          this.config.polling.debounceMs,
+          this.config.delivery.busyRetryDelayMs * this.burstFlushRetries,
+        );
       return {
         burstCount: burst.length,
         imageCount: images.length,
@@ -730,11 +1027,12 @@ export class WeChatSuggestRunner {
       };
     }
 
-    const deliveredAny =
-      !dryRun && outcomes.some((o) => o.status === "sent");
+    const deliveredAny = !dryRun && outcomes.some((o) => o.status === "sent");
     const deliveredCandidates = genResult.candidates.filter((_, idx) => {
       const out = outcomes[idx + 1];
-      return Boolean(out && (out.status === "sent" || out.status === "held" || out.uncertainDelivery));
+      return Boolean(
+        out && (out.status === "sent" || out.status === "held" || out.uncertainDelivery),
+      );
     });
     if (!dryRun) {
       await this.commitBurstToState(
@@ -743,8 +1041,12 @@ export class WeChatSuggestRunner {
         deliveredCandidates,
         genResult.imageSummary,
         fetchedImageKeys,
-        terminalError ?? (firstMessageRetryableFailure ? `delivery_deferred_exhausted:${firstMessageRetryableFailure}` : null),
+        terminalError ??
+          (firstMessageRetryableFailure
+            ? `delivery_deferred_exhausted:${firstMessageRetryableFailure}`
+            : null),
         deliveredAny,
+        genResult.trunkLeafId,
       );
       this.clearPendingBurst();
     } else {
@@ -756,6 +1058,7 @@ export class WeChatSuggestRunner {
       burstCount: burst.length,
       imageCount: images.length,
       hasImageSummary: Boolean(genResult.imageSummary),
+      turnDynamics: genResult.turnDynamics,
       candidateCount: genResult.candidates.length,
       sentCount: outcomes.filter((o) => o.status === "sent").length,
       totalMessages: outboundMessages.length,
@@ -785,8 +1088,14 @@ export class WeChatSuggestRunner {
   ): Promise<BurstDeliveryRecord | null> {
     if (!this.config.enabled) return null;
 
+    await this.ensureRuntimeStoresInitialized(Boolean(opts.dryRun));
+
     try {
-      if (!this.state.bootstrapped && this.state.afterSeq === 0 && this.config.polling.bootstrap === "latest") {
+      if (
+        !this.state.bootstrapped &&
+        this.state.afterSeq === 0 &&
+        this.config.polling.bootstrap === "latest"
+      ) {
         await this.bootstrapLatest();
         if (this.consecutiveReadErrors > 0) {
           this.logger.info("read_channel_recovered", {
@@ -806,6 +1115,7 @@ export class WeChatSuggestRunner {
       let pages = 0;
       let hasMore = true;
       let stateDirty = false;
+      const observedKeys: string[] = [];
       const now = this.nowFn();
 
       while (hasMore && pages < 20) {
@@ -847,12 +1157,14 @@ export class WeChatSuggestRunner {
               if (this.pendingBurst.length > 0) this.clearPendingBurst();
               continue;
             }
-            // User already replied directly in WeChat: cancel any pending suggestion burst.
             if (this.pendingBurst.length > 0) {
+              const preempted = [...this.pendingBurst];
               this.logger.info("burst_preempted_by_self_reply", {
-                droppedPendingCount: this.pendingBurst.length,
+                sourceTarget: this.config.wechat.sourceTarget,
+                droppedPendingCount: preempted.length,
               });
-              for (const pending of this.pendingBurst) {
+              for (const pending of preempted) {
+                if (pending.key) observedKeys.push(pending.key);
                 rememberSeenKey(this.state, pending.key);
                 if (pending.sort_seq > this.state.afterSeq) {
                   this.state.afterSeq = pending.sort_seq;
@@ -872,9 +1184,18 @@ export class WeChatSuggestRunner {
                   );
                 }
               }
+              if (!this.hasCustomDraftFn) {
+                this.state.trunkLeafId = await this.sessionPool.commitPeerMessagesToTrunk({
+                  sourceTarget: this.config.wechat.sourceTarget,
+                  sourceDisplayName: this.config.wechat.sourceDisplayName,
+                  messages: preempted,
+                  trunkLeafId: this.state.trunkLeafId,
+                });
+              }
               this.clearPendingBurst();
             }
 
+            if (item.key) observedKeys.push(item.key);
             rememberSeenKey(this.state, item.key);
             if (item.sort_seq > this.state.afterSeq) {
               this.state.afterSeq = item.sort_seq;
@@ -892,14 +1213,23 @@ export class WeChatSuggestRunner {
                 },
                 this.config.polling.contextWindowMessages,
               );
+              if (!this.hasCustomDraftFn) {
+                this.state.trunkLeafId = await this.sessionPool.commitSelfMessageToTrunk({
+                  sourceTarget: this.config.wechat.sourceTarget,
+                  sourceDisplayName: this.config.wechat.sourceDisplayName,
+                  text: renderedSelf,
+                  timestampSec: item.ts,
+                  trunkLeafId: this.state.trunkLeafId,
+                });
+              }
             }
             stateDirty = true;
             continue;
           }
 
-          // System or ignored role: advance cursor only if no burst is currently buffered.
           if (opts.dryRun) continue;
           if (this.pendingBurst.length === 0) {
+            if (item.key) observedKeys.push(item.key);
             rememberSeenKey(this.state, item.key);
             if (item.sort_seq > this.state.afterSeq) {
               this.state.afterSeq = item.sort_seq;
@@ -924,7 +1254,7 @@ export class WeChatSuggestRunner {
 
       if (stateDirty && !opts.dryRun) {
         this.state.lastError = null;
-        await this.persistStateFn(this.state);
+        await this.persistAndSyncState(observedKeys);
       }
     } catch (err) {
       this.consecutiveReadErrors++;
@@ -936,7 +1266,9 @@ export class WeChatSuggestRunner {
             : String(err);
       const isReadWaiting =
         err instanceof WeChatAgentHttpError &&
-        (err.code === "read_failed" || err.code === "not_found" || err.code === "forbidden");
+        (err.code === "read_failed" ||
+          err.code === "not_found" ||
+          err.code === "forbidden");
 
       if (!this.waitingReadLogged || this.consecutiveReadErrors % 10 === 0) {
         this.waitingReadLogged = true;
@@ -972,25 +1304,32 @@ function createSerialQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
   };
 }
 
-/**
- * Coordinates one or more monitored WeChat source sessions simultaneously.
- *
- * Each source maintains isolated cursor, debounce timer, and conversation context,
- * while sharing a single FIFO delivery lock so 4-message candidate bundles from
- * different sources never interleave inside the sink group.
- */
 export class MultiSourceSuggestRunner {
+  private readonly config: WeChatSuggestConfig;
   private readonly runners: Map<string, WeChatSuggestRunner>;
   private readonly store: MultiSourceSuggestState;
+  private readonly sharedClient: WeChatAgentClient;
+  private readonly sharedSessionPool: SuggestSessionPool;
+  private readonly ownsClient: boolean;
+  private readonly ownsSessionPool: boolean;
+  private cursorStorePromise: ReturnType<typeof openSyncedCursorStore> | null = null;
 
   constructor(config: WeChatSuggestConfig, deps: WeChatSuggestRunnerDeps = {}) {
-    const sharedClient =
+    this.config = config;
+    this.ownsClient = deps.ownsClient ?? !deps.client;
+    this.sharedClient =
       deps.client ??
       new WeChatAgentClient({
+        agentDir: config.agentDir,
         wechat: config.wechat,
         delivery: config.delivery,
         sleepFn: deps.sleepFn,
       });
+    this.ownsSessionPool = deps.ownsSessionPool ?? !deps.sessionPool;
+    this.sharedSessionPool =
+      deps.sessionPool ??
+      new SuggestSessionPool(config, { inMemoryOnly: deps.inMemorySessionPool });
+
     const sharedLogger = deps.logger ?? createJsonLogger();
     const readQueue = createSerialQueue();
     const deliveryQueue = createSerialQueue();
@@ -1002,6 +1341,17 @@ export class MultiSourceSuggestRunner {
       recentCandidatesLimit: config.polling.recentCandidatesLimit,
     });
     this.runners = new Map();
+
+    const ensureSharedCursors = () => {
+      if (!this.cursorStorePromise) {
+        this.cursorStorePromise = openSyncedCursorStore({
+          cursorFile: config.cursorFile,
+          agentDir: config.agentDir,
+          states: this.store.sources,
+        });
+      }
+      return this.cursorStorePromise;
+    };
 
     const sourceCount = config.wechat.sources.length;
     const staggerStepMs =
@@ -1018,11 +1368,26 @@ export class MultiSourceSuggestRunner {
           sourceTarget: src.target,
           sourceDisplayName: src.displayName,
         },
+        style: {
+          ...config.style,
+          persona: src.persona !== undefined ? src.persona : config.style.persona,
+        },
       };
       const initialState = this.store.sources[src.target]!;
       const runner = new WeChatSuggestRunner(sourceConfig, {
         ...deps,
-        client: sharedClient,
+        client: this.sharedClient,
+        sessionPool: this.sharedSessionPool,
+        ownsClient: false,
+        ownsSessionPool: false,
+        syncCursorFn:
+          deps.syncCursorFn ??
+          (async (target, afterSeq, keys) => {
+            try {
+              const cursors = await ensureSharedCursors();
+              await cursors.advance(target, afterSeq, keys);
+            } catch {}
+          }),
         logger: sharedLogger,
         initialState,
         withReadLock: readQueue,
@@ -1042,6 +1407,10 @@ export class MultiSourceSuggestRunner {
     return this.runners.get(sourceTarget);
   }
 
+  getSessionPool(): SuggestSessionPool {
+    return this.sharedSessionPool;
+  }
+
   getStates(): Record<string, WeChatSuggestState> {
     const out: Record<string, WeChatSuggestState> = {};
     for (const [target, runner] of this.runners.entries()) {
@@ -1056,6 +1425,12 @@ export class MultiSourceSuggestRunner {
 
   async stop(): Promise<void> {
     await Promise.all([...this.runners.values()].map((r) => r.stop()));
+    if (this.ownsSessionPool) {
+      await this.sharedSessionPool.dispose().catch(() => {});
+    }
+    if (this.ownsClient) {
+      await this.sharedClient.close().catch(() => {});
+    }
   }
 
   async pollOnce(
