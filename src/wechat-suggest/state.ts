@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { loadPiWeChatModules } from "./runtime-loader.ts";
 
 export interface StoredContextMessage {
   key: string;
@@ -16,6 +17,7 @@ export interface WeChatSuggestState {
   bootstrapped: boolean;
   afterSeq: number;
   seenKeys: string[];
+  trunkLeafId: string | null;
   recentMessages: StoredContextMessage[];
   recentCandidates: string[];
   lastDeliveredAt: number | null;
@@ -37,6 +39,7 @@ export function createEmptyState(sourceTarget: string): WeChatSuggestState {
     bootstrapped: false,
     afterSeq: 0,
     seenKeys: [],
+    trunkLeafId: null,
     recentMessages: [],
     recentCandidates: [],
     lastDeliveredAt: null,
@@ -67,13 +70,19 @@ function parseSingleSourceRecord(
   limits: { contextWindowMessages?: number; recentCandidatesLimit?: number } = {},
 ): WeChatSuggestState {
   const seenKeys = Array.isArray(raw.seenKeys)
-    ? raw.seenKeys.filter((k): k is string => typeof k === "string" && k.length > 0).slice(-MAX_SEEN_KEYS)
+    ? raw.seenKeys
+        .filter((k): k is string => typeof k === "string" && k.length > 0)
+        .slice(-MAX_SEEN_KEYS)
     : [];
   const recentCandidates = Array.isArray(raw.recentCandidates)
     ? raw.recentCandidates
         .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
         .slice(-(limits.recentCandidatesLimit ?? 12))
     : [];
+  const trunkLeafId =
+    typeof raw.trunkLeafId === "string" && raw.trunkLeafId.trim()
+      ? raw.trunkLeafId.trim()
+      : null;
   return {
     version: 1,
     sourceTarget,
@@ -83,7 +92,11 @@ function parseSingleSourceRecord(
         ? Math.floor(raw.afterSeq)
         : 0,
     seenKeys,
-    recentMessages: sanitizeContextMessages(raw.recentMessages, limits.contextWindowMessages ?? 14),
+    trunkLeafId,
+    recentMessages: sanitizeContextMessages(
+      raw.recentMessages,
+      limits.contextWindowMessages ?? 16,
+    ),
     recentCandidates,
     lastDeliveredAt:
       typeof raw.lastDeliveredAt === "number" && Number.isFinite(raw.lastDeliveredAt)
@@ -157,7 +170,6 @@ export function loadMultiSuggestState(
       }
       return { version: 2, sources };
     }
-    // Seamless v1 -> v2 migration: preserve legacy single-source state without losing cursor/context.
     if (typeof raw.sourceTarget === "string" && raw.sourceTarget.trim()) {
       const legacyTarget = raw.sourceTarget.trim();
       sources[legacyTarget] = parseSingleSourceRecord(raw, legacyTarget, limits);
@@ -171,7 +183,9 @@ export function loadMultiSuggestState(
 async function atomicWriteJson0600(stateFile: string, payload: unknown): Promise<void> {
   const dir = dirname(stateFile);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${stateFile}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const tmpPath = `${stateFile}.tmp-${process.pid}-${Date.now()}-${Math.random()
+    .toString(16)
+    .slice(2, 8)}`;
   const body = JSON.stringify(payload, null, 2) + "\n";
   try {
     await writeFile(tmpPath, body, { encoding: "utf8", mode: 0o600 });
@@ -180,9 +194,7 @@ async function atomicWriteJson0600(stateFile: string, payload: unknown): Promise
   } catch (err) {
     try {
       await unlink(tmpPath);
-    } catch {
-      // Ignore cleanup errors on write failure.
-    }
+    } catch {}
     throw err;
   }
 }
@@ -199,6 +211,66 @@ export async function saveMultiSuggestState(
   store: MultiSourceSuggestState,
 ): Promise<void> {
   await atomicWriteJson0600(stateFile, store);
+}
+
+export async function openSyncedCursorStore(opts: {
+  cursorFile: string;
+  agentDir?: string;
+  states: Record<string, WeChatSuggestState>;
+}) {
+  const mods = await loadPiWeChatModules(opts.agentDir);
+  const store = new mods.cursors.WeChatCursorStore({
+    filePath: opts.cursorFile,
+    agentDir: opts.agentDir,
+  });
+
+  for (const [target, st] of Object.entries(opts.states)) {
+    const cur = store.get(target);
+    if (!cur && (st.afterSeq > 0 || st.seenKeys.length > 0)) {
+      const migrated = await store.advance(target, st.afterSeq, st.seenKeys);
+      st.afterSeq = migrated.afterSeq;
+      st.seenKeys = [...migrated.recentKeys];
+    } else if (cur) {
+      if (cur.afterSeq > st.afterSeq) {
+        st.afterSeq = cur.afterSeq;
+      }
+      if (cur.afterSeq > 0) {
+        st.bootstrapped = true;
+      }
+      for (const key of cur.recentKeys) {
+        rememberSeenKey(st, key);
+      }
+    }
+  }
+
+  return store;
+}
+
+export function mergeReadOnlyCursorSnapshot(
+  cursorFile: string,
+  states: Record<string, WeChatSuggestState>,
+): void {
+  if (!cursorFile || !existsSync(cursorFile)) return;
+  try {
+    const raw = JSON.parse(readFileSync(cursorFile, "utf8")) as {
+      chats?: Record<string, { afterSeq?: unknown; recentKeys?: unknown }>;
+    };
+    const chats = raw?.chats;
+    if (!chats || typeof chats !== "object") return;
+    for (const [target, st] of Object.entries(states)) {
+      const cur = chats[target] ?? chats[target.toLowerCase()];
+      if (!cur || typeof cur !== "object") continue;
+      if (typeof cur.afterSeq === "number" && Number.isFinite(cur.afterSeq) && cur.afterSeq > st.afterSeq) {
+        st.afterSeq = Math.floor(cur.afterSeq);
+      }
+      if (st.afterSeq > 0) st.bootstrapped = true;
+      if (Array.isArray(cur.recentKeys)) {
+        for (const key of cur.recentKeys) {
+          if (typeof key === "string") rememberSeenKey(st, key);
+        }
+      }
+    }
+  } catch {}
 }
 
 export function rememberSeenKey(state: WeChatSuggestState, key: string): boolean {

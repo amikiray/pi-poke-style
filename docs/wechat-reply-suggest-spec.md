@@ -1,131 +1,250 @@
-# WeChat Reply-Suggest（alice → 消息候选）架构与协议规格书
+# WeChat Reply-Suggest v2（单一真源统一架构）设计与协议规格书
 
-> **定位**：基于 `pi-poke-style` 单一风格真源与 `wechat-agent` v2 本地只读/发送双通道，实现「监听私聊联系人 `alice` 来信 → 生成 3 条纯正 Poke 风格建议回复 → 拆条投递至「消息候选」微信群」的轻量、自包含、可长期常驻守护服务。
-> **运行基线**：Node.js `>= 22.19.0`（原生 `--experimental-strip-types`，零外部运行时依赖），复用本机 `wechat-agent` v2（`127.0.0.1:8765`）与本地 OpenAI-compatible 网关（如 `gateway` `127.0.0.1:18080/v1`）。
+> **定位**：彻底终结「私聊 Pi 主栈」与「微信候选建议独立 HTTP 栈」双套实现并行的割裂状态。通过在独立轻量守护进程内直接嵌入 `@earendil-works/pi-coding-agent` 原生 `AgentSession` + `SessionManager` DAG 会话树，并统一复用 `pi-wechat` 传输/游标层与 `pi-poke-style` / `pi-memewiki` / `pi-moegirl` 扩展管线，实现「监听指定私聊联系人来信 → 以 100% 同源 Poke 冷面熟人语感生成 3 条建议回复 → 拆分为 4 条投递至『消息候选』微信群」。
+> **运行基线**：Node.js `>= 22.19.0`（`--experimental-strip-types`），进程内复用 `@earendil-works/pi-coding-agent` SDK、`pi-wechat` v0.2+、本机 `wechat-agent` v2（`127.0.0.1:8765`）与 `~/.pi/agent` 既有模型/扩展配置。
 
 ---
 
-## 1. 设计目标与安全不变量
+## 1. 背景诊断与架构选型
 
-### 1.1 核心目标
+### 1.1 v1 双栈并行的 6 个根因缺陷
 
-1. **严格单向信息流（结构级防误发）**：
-   - `alice` 仅配置 `modes: ["read"]`，守护进程只调用读取/媒体接口，**绝不**向 `alice` 触发任何发送动作。
-   - `消息候选`（别名 `suggest_sink`）仅配置 `modes: ["send"]`，是守护进程唯一允许投递的目标。
-   - 配置加载阶段强校验 `sourceTarget !== sinkTarget`（fail-closed）。
-2. **复用 `pi-poke-style` 单一风格真源**：
-   - 直接复用仓内 `poke-style.md`、`src/analyze.ts`、`src/lint.ts`、`src/punctuation.ts`、`src/bubbles.ts`、`src/style.ts`，不另起炉灶复制提示词或规则。
-   - 默认采用**纯 Poke 基础层**（`persona: null`，不强套角色扮演人设），生成像主人本人发出的自然熟人短句；保留可选 `persona` 字段按需扩展。
-3. **长按即复制的 4 条拆分投递**：
-   - 每轮有效来信按顺序拆分发送 4 条消息至「消息候选」群：
-     1. **第 1 条（来信摘要）**：时间 + 来信紧凑摘要（含媒体占位）+ 引导提示；
-     2. **第 2–4 条（3 条纯文本候选）**：零编号、零「方案一：」前缀、零引号包裹、零 Markdown，方便微信内直接长按单条复制粘贴。
-4. **独立守护进程、零主会话污染**：
-   - 作为 `pi-poke-style` 内的独立子系统（`src/wechat-suggest/` + `scripts/wechat-suggest.mjs`）由 macOS `launchd` 常驻托管，不侵占 `pi-telegram` 的 Perlica 会话上下文、记忆库或 RPC 串行队列。
-5. **平滑等待 SQLCipher `keystore.json` 就绪**：
-   - 当本机尚未放置 `~/Library/Application Support/wechat-agent/keystore.json` 时，服务不崩溃、不刷屏报错，按有界退避静默等待；一旦密钥就位且 `contact.db` 解析 `alice` 成功，自动完成冷启动水位对齐并进入实时监听。
+v1 在 `src/wechat-suggest/` 中另起炉灶维护了约 1,900 行自定义 LLM 客户端、上下文拼装器与 `wechat-agent` HTTP 客户端，导致维护成本翻倍且回复语感显著落后于私聊主栈：
 
-### 1.2 不可妥协的安全不变量（Non-Negotiable）
+1. **采样与推理链路分叉**：私聊主栈经 Pi `openai-completions` 原生管线调用 `auto/deepseek-v4.1-flash`（不强锁 `temperature`，采用模型原生 `1.0` 采样 + `thinking: enabled` + `reasoning_effort: "max"`）；v1 自写 HTTP 请求强锁 `temperature: 0.65`，压平了冷面接梗的灵气与措辞多样性。
+2. **扁平伪造上下文 vs 原生多轮消息树**：私聊主栈使用 `SessionManager` 维护原生 `user` ↔ `assistant` 多轮消息数组；v1 把历史对话压扁成单段文本塞进单条 `user` Prompt，模型极易在长对话中混淆「我」与「对方」的话轮立场。
+3. **JSON Schema 与分类标签税**：私聊直接流式吐出自然口语纯文本；v1 强迫模型输出 `{"candidates":[{"angle":"warm"|"wit"|"direct"}]}`，大量注意力消耗在 JSON 转义与迎合生硬标签上，产出浓重的「三段式填空客服味」。
+4. **梗百科与二次元知识扩展断层**：私聊自动挂载 `pi-memewiki`（`<0.5ms` Aho-Corasick 热词扫描注入 `<meme_wiki>`）与 `pi-moegirl`（4.6 万词条 ACG 图谱注入 `<moegirl_wiki>`）及只读检索工具；v1 裸 HTTP 调用完全脱离 Pi 扩展生态，遇到新梗只能硬接或瞎猜。
+5. **人设去角色化时误删中文冷面灵魂**：私聊 `personas/perlica.md` 同时包含 `<identity>`（角色扮演设定）与 `<character>`（中文熟人平视感、冷面顺杆留白、拒绝「先铺垫再升华」段子手腔、时间餐点错位感知）；v1 设 `persona: null` 在剥离虚构设定的同时一并丢掉了 `<character>` 的全部中文语感标尺。
+6. **传输层重复造轮子与临时端口耗尽**：v1 重复实现了一套每次请求强制 `Connection: close` 的 HTTP 客户端，多监听源高频轮询下触发 macOS 临时端口耗尽（`EADDRNOTAVAIL 127.0.0.1:8765`）。
 
-| 不变量 | 约束说明 |
+### 1.2 三种统一架构方案对比
+
+| 维度 | 方案 A：仅抽公共 Prompt/Lint 函数 | 方案 B：直接塞进 `pi-telegram` 主进程 | 方案 C（选定）：独立守护进程 + 嵌入式 Pi SDK 影子 `AgentSession` + DAG 分支 |
+| --- | --- | --- | --- |
+| **风格与扩展同源度** | 低（仍无法复用 Pi 原生采样、多轮树与 `memewiki`/`moegirl` 扩展） | 高 | **100% 同源**（同一 `AgentSession`、`ModelRegistry`、扩展钩子与 `poke-style.md`） |
+| **主私聊隔离性** | 高 | 差（单会话串行队列，25s `max` 推理会卡死主私聊，且存在跨平台投递器串扰风险） | **物理隔离**（独立 `launchd` 进程与独立会话目录，绝不阻塞主私聊） |
+| **未选候选防污染** | 手工截断数组 | 极难（3 条候选会污染主会话与 L2 SQLite 记忆账本） | **原生 DAG 树解耦**（真实对话走主干，3 候选走即用即弃旁路分支） |
+| **外发误触安全性** | 代码级约束 | 需复杂锁隔离 `wechat_send` / `telegram` | **结构级沙箱**（不加载外发扩展 + `noTools: "builtin"` + 工具白名单） |
+| **代码维护负担** | 高（继续维护双套 LLM/HTTP/Context） | 中（主进程复杂度激增） | **最低**（直接删除自研 LLM 客户端、上下文引擎与重复微信客户端） |
+
+**结论**：采用 **方案 C**——保留 `poke-wechat-suggest` 独立常驻进程边界，内部彻底废除自建 LLM/Context/HTTP 栈，直接嵌入 Pi SDK 影子 `AgentSession` 并复用 `pi-wechat` 基础库。
+
+---
+
+## 2. 安全不变量与单向隔离边界（Non-Negotiable）
+
+| 不变量 | 架构级保障机制 |
 | --- | --- |
-| **外发 `held` 绝对禁重试** | 对 `POST /v1/messages/send`，凡返回 `status: "held"` 或请求发出后出现套接字超时/断连/解析失败（`uncertainDelivery: true`），**严禁自动重试**；立即中止该轮后续投递并推进游标，防止重复刷屏。 |
-| **仅对确认未发出的瞬态繁忙退避** | 仅允许对 HTTP `503 {"error":{"code":"busy","retryable":true}}` 及单目标 `status: "rejected"` 且 `reason ∈ {"idle_active", "idle_unavailable", "ui_busy"}` 执行有界退避重试。 |
-| **冷启动零历史回放** | 默认 `bootstrap: "latest"`：首次拉取自动快进游标至最新 `sort_seq` 并预热近 12 条上下文，绝不对历史聊天批量轰炸候选群。 |
-| **主人已抢答自动消抖** | 在来信聚合防抖窗口内若检测到 `sender_role === "self"` 新消息，说明主人已亲自回复，立即取消待生成批次并把主人回复写入上下文窗口。 |
-| **原子状态与 `0o600` 权限** | 游标、去重环与上下文状态统一经临时文件 + `chmod 0o600` + `rename` 原子落盘，默认不保存任何 token/apiKey 明文。 |
-| **隐私脱敏日志** | 运行日志绝不输出 Bearer Token、API Key、`wxid_*` 或原始私聊正文（仅记录消息 `key`、条数、耗时、lint 告警码、投递状态）。 |
+| **严格单向信息流（防误发私聊）** | 监听源在 `wechat-agent` 仅授予 `modes: ["read"]`，投递群 `suggest_sink` 仅授予 `modes: ["send"]`；`wechat-suggest` 配置加载阶段强校验 `source.target !== sinkTarget`（fail-closed）；影子 `AgentSession` 物理卸载 `pi-wechat` 扩展工具（无 `wechat_send`），仅外层 `Runner` 持有指向 `sinkTarget` 的投递句柄。 |
+| **外发 `held` 绝对零重试** | 复用 `pi-wechat/client` `WeChatAgentClient.sendText`：凡返回 `status: "held"` 或连接建立后超时/断连（`uncertainDelivery: true`），**严禁重试**，立即中止该轮剩余条数并推进游标，杜绝候选群重复刷屏。 |
+| **仅对确认未发出的繁忙退避** | 仅对 HTTP `503 busy`、`pre_connect` 瞬态失败或 `status: "rejected"` 且 `reason ∈ {"idle_active", "idle_unavailable", "ui_busy"}` 执行有界退避重试。 |
+| **私密主档案零越界泄露** | 影子会话**不加载** `users/<owner>.md`（隔离财务、账号、基础设施等主人私密档案），仅只读挂载 `scopes/<namespace>/USER.md`（公开聊天语气与接梗审美）与当前联系人专属 `scopes/<namespace>/wechat-private-<target>/MEMORY.md`。 |
+| **L2 记忆库零候选污染** | 影子会话不挂载 `pi-scoped-memory` 的 `message_end` 写入钩子，防止未采纳的 3 条候选被当成真实历史写入 SQLite 记忆账本。 |
+| **主人微信抢答自动消抖并入干** | 防抖窗口内若检测到 `sender_role === "self"`，立即取消待生成批次，并将主人真实回复作为权威 `assistant` 节点写入会话树主干。 |
+| **纯视觉不可读零盲猜熔断** | 纯图片批次若所有图片解密/转码均失败（加载成功数为 `0`），直接跳过生成并记录 `burst_skipped_unreadable_image`，绝不凭空编造看图回复。 |
+| **原子落盘与隐私脱敏日志** | 会话树 JSONL、游标文件与轻量状态文件统一 `0o600`（目录 `0o700`）原子持久化；日志严禁打印 Bearer Token、API Key、`wxid_*` 或原始私聊正文。 |
 
 ---
 
-## 2. 系统架构与数据流
+## 3. v2 统一系统架构
 
 ```mermaid
-flowchart LR
-    WX["WeChat 4.x (SQLCipher DB + WAL)"] -->|只读解密同步| WXA["wechat-agent v2\n127.0.0.1:8765"]
-    WXA -->|"POST /v1/messages/read\n(chat=alice, modes=[read])"| Poll["runner.ts\n单飞轮询 + 防抖聚合"]
-    WXA -.->|"POST /v1/messages/media\n(可选图片多模态)"| Poll
-    Poll <--> State["state.ts\n0o600 原子游标 / 去重环 / 上下文"]
-    Poll --> Gen["generator.ts\n3 方案生成 + Poke Lint + 差异校验"]
-    Gen --> Style["pi-poke-style 核心模块\npoke-style.md / analyze / lint / punctuation"]
-    Gen <-->|"POST /v1/chat/completions"| LLM["本地 LLM 网关\n127.0.0.1:18080/v1"]
-    Gen -->|"1 条摘要 + 3 条纯文本候选"| Send["wechat-client.ts\n严格 held 禁重试投递"]
-    Send -->|"POST /v1/messages/send\n(chat=suggest_sink, modes=[send])"| WXA
-    WXA -->|AXUIElement + CGEvent| Group["微信群「消息候选」"]
+flowchart TB
+    WX["WeChat 4.x (SQLCipher DB + WAL + WXGF/DAT)"] -->|只读解密同步| WXA["wechat-agent v2\n127.0.0.1:8765 (HTTP/1.1 Keep-Alive)"]
+
+    subgraph Daemon["poke-wechat-suggest 独立守护进程"]
+        Client["pi-wechat/client + cursors\n共享 Keep-Alive Agent (maxSockets=2)\n0o600 WeChatCursorStore"]
+        Runner["runner.ts\n串行只读轮询 + 防抖聚合 + 抢答消抖 + FIFO 成组投递锁"]
+        Drafter["session-pool.ts\n影子 AgentSession 池 + DAG 主干/分支管理"]
+
+        subgraph PiSDK["@earendil-works/pi-coding-agent (In-Process Shadow Session)"]
+            RL["DefaultResourceLoader (精准裁剪扩展集)\n✓ pi-poke-style (poke-style.md + poke-friend 人设)\n✓ pi-memewiki (<meme_wiki> Aho-Corasick)\n✓ pi-moegirl (<moegirl_wiki> ACG 图谱)\n✓ pi-web-access (只读检索)\n✓ inline suggest-drafter-ext (只读审美记忆 + === 契约)\n✗ pi-telegram / pi-wechat 外发扩展 / builtin bash-write"]
+            DAG["SessionManager JSONL DAG\n真值主干 (peer=user, self=assistant)\n└── 瞬态拟稿旁路分支 (用完即回切主干)"]
+        end
+    end
+
+    WXA -->|"POST /v1/messages/read & /media"| Client
+    Client <--> Runner
+    Runner -->|"真实 self 回复入干 / peer 突发批次拟稿"| Drafter
+    Drafter <--> RL
+    Drafter <--> DAG
+    PiSDK <-->|"原生 openai-completions (thinking=max, temp=native)"| LLM["模型网关 (复用 models.json)\n127.0.0.1:18080/v1"]
+    Drafter -->|"=== 解析 + Poke Lint + 单次同分支修复"| Runner
+    Runner -->|"1 条摘要 + 3 条零装饰候选 (FIFO 锁)"| Client
+    Client -->|"POST /v1/messages/send (sink=suggest_sink)"| WXA
 ```
 
-### 模块布局
+### 3.1 重构后模块布局（精简 >60% 重复基建）
 
 ```text
 pi-poke-style/
 ├── docs/
-│   └── wechat-reply-suggest-spec.md     # 本规格书
+│   └── wechat-reply-suggest-spec.md     # 本规格书 (v2 单一真源版)
+├── personas/
+│   ├── perlica.md                       # 私聊角色人设
+│   └── poke-friend.md                   # [新增] 第一人称现实熟人冷面代笔基座（同源 <character>）
 ├── src/wechat-suggest/
 │   ├── index.ts                         # 模块导出入口
-│   ├── config.ts                        # 闭集配置校验与凭据文件引用解析
-│   ├── context.ts                       # 会话边界感知上下文引擎（活跃对话 / 早期背景分段、同发言人合并与预算裁剪）
-│   ├── wechat-client.ts                 # 原生 node:http wechat-agent v2 客户端与 held 状态机
-│   ├── state.ts                         # 0o600 原子持久化（游标、256 去重环、近轮上下文与近轮候选）
-│   ├── generator.ts                     # Poke-style 3 方案 Prompt 编排、JSON 解析、Lint/去重与单次自动修复
-│   └── runner.ts                        # 单飞轮询器、突发连发防抖聚合、4 条拆分投递与优雅退出
+│   ├── config.ts                        # 闭集配置校验（兼容 v1 配置，默认复用 agentDir 模型与凭据）
+│   ├── runtime-loader.ts                # 零 node_modules 动态解析 Pi SDK 与 pi-wechat 运行时模块
+│   ├── transport.ts                     # 封装 pi-wechat WeChatAgentClient + HTTP/1.1 Keep-Alive 连接池
+│   ├── session-pool.ts                  # 每监听源嵌入式 Pi AgentSession 与 DAG 真值主干/拟稿分支管理
+│   ├── drafter-ext.ts                   # 内联只读扩展（安全记忆切片注入 + 纯文本 === 三候选契约 + 候选解析/Lint）
+│   ├── state.ts                         # 极简 0o600 状态存储（trunkLeafId、近轮已投递候选环、运行指标；游标委托 WeChatCursorStore）
+│   └── runner.ts                        # 多源错峰串行轮询、突发连发防抖、抢答入干、非盲猜媒体拉取与 4 条拆分投递
 ├── scripts/
 │   └── wechat-suggest.mjs               # CLI 入口（run / status / once / dry-run / reset-cursor）
 └── test/
-    └── wechat-suggest.test.js           # 离线全路径单元测试与本地模拟 HTTP 集成测试
+    └── wechat-suggest.test.js           # 覆盖 DAG 分支回切、零候选污染、扩展沙箱、=== 解析修复与投递状态机测试
 ```
+
+> **直接删除的冗余模块**：
+> - 删除 `src/wechat-suggest/wechat-client.ts`（统一由 `pi-wechat/client` 承接）；
+> - 删除 `src/wechat-suggest/context.ts`（统一由 Pi `SessionManager` 原生多轮消息树承接）；
+> - 删除 `src/wechat-suggest/generator.ts` 中的裸 HTTP `/v1/chat/completions` 客户端与 JSON Schema 拼装器。
 
 ---
 
-## 3. 配置模型与 `wechat-agent` 接入
+## 4. 五大核心统一机制详述
 
-### 3.1 `wechat-agent/config.json` 目标增量配置
+### 4.1 进程内影子 `AgentSession` 与结构级扩展/工具沙箱
 
-在 `/path/to/wechat-agent/config.json` 的 `targets` 中保留已有 `test_group`，新增两个能力严格隔离的目标：
+每个监听源共享同一个只读 `ModelRegistry` 与 `SettingsManager`（指向 `agentDir`，默认 `~/.pi/agent`），按需惰性创建隔离的 `AgentSession`：
 
-```json
-{
-  "targets": {
-    "test_group": {
-      "name": "测试研报群",
-      "kind": "group",
-      "modes": ["send"]
-    },
-    "alice": {
-      "name": "alice",
-      "kind": "private",
-      "modes": ["read"],
-      "read_id": "auto"
-    },
-    "bob": {
-      "name": "Bob",
-      "kind": "private",
-      "modes": ["read"],
-      "read_id": "auto"
-    },
-    "suggest_sink": {
-      "name": "消息候选",
-      "kind": "group",
-      "modes": ["send"]
-    }
-  }
-}
+1. **`DefaultResourceLoader` 精准扩展白名单**：
+   - 使用 `extensionsOverride` 过滤 `agentDir/settings.json` 已安装的扩展包，**仅保留**：
+     - `pi-poke-style`（注入 `<poke_style>`、`poke-style.md`、人设块、本地时间桶、用户消息风格特征分析）；
+     - `pi-memewiki`（`before_agent_start` 自动执行 `<0.5ms` 热词扫描注入 `<meme_wiki>`，并提供 `search_meme_wiki`）；
+     - `pi-moegirl`（自动扫描注入 `<moegirl_wiki>`，并提供 `search_moegirl` / `fetch_acg_live`）；
+     - `pi-web-access`（可选只读 `web_search` / `fetch_content`，受配置开关 `drafter.allowWebSearch` 控制，默认开启）。
+   - **硬性拦截卸载**：`@llblab/pi-telegram`、`pi-wechat`（避免启动第二个微信轮询器或暴露 `wechat_send`）、`pi-scoped-memory`（避免把未采纳候选写入 SQLite 归档）。
+   - 注：`pi-poke-style` 内部的 `WeChatBubbleController` 仅在 `globalThis.__piWeChatBridgeRegistry__` 注册了 `pi-wechat` 活跃 Endpoint 时才会触发投递；影子进程未加载 `pi-wechat` 扩展入口，因此该控制器天然处于静默空转态，零外发副作用。
+2. **工具级物理沙箱**：
+   ```ts
+   await createAgentSession({
+     cwd: agentDir,
+     agentDir,
+     sessionManager,
+     settingsManager,
+     resourceLoader,
+     noTools: "builtin",
+     tools: allowWebSearch
+       ? ["search_meme_wiki", "search_moegirl", "fetch_acg_live", "web_search", "fetch_content"]
+       : ["search_meme_wiki", "search_moegirl", "fetch_acg_live"],
+     excludeTools: [
+       "wechat_send",
+       "wechat_read",
+       "wechat_media",
+       "wechat_status",
+       "remember_fact",
+       "remember_chat_fact",
+       "recall_memory",
+     ],
+   });
+   ```
+   - `noTools: "builtin"` 从根源卸载 `bash`、`read`、`write`、`edit`；
+   - 模型在遇到生僻梗、新番黑话或实时赛事/新闻时，可像私聊一样自主静默调用 1 次 `search_meme_wiki` / `search_moegirl` / `web_search` 查准后再接话，彻底告别外行硬接。
+
+### 4.2 `SessionManager` DAG「真值主干 + 瞬态拟稿分支」协议
+
+候选建议系统与自动回复机器人的本质区别在于：**模型每轮产出 3 条候选，但主人最终只会在微信里发出其中 1 条（或自己手打另一句）**。利用 Pi `SessionManager` 原生 append-only DAG 树（`id` / `parentId`、`branch(entryId)`、`resetLeaf()`、`appendMessage()`），可彻底消除上下文幻觉：
+
+```text
+[真值主干 Canonical Trunk]
+  U1 (alice: "今晚吃啥")
+   └── A1 (我真实发出: "刚下班，想吃火锅")
+        └── U2 (alice: "[引用: 想吃火锅] 那家排队巨猛，要不我去取号")   <-- trunkLeafId 停在此处！
+             ├── [旁路死分支 Draft#1] A_draft_2 ("行啊... === 你这算盘... === 可以...")  [用完即弃，不入主干]
+             └── A2 (我随后在微信真实发出: "行，你先排着我二十分钟到")          <-- 下次轮询检测到 self，从 U2 分支续接主干！
+                  └── U3 (alice: "OK 拿了小桌 A18")
+                       └── [旁路死分支 Draft#2] toolCall(search_meme_wiki) -> A_draft_3
 ```
 
-- `alice.read_id = "auto"`：由 `wechat-agent` 在解密后的 `contact.db` 中执行 fail-closed 精确匹配（`remark || nick_name == "alice"` 且非 `@chatroom`，重名即拒绝）。若希望显式锁定 `wxid`，可在放置 `keystore.json` 后运行：
-  ```bash
-  /path/to/wechat-agent/.venv/bin/python -m wechat_agent /path/to/wechat-agent/config.json --resolve-contact alice
+**精确状态转移算法**：
+
+1. **冷启动主干种子化（Seed Trunk on Cold Start）**：
+   - 当某监听源 `<target>` 尚无会话文件 `<agentDir>/sessions/wechat-suggest/<target>.jsonl` 时，`readLatestMessages({ chat: target, limit: contextWindowMessages })` 拉取最近真实双向记录（默认 `16` 条）。
+   - 相邻同角色且间隔 `< 3min` 的连发消息按原始换行合并后，依次写入主干：
+     - `peer` 消息：使用 `pi-wechat/poller` 同款 `buildWeChatEnvelopePrompt` 包装为 `[wechat|chat=<target>|type=private|sender=<slug>|owner=0] <body>\n\n[time] <YYYY-MM-DD HH:MM TZ>`，以 `role: "user"` 追加；
+     - `self` 消息：以纯净原文作为 `role: "assistant"` 追加；
+   - 记录末尾节点为 `trunkLeafId`。由此，模型看到的历史 `assistant` 回复 **100% 是主人本人在微信里的真实原话**，天然完成原生多轮声纹对齐。
+2. **主人真实回复入干（Canonical Self Commit）**：
+   - 轮询捕获到 `sender_role === "self"` 新消息时：
+     - 若存在待生成的 `pendingBurst`，立即取消防抖定时器并清空该批次（主人已亲自回复）；
+     - 定位回真值主干（`if (trunkLeafId) sessionManager.branch(trunkLeafId); else sessionManager.resetLeaf()`）；
+     - 调用 `trunkLeafId = sessionManager.appendMessage({ role: "assistant", content: [{ type: "text", text: selfText }], ... })` 并执行 `session.refreshContext()`。
+3. **突发来信拟稿与分支回切（Ephemeral Draft & Rewind）**：
+   - 防抖窗口收口触发生成时：
+     1. 先将 `sessionManager` 游标切回 `trunkLeafId`（若 `trunkLeafId === null` 则 `resetLeaf()`），同步 `session.refreshContext()`；
+     2. 组装标准微信信封文本 `burstEnvelope` 与已解密多模态图片数组 `images: ImageContent[]`（`{ type: "image", data: base64, mimeType }`）；
+     3. 调用 `await session.prompt(burstEnvelope, { images, expandPromptTemplates: false })`；
+     4. 从 `sessionManager.getBranch()` 中定位刚刚挂在旧 `trunkLeafId` 之下的新建真实用户节点 `U_burst`（其 `parentId === prevTrunkLeafId`）；
+     5. 提取 `session.getLastAssistantText()` 解析 3 条候选并运行 Poke Lint；若不足 3 条且允许修复，**留在当前拟稿分支**直接追加一次 `await session.prompt(repairInstruction, { expandPromptTemplates: false })` 完成同上下文定向修复；
+     6. **关键回切**：无论生成成功或修复结束，立即将 `trunkLeafId` 更新为 `U_burst.id`（若本轮含图片且模型产出了客观视觉摘要，也可通过 `appendContextEdit` 为无文本纯图 `U_burst` 补齐轻量视觉锚点），随后调用 `sessionManager.branch(U_burst.id)` + `session.refreshContext()`！
+   - **效果**：真实来信 `U_burst` 永久留在主干；而 3 条未选候选、工具调用中间态与修复提示词全部被隔离在旁路死分支上，下一轮 `buildSessionContext()` 沿父指针回溯时**零残留、零污染**。
+4. **会话树体积有界滚动**：
+   - 当单源 JSONL 总条目数 `sessionManager.getEntryCount() > maxSessionEntries`（默认 `400`）时，提取主干最近 `24` 条真实 `user`/`assistant` 消息无缝重建新会话树并原子替换旧文件，确保长期常驻内存与磁盘恒定有界。
+
+### 4.3 第一人称熟人冷面人设（`personas/poke-friend.md`）与隐私安全记忆切片
+
+1. **内置 `poke-friend` 代笔人设（解耦角色设定与中文冷面语感）**：
+   - 新增 `personas/poke-friend.md` 作为 `wechat-suggest` 默认激活人设（可通过 `style.persona` 或 `poke-style.json` 的 `scopes["wechat:private:<target>"].persona` 按联系人覆盖）：
+     - `<identity>`：明确当前是以**现实微信私聊中的「我」本人**第一人称给熟人朋友回消息——零 AI 助手身份、零虚构世界观名词（严禁出现帝江号、终末地、管理员、黎博利等角色设定词）、严禁替「我」凭空揽活或编造不存在的共同经历，完全继承主干历史中「我」已表达的立场与口吻。
+     - `<character>`：与私聊主栈**同源共享**全部中文冷面留白准则——熟人平视的「你」、冷面顺杆接话点到即止、拒绝「第一句复述铺垫 + 第二句抖包袱升华」的 AI 段子手模板、看到搞笑截图/离谱转述绝不带书名号解释笑点、日常琐事接短大白话不硬凹金句、半夜不催睡不当爹味家长、精准感知时间与餐点错位、聊吃喝只说普通名字绝不写美食点评文案。
+2. **只读安全记忆切片（`drafter-ext.ts`）**：
+   - 内联扩展在 `before_agent_start` 中通过 `pi-scoped-memory` 同款 `<scoped_memory>` 结构只读注入两项安全数据：
+     - `<amrRepoDir>/scopes/<namespace>/USER.md`：主人定义的聊天回复审美、接梗尺度与句长偏好（物理跳过 `users/<owner>.md` 私密档案）；
+     - `<amrRepoDir>/scopes/<namespace>/wechat-private-<target>/MEMORY.md`：该联系人的持久关系背景与相处默契（若存在）。
+
+### 4.4 零 JSON 税的纯文本 `===` 三候选协议
+
+彻底废除 JSON 输出格式与 `warm` / `wit` / `direct` 显式标签字段。内联扩展 `drafter-ext.ts` 在 System Prompt 末尾注入轻量 `<wechat_suggest_contract>`：
+
+- **输出形态**：像真人在微信输入框里直接打字一样，连续给出 **3 条不同切入点**的候选回复，条与条之间仅用单独一行 `===` 分隔，绝不输出 JSON、绝不加编号/前缀/引号/Markdown/解释文字：
+  ```text
+  行啊，你几点能到，我想吃点热乎的
+  ===
+  你这算盘我在十公里外都听见了，说吧想蹭啥
+  ===
+  可以，七点左右？你有想吃的店吗
   ```
-  并将返回的 `username` 填入 `targets.alice.read_id`。
+- **隐式三维张力（不输出标签名，仅体现在字里行间）**：
+  1. **顺接生活实感**：顺着对方话头自然接半句实话、默契吐槽或给个台阶；
+  2. **冷面顺杆调侃**：点到即止的冷幽默、反讽或顺杆往上捧半句，不解释笑点；
+  3. **干脆表态推进**：利落给结论、明确立场或把具体安排往前推半步，不连环追问。
+- **解析、净化与同分支单次修复**：
+  - 按 `/^\s*={3,}\s*$/m` 切分（若模型偶发漏写 `===` 但按空行产出了恰好 3 段独立单行短句，支持安全回退切分）；
+  - 逐条经过 `cleanSanitizedOutboundText` → 前缀/外层引号剥离 → `richMarkdownToPlainText` → `normalizeChinesePunctuation` + `stripTrailingChatPeriod`；
+  - 逐条执行 `lintReply`（拦截客服腔 `bot_*`、敬语 `formal_nin`、破折号、直角引号、未经先发的 Emoji、复用对方 Emoji、短消息长回及跨轮句式自复读 `self_repeat`）与候选间二元组重叠度去重（Jaccard `< 0.72` 且无 `findRepeatedPhrases` 撞车）；
+  - 若合格候选不足 3 条，在同一拟稿旁路分支上发送 1 条极简口语修复提示（点明具体违规项，保留已合格候选），重写后立即回切 `trunkLeafId`。
 
-### 3.2 `wechat-suggest.json` 守护进程配置
+### 4.5 `pi-wechat` Keep-Alive 传输复用与多模态防盲猜管线
 
-默认存放于 `$PI_CODING_AGENT_DIR/wechat-suggest.json`（本机部署路径 `~/.pi/agent/wechat-suggest.json`，权限 `0o600`）：
+1. **统一 `WeChatAgentClient` + 受控 Keep-Alive 连接池（根治 `EADDRNOTAVAIL`）**：
+   - `wechat-agent` 服务端原生为 `HTTP/1.1` Keep-Alive（默认 `max_concurrent_requests = 32`、`header_timeout_s = 10.0`）。
+   - `src/wechat-suggest/transport.ts` 直接实例化 `pi-wechat/client` 的 `WeChatAgentClient`，注入基于共享 `http.Agent({ keepAlive: true, maxSockets: 2, maxFreeSockets: 1, keepAliveMsecs: 8_000 })` 的 `HttpTransportFn`：
+     - 将 4 监听源每小时 ~3,600 次短连接三次握手/TIME_WAIT 降为 **1 条复用长连接**，彻底消除 macOS 临时端口耗尽；
+     - `maxSockets: 2` + `maxFreeSockets: 1` 确保最多仅占用 `wechat-agent` 32 个并发连接槽位中的 1–2 个，绝不阻塞主进程 `pi-wechat` 请求；
+     - 守护进程退出（`SIGINT` / `SIGTERM`）时显式调用 `agent.destroy()` 释放套接字。
+2. **统一 `WeChatCursorStore`**：
+   - 直接复用 `pi-wechat/cursors` 的 `WeChatCursorStore`（独立文件路径 `~/.pi/agent/state/wechat-suggest-cursors.json`，`0o600` 原子写 + 256 容量 `recentKeys` 去重环；启动时若旧 `wechat-suggest-state.json` 含游标而新游标文件尚未创建，自动无损迁移一次）。
+3. **多模态图片直通 Pi `ImageContent`**：
+   - 遇到 `kind === "image"` 来信时，经串行读锁调用 `WeChatAgentClient.fetchMedia({ chat, key, variant: "auto" })`（支持 CDN 落盘延迟 `fresh: true` 退避重试、超 `maxImageBytes` 自动降级 `variant: "thumb"`、`wechat-agent` 侧 WXGF/HEVC 自动转码 JPEG/PNG）；
+   - 解密字节直接编码为 Pi SDK 原生 `ImageContent`（`{ type: "image", data: buf.toString("base64"), mimeType: media.mime }`）传入 `session.prompt(burstEnvelope, { images })`，无需自行拼接 OpenAI `image_url` 协议结构。
+
+---
+
+## 5. 配置模型与平滑升级契约
+
+默认路径 `$PI_CODING_AGENT_DIR/wechat-suggest.json`（如 `~/.pi/agent/wechat-suggest.json`，权限 `0o600`），**100% 向后兼容现有配置文件**，同时大幅简化必填项（自动继承 `agentDir` 下的 `settings.json`、`models.json` 与 `poke-style.json`）：
 
 ```json
 {
   "enabled": true,
+  "agentDir": "~/.pi/agent",
   "wechat": {
-    "agentUrl": "http://127.0.0.1:8765",
+    "agentUrl": "127.0.0.1:8765",
     "tokenFile": "~/.pi/agent/wechat-token.json",
     "sources": [
       { "target": "alice", "displayName": "alice" },
@@ -133,19 +252,19 @@ pi-poke-style/
     ],
     "sinkTarget": "suggest_sink",
     "fetchImages": true,
+    "maxImagesPerBurst": 3,
     "maxImageBytes": 4194304,
     "readTimeoutMs": 60000
   },
   "llm": {
-    "modelsJsonPath": "~/.pi/agent/models.json",
     "provider": "gateway",
     "model": "auto/deepseek-v4.1-flash",
-    "timeoutMs": 60000,
-    "temperature": 0.75,
-    "maxTokens": 1600
+    "reasoningEffort": "max",
+    "timeoutMs": 90000
   },
   "style": {
-    "persona": null,
+    "persona": "poke-friend",
+    "allowWebSearch": true,
     "normalizePunctuation": true,
     "stripTrailingPeriod": true,
     "candidateCount": 3,
@@ -156,186 +275,94 @@ pi-poke-style/
     "bootstrap": "latest",
     "pollIntervalMs": 4000,
     "maxBackoffMs": 30000,
-    "debounceMs": 3500,
-    "maxDebounceMs": 12000,
+    "debounceMs": 8000,
+    "maxDebounceMs": 20000,
+    "skipLowSignalAck": true,
     "readLimit": 50,
     "fresh": false,
     "contextWindowMessages": 16,
-    "sessionGapMinutes": 90,
-    "contextMaxChars": 2400,
+    "maxSessionEntries": 400,
     "recentCandidatesLimit": 12
   },
   "delivery": {
     "sendGapMs": 700,
     "maxBusyRetries": 4,
     "busyRetryDelayMs": 2000,
-    "summaryMaxChars": 220,
-    "includeAngleHintInSummary": false
+    "summaryMaxChars": 220
   },
-  "stateFile": "~/.pi/agent/state/wechat-suggest-state.json"
+  "stateFile": "~/.pi/agent/state/wechat-suggest-state.json",
+  "cursorFile": "~/.pi/agent/state/wechat-suggest-cursors.json",
+  "sessionDir": "~/.pi/agent/sessions/wechat-suggest"
 }
 ```
 
-> **凭据零重复设计**：
-> - `wechat.token` 与 `wechat.tokenFile` 二选一；`tokenFile` 自动兼容 `wechat-token.json`（`token` / `base_url`）与 `wechat-agent/config.json`（`server.token` / `server.bind` + `server.port`）。
-> - `llm.baseUrl` + `llm.apiKey` 可直接填写，也可通过 `llm.modelsJsonPath` + `llm.provider` 自动读取 Pi 的 `models.json`（支持 `gateway`、`cpa` 等任意 OpenAI-compatible provider）。
+### 兼容性与优先级规则
+
+1. **旧字段无感兼容**：v1 配置中的 `llm.modelsJsonPath`、`llm.temperature`、`llm.maxTokens`、`llm.visionMaxTokens`、`polling.sessionGapMinutes`、`polling.contextMaxChars`、`delivery.includeAngleHintInSummary` 在解析器中标记为兼容可选字段（不报 `unknown_key` 错误），升级无需手工改配置文件即可直接重启生效。
+2. **人设解析优先级**：
+   - `poke-style.json` 中针对 `wechat:private:<target>` 显式配置的 `scopes["wechat:private:<target>"].persona` 优先级最高（支持通过 `poke-ctl` 实时热切某位好友的代笔人设）；
+   - 其次为 `wechat-suggest.json` 中单源 `sources[i].persona` 或全局 `style.persona`（当 `style.persona` 为 `null` 或未填时，默认映射至内置 `"poke-friend"`，确保中文冷面 `<character>` 永远在线；若用户显式填 `"none"` 则回退至纯 `poke-style.md`）。
+3. **模型与推理挡位优先级**：
+   - 默认使用 `llm.provider` + `llm.model`（未配置时继承 `agentDir/settings.json` 的 `defaultProvider` / `defaultModel`）与 `llm.reasoningEffort`（映射至 Pi `ThinkingLevel`，`"max"` 对应 `"xhigh"` / `"max"` 满血思考挡位）。
 
 ---
 
-## 4. 轮询、防抖与状态机设计
+## 6. 投递协议、CLI 与运维体验（保持零破坏兼容）
 
-```mermaid
-stateDiagram-v2
-    [*] --> bootstrap: stateFile 不存在或 afterSeq == 0
-    [*] --> polling: 已有持久化 cursor
-    bootstrap --> waiting_read: read_failed / keystore 未就绪
-    waiting_read --> bootstrap: 退避重试成功
-    bootstrap --> polling: 快进至 tail + 预热上下文 (零投递)
-    polling --> waiting_read: read_failed / 网络中断
-    waiting_read --> polling: 读通道恢复
-    polling --> debouncing: 收到新 peer 消息
-    debouncing --> debouncing: 窗口内再收 peer 消息 (受 maxDebounceMs 上限约束)
-    debouncing --> polling: 窗口内检测到 self 消息 (主人已亲自回复，取消本轮)
-    debouncing --> generating: 静默满 debounceMs 或触及 maxDebounceMs
-    generating --> delivering: 生成并校验通过 3 条 Poke 候选
-    generating --> polling: 生成失败 (记错、推进游标或等待重试视错误类型而定)
-    delivering --> polling: 4 条全部 sent 或遇到 held/永久失败后安全收口
-```
+### 6.1 「消息候选」群 4 条拆分投递格式
 
-### 4.1 关键细节
+每轮有效来信在全局 FIFO 投递锁保护下，向 `sinkTarget`（`suggest_sink`）成组顺序发送 4 条纯文本消息（条间间隔 `sendGapMs`，多源并发时绝不交错穿插）：
 
-1. **多源并发协调（`MultiSourceSuggestRunner`）**：每个监听源独立维护游标、防抖定时器与会话上下文（`state.json` v2 按源隔离，兼容无损迁移 v1），同时共享**串行只读队列 + 错峰启动偏移**（避免多源同毫秒争抢 `wechat-agent` 的 `read_rwlock`）与 **FIFO 投递锁**（确保不同源的 4 条拆分消息成组落地、永不交错）。
-2. **多消息去重**：
-   - 使用 `after_seq = state.afterSeq` 请求增量页；
-   - 本地维护容量 256 的 FIFO `seenKeys` 集合（键为 `item.key`，即 `svr:<id>` 或 `loc:<shard>:<id>`），二次拦截跨分片或 WAL 回滚边缘的重复消息。
-3. **角色分流**：
-   - `sender_role === "peer"`：追加到 `recentMessages` 与 `pendingBurst`；
-   - `sender_role === "self"`：追加到 `recentMessages`；若当前存在未投递的 `pendingBurst`，立即清空 `pendingBurst`（因为主人已经在微信里亲自回过了），并提交已消费游标；
-   - `sender_role === "system"`：忽略，仅推进游标。
-4. **突发连发聚合（Burst Coalescing）**：
-   - 朋友私聊常在 3–8 秒内连发多条短句（如「在吗」「晚上有空不」「一起吃个饭」）。
-   - 首条 `peer` 消息入队记下 `firstAt`，每次新 `peer` 消息刷新 `lastAt`；当 `now - lastAt >= debounceMs` 或 `now - firstAt >= maxDebounceMs` 时合并触发一轮生成。
-   - **游标提交时机**：在 `pendingBurst` 完成投递（或安全终止）后持久化 `afterSeq` 与 `seenKeys`，防止进程在防抖等待期间被重启导致漏消息。
-5. **非文本与图片多模态识别支持**：
-   - `text` / `quote`：提取 `item.text`；
-   - `image`：
-     - **`wechat-agent` 层定位与解密**：优先解析 WeChat 4.x `packed_info_data` 中的磁盘 `.dat` 文件名 stem（兼容回退 XML `md5` / `cdnthumbmd5`），结合 `hardlink.db`（`image_hardlink_info_v4` 文件名与 `dir2id` 映射 `Img/` 目录）定位 `_h.dat` → `.dat` → `_c.dat` → `_t.dat`；除明文、V1/V2 AES+XOR、V3 XOR 外，原生支持将未点开原图的 **WXGF（HEVC）** 容器经 `ffmpeg` 实时转码为高清 PNG/JPEG。
-     - **守护进程层防竞态拉取**：当 `wechat.fetchImages === true` 时，串行经 `withReadLock` 调用 `POST /v1/messages/media`（单轮最多 `maxImagesPerBurst` 张，默认 `3`）；若新图后台 CDN 尚未落盘返回 `media_not_found` / `media_decrypt_failed`，自动带 `fresh: true` 退避重试（默认最多 `2` 次）；若高清原图超出 `maxImageBytes`，自动降级拉取 `variant: "thumb"`。
-     - **单次调用视觉理解与跨轮视觉记忆**：带图请求自动切换至 `llm.visionModel ?? llm.model` 并扩容输出上限至 `llm.visionMaxTokens`（默认 `>= 3200`），在同一 JSON 响应中同时产出客观 `image_summary`（10–36 字核心画面与关键 OCR 文字）与 3 条自然反应的 Poke 候选（拒绝看图说话式复述画面）；`image_summary` 同时嵌入第 1 条来信摘要（`来信：[图片：...]`）并持久化至 `state.recentMessages`，让后续纯文本追问继续保有完整视觉上下文而无需重发历史 Base64。
-   - `voice` / `video` / `emoji` / `app` / `file` / `other`：支持 WeChat 4.x 64 位复合 `local_type`（`(subtype << 32) | 49`）及表情 `desc` 属性，规范化渲染为紧凑占位（如 `[语音]`、`[表情: 偷笑]`、`[文件: notes.pdf]`），与同批次文本一起进入摘要与生成提示词。
-
----
-
-## 5. Poke-Style 3 候选生成与质量门禁
-
-### 5.1 提示词编排（复用 `pi-poke-style`）
-
-System Prompt 由以下稳定区块组成：
-1. **角色定位**：你正在帮主人拟写回复微信私聊好友的消息候选；你就是主人本人的发消息口吻（默认纯 Poke 风格，非客服、非机器人、非旁白解说）。
-2. **纯净 Poke 风格基座**：直接加载 `loadStyleGuide()`（`poke-style.md`）；若显式配置 `style.persona`，叠加 `formatPersonaBlock(resolvePersona(...))`。
-3. **当前本地时间桶**：由 `formatLocalTimeContext()` 生成（用于常识判断时段，如深夜 vs 白天）。
-4. **3 方案差异化契约**：
-   - 必须返回严格 JSON：`{"candidates": [{"angle": "warm", "text": "..."}, {"angle": "wit", "text": "..."}, {"angle": "direct", "text": "..."}]}`。
-   - 3 条方案全部严格遵守 Poke 风格，同时覆盖 3 个自然可切换的角度：
-     - `warm`（自然稳妥）：像熟人顺着接话，松弛真诚，零客套；
-     - `wit`（冷面轻幽默）：留白、轻调侃或顺杆接梗，点到即止，不硬抖包袱；
-     - `direct`（简短直球）：利落表态或轻轻把话题/安排往前推半步，不连环追问。
-   - 严禁任何编号、引号包裹、Markdown、冒号起手、括号舞台指示或多余解释。
-
-User Prompt 包含：
-1. **对方来信风格分析**：直接调用 `analyzeUserStyle(burstText)` + `formatStyleHints(features)`，强制镜像对方的语言、长度档位、大小写及 Emoji 约束（纯媒体或纯标点来信自动从活跃对话上下文继承语种提示）。
-2. **会话边界感知上下文（`src/wechat-suggest/context.ts`）**：
-   - 按 `sessionGapMinutes`（默认 90 分钟）自动切分为**当前进行中对话（Active Thread，优先保留 75% 字符预算，最多 10 轮）**与**间隔前的早期背景（Earlier Background，最多 4 轮且不超过 72 小时，显式标注间隔时长与“仅作背景、不续旧话题”）**；
-   - 跨天消息自动补全 `MM-DD HH:MM` 日期前缀，120 秒内同发言人连发气泡自动合并为紧凑轮次；
-   - 优先提取 `[我]` 真实发出的近轮回复与近期候选共同注入防重复钩子（`lintReply` `self_repeat`）与口吻镜像。
-3. **本轮最新来信**：标注时间与合并后的最新 `peer` 消息内容（若含解密图片则附带多模态 `image_url` 内容块）。
-
-### 5.2 清洗、Lint 与差异化门禁
-
-对模型返回的每条候选依次执行：
-1. **文本净化**：
-   - 去除 `<think>...</think>` 与内部标签（`cleanSanitizedOutboundText`）；
-   - 剥离误带的编号/标签前缀（如 `1. `、`① `、`方案1：`、`候选1：`）与外层引号；
-   - 剥离误带的 Markdown 标记（`**`、`` ` ``、`# `）；
-   - 若 `normalizePunctuation` 开启，运行 `normalizeChinesePunctuation`；若 `stripTrailingPeriod` 开启，运行 `stripTrailingChatPeriod`。
-2. **Poke 规则审查（`lintReply`）**：
-   - 复用 `src/lint.ts` 检测客服腔（`bot_*`）、敬语「您」（`formal_nin`）、书面破折号（`literary_dash`）、直角引号（`corner_quotes`）、公文词（`written_prose`）、未经对方先发的 Emoji（`emoji_unprompted`）、复用对方 Emoji（`emoji_reused`）、短消息回复过长（`too_long_for_short_user`）及跨轮句式自重复（`self_repeat`）。
-3. **候选间去重与差异检查**：
-   - 归一化后完全重复、或相互触发 `findRepeatedPhrases()` / 高重叠（二元组 Jaccard `>= 0.72`）视为雷同。
-4. **最多 1 次自动定向修复（Auto-Repair）**：
-   - 若有效无瑕候选不足 3 条，将失败原因精确拼装为修复指令追加到对话中请求模型一次性重写；
-   - 修复后仍不足 3 条时，优先采用通过清洗的候选去重补足（宁缺毋滥，绝不输出空消息或错误堆栈）。
-
----
-
-## 6. 「消息候选」群 4 条拆分投递格式
-
-每轮有效来信向 `suggest_sink`（「消息候选」群）严格按顺序发送 4 条纯文本消息，条间间隔 `delivery.sendGapMs`（默认 `700ms`）：
-
-1. **第 1 条 — 来信摘要**（不可复制模板，纯信息头）：
+1. **第 1 条（来信摘要头）**：
    ```text
    alice · 15:42
    来信：晚上要不要一起吃点啥，我快下班了
    ↓ 3 条 Poke 建议
    ```
-   - 聚合多条来信时按行或 ` / ` 紧凑拼接，超长截断至 `summaryMaxChars`（默认 220 字）并加 `…`。
-2. **第 2 条 — 候选 1**（纯文本，零装饰）：
+2. **第 2–4 条（3 条可直接长按复制的纯文本候选）**：
    ```text
    行啊，你几点能到，我想吃点热乎的
    ```
-3. **第 3 条 — 候选 2**（纯文本，零装饰）：
    ```text
    你这算盘我在十公里外都听见了，说吧想蹭啥
    ```
-4. **第 4 条 — 候选 3**（纯文本，零装饰）：
    ```text
    可以，七点左右？你有想吃的店吗
    ```
 
-### 投递异常处理规则
+### 6.2 CLI 子命令（`scripts/wechat-suggest.mjs`）
 
-| 场景 | 处理策略 |
+| 命令 | 行为定义 |
 | --- | --- |
-| 单条返回 `status: "sent"` | 等待 `sendGapMs` 后发送下一条。 |
-| HTTP `503 busy` 或 `rejected` (`idle_active`/`idle_unavailable`/`ui_busy`) | 确认为未发送，按 `busyRetryDelayMs`（线性/退避）最多重试 `maxBusyRetries` 次。 |
-| 任一条返回 `status: "held"` 或 `uncertainDelivery: true` | **禁止重试**；立即停止该轮剩余条数，推进游标避免重放，记录 `warn` 日志。 |
-| 第 1 条遇到永久拒绝（如 `draft_occupied`、`desktop_unavailable`、`target_not_found`） | 不发第 2–4 条；若为 `draft_occupied` / `desktop_unavailable`，保留在内存/退避后仅允许单轮有限重投（不跨越发送边界）。 |
+| `run [--config <path>]` | 启动常驻守护进程（初始化 Keep-Alive 传输池与按源影子 `AgentSession` 池，响应 `SIGINT` / `SIGTERM` 优雅销毁会话与套接字） |
+| `status [--config <path>]` | 检查 `wechat-agent` `/v1/health` & `/v1/status`、展示已加载的 Pi 模型/思考挡位/活跃扩展清单及各源游标与 DAG 主干节点状态 |
+| `once [--config <path>] [--dry-run]` | 单次轮询增量消息并走完整影子 `AgentSession` 拟稿（`--dry-run` 仅在终端输出 4 条结果与分支回切状态，不发微信、不推进外发状态） |
+| `dry-run <text> [--source <alias>] [--config <path>]` | 在内存临时分支上用真实影子 `AgentSession`（含 `poke-friend`、`memewiki`、`moegirl`）现场生成 3 条候选并打印 Lint 报告，结束立即回切分支，零微信与会话污染 |
+| `reset-cursor [--source <alias>] [--config <path>]` | 重置指定源或全部源的 `WeChatCursorStore` 游标与影子会话树，下次启动重新执行 `latest` 冷启动对齐与最近历史主干种子化 |
 
 ---
 
-## 7. CLI 与 macOS `launchd` 部署方案
+## 7. 分步落地与验收矩阵
 
-### 7.1 CLI 命令（`scripts/wechat-suggest.mjs`）
+### 7.1 实施步骤清单
 
-| 命令 | 作用 |
-| --- | --- |
-| `run [--config <path>]` | 前台运行常驻监听守护进程（处理 `SIGINT` / `SIGTERM` 优雅收口） |
-| `status [--config <path>]` | 探活 `wechat-agent` `/v1/health` + `/v1/status`、检查配置/凭据与游标状态 |
-| `once [--config <path>] [--dry-run]` | 执行一次增量拉取与生成（`--dry-run` 仅打印 4 条拟投递文本，不发微信） |
-| `dry-run <text> [--config <path>]` | 用真实本地 LLM 对给定测试来信现场生成 3 条 Poke 候选并展示 Lint 结果，不触碰微信 UI |
-| `reset-cursor [--config <path>]` | 重置本地游标，下次启动重新执行 `latest` 冷启动对齐 |
+1. **运行时动态加载与内置人设**：
+   - 新增 `src/wechat-suggest/runtime-loader.ts`，保持仓库零 `node_modules` 依赖，在运行时按环境变量与本机全局路径动态解析 `@earendil-works/pi-coding-agent` 与 `pi-wechat`（`client` / `cursors` / `poller`）；
+   - 新增 `personas/poke-friend.md`，提炼第一人称现实熟人 `<identity>` 与完整同源中文冷面 `<character>`。
+2. **Keep-Alive 传输层与游标迁移（`transport.ts` + `state.ts`）**：
+   - 基于 `http.Agent({ keepAlive: true, maxSockets: 2, maxFreeSockets: 1, keepAliveMsecs: 8000 })` 封装 `WeChatAgentClient`；
+   - 接入 `WeChatCursorStore` 并实现 v1 `state.json` 游标自动单次无损迁移，彻底移除 `src/wechat-suggest/wechat-client.ts`。
+3. **影子 `AgentSession` 池与内联扩展（`drafter-ext.ts` + `session-pool.ts`）**：
+   - 实现 `DefaultResourceLoader` 扩展白名单裁剪、工具沙箱、只读安全 `<scoped_memory>` 切片注入与 `<wechat_suggest_contract>`（`===` 纯文本三候选契约）；
+   - 实现 `SessionManager` DAG 冷启动种子化、`self` 真实回复入干、`peer` 拟稿后 `trunkLeafId` 回切与 400 条目滚动重建，彻底移除 `src/wechat-suggest/context.ts` 与旧 `generator.ts`。
+4. **Runner 衔接与热重启验收**：
+   - `runner.ts` 对接 `session-pool.ts`，保留防抖聚合、`self` 抢答消抖、低信号收尾跳过、多模态防盲猜熔断与 `held` 零重试 FIFO 成组投递；
+   - 跑通全套离线测试与 `dry-run` 实测后热重载 `launchd` 服务。
 
-### 7.2 本机部署清单
+### 7.2 必过测试与验收矩阵
 
-1. **更新 `wechat-agent` 配置并热重载**：
-   - 在 `/path/to/wechat-agent/config.json` 中注册 `alice`（`modes: ["read"], read_id: "auto"`）与 `suggest_sink`（`modes: ["send"], name: "消息候选"`）；
-   - 通过 `touch ~/Library/Application Support/wechat-agent/reload` 或 `launchctl kickstart -k` 平滑重载 `local.wechat-agent`。
-2. **落盘守护配置**：
-   - `~/.pi/agent/wechat-suggest.json`（`0o600`），引用 `wechat-token.json` 与 `models.json`，零明文凭据复制。
-3. **注册并启动 LaunchAgent**：
-   - `~/Library/LaunchAgents/local.pi-poke-wechat-suggest.plist`（`RunAtLoad: true`, `KeepAlive: true`, `LimitLoadToSessionType: Aqua`）；
-   - 日志输出至 `~/.pi/agent/logs/wechat-suggest.out` 与 `wechat-suggest.err`。
-4. **密钥激活闭环（用户侧一步完成）**：
-   - 将 SQLCipher 密钥文件放置到 `~/Library/Application Support/wechat-agent/keystore.json` 并确保 `chmod 600`；
-   - 可选运行 `--resolve-contact alice` 验证 `contact.db` 唯一命中；
-   - `local.pi-poke-wechat-suggest` 将在 30 秒内自动从等待态切换为实时监听并完成冷启动游标对齐，无需手工重启。
-
----
-
-## 8. 验收与测试矩阵
-
-- **配置与安全**：拒绝 `sourceTarget === sinkTarget`、拒绝无效 URL/缺失凭据、支持 `tokenFile`（`wechat-token.json` & `wechat-agent/config.json`）与 `modelsJsonPath` 自动解析。
-- **`wechat-agent` 客户端状态机**：覆盖 `200 sent`、`503 busy` 退避重试、`rejected(idle_active)` 重试、`status: "held"` 绝对零重试、套接字断连/超时 `uncertainDelivery: true` 零重试、token 脱敏、显式 `Content-Length`。
-- **原子状态存储**：`0o600` 权限验证、`after_seq` 推进、256 容量 `seenKeys` 去重环截断、上下文窗口截断。
-- **Poke 候选生成与门禁**：JSON 与围栏 JSON 解析、编号/引号/Markdown 剥离、中文标点规范化、Lint 违规（客服腔/敬语/未先发 Emoji/候选互雷同）触发定向修复、修复后通过。
-- **端到端模拟闭环**：本地 mock `wechat-agent` + mock OpenAI 网关实跑：冷启动 `latest` 零回放 → `alice` 连发 2 条防抖聚合 → 向 `suggest_sink` 依次发送 1 条摘要 + 3 条纯文本候选 → 窗口内 `self` 抢答自动取消 → `keystore` 未就绪退避恢复 → `held` 中止后续投递且不重发。
+1. **DAG 主干纯洁性测试**：连续模拟 3 轮「`peer` 来信 → 生成 3 条候选（含 1 次自动修复）→ `self` 真实只回 1 句 → 下一轮 `peer` 追问」，断言第 2、3 轮 `sessionManager.buildSessionContext().messages` 中 **100% 只包含真实 `peer`（`user`）与真实 `self`（`assistant`）消息**，零未选候选残留、零修复指令残留。
+2. **扩展与工具沙箱测试**：断言影子 `AgentSession` 已激活 `pi-poke-style`、`pi-memewiki`、`pi-moegirl` 的 `before_agent_start` 钩子，且 `session.getActiveToolNames()` **严禁包含** `bash`、`write`、`edit`、`read`、`wechat_send`、`telegram_*`、`remember_*`。
+3. **隐私边界测试**：在临时 `agentDir` 放置含敏感标记的 `users/owner.md` 与安全审美的 `scopes/default/USER.md`，断言影子会话组装出的 System Prompt 包含 `scopes/default/USER.md` 且**绝对不包含** `users/owner.md` 的任何字符，且 `scoped-memory` SQLite 目录零写入。
+4. **`===` 解析、Poke Lint 与同分支修复测试**：覆盖标准 `===` 切分、空行回退、编号/引号/Markdown 剥离、客服腔与候选雷同触发单次同分支修复，且修复后 `trunkLeafId` 仍精确回切至 `U_burst`。
+5. **Keep-Alive 套接字复用与 `held` 禁重试测试**：本地模拟 `wechat-agent` HTTP/1.1 服务端，断言连续 20 次多源轮询复用同一底层 TCP 连接（连接计数 `<= 2`），且投递返回 `status: "held"` 或连接中断时立即停止后续条数、零重试推进游标。
