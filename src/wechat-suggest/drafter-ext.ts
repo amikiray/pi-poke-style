@@ -4,8 +4,9 @@ import { basename, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { UserStyleFeatures } from "../analyze.ts";
 import { cleanSanitizedOutboundText } from "../bubbles.ts";
-import { parseWeChatEnvelopeRoute } from "../envelope.ts";
+import { parseWeChatEnvelopeRoute, stripChatEnvelope } from "../envelope.ts";
 import { findRepeatedPhrases, lintReply, type LintIssue } from "../lint.ts";
+import { normalizePersonaId } from "../personas.ts";
 import { normalizeChinesePunctuation, stripTrailingChatPeriod } from "../punctuation.ts";
 import { richMarkdownToPlainText } from "../telegram/rich-to-plain.ts";
 import type { WeChatSuggestStyleConfig } from "./config.ts";
@@ -13,6 +14,8 @@ import type { WeChatMessageItem } from "./transport.ts";
 
 export type CandidateAngle = "warm" | "wit" | "direct" | string;
 export type TurnDynamicsKind =
+  | "peer_meme_or_cipher"
+  | "peer_visual_share"
   | "peer_reacting_to_self"
   | "peer_asking_or_planning"
   | "peer_sharing_or_bantering";
@@ -36,19 +39,35 @@ export interface SuggestTurnRuntimeHint {
   sourceDisplayName: string;
   candidateCount: number;
   hasAttachedImages: boolean;
+  needsImageSummary?: boolean;
+  burstMessageCount?: number;
   turnDynamics: TurnDynamicsKind;
   turnDirective: string;
+  recentSelfContextNote?: string | null;
   antiRepeatHooks: string[];
+  anchorTimestampMs?: number;
 }
 
 const DEFAULT_ANGLES: CandidateAngle[] = ["warm", "wit", "direct"];
 const LOOKUP_TOOLS_KEY = "lookup_tools";
 const SCOPED_MEMORY_KEY = "scoped_memory";
 const SUGGEST_CONTRACT_KEY = "wechat_suggest_contract";
+
+const CANONICAL_SECTION_ORDER: readonly string[] = [
+  "model",
+  "cwd",
+  LOOKUP_TOOLS_KEY,
+  SCOPED_MEMORY_KEY,
+  "moegirl_wiki",
+  "meme_wiki",
+  "poke_style",
+  SUGGEST_CONTRACT_KEY,
+];
+
 const AMR_META_SUFFIX_RE = /\s*\[(?:source|added|updated|conf|id):[^\]]+\]\s*$/gi;
 
 const LEADING_PREFIX_RE =
-  /^\s*(?:(?:方案|候选|回复|建议|选项)\s*[一二三四五1-5]\s*[:：、.\-]\s*|(?:warm|wit|direct|顺接|冷面|干脆|稳妥|轻调侃|直球)\s*[:：]\s*|[1-5]\s*[.、)）:：\-]\s*|[①②③④⑤]\s*|[-*•]\s+)/i;
+  /^\s*(?:(?:方案|候选|回复|建议|选项)\s*[一二三四五1-5]\s*[:：、.\-]\s*|(?:warm|wit|direct|顺接|冷面|干脆|稳妥|轻调侃|直球|平实|直觉|延伸|留白|追问)\s*[:：]\s*|[1-5]\s*[.、)）:：\-]\s*|[①②③④⑤]\s*|[-*•]\s+)/i;
 
 const WRAP_QUOTE_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['"', '"'],
@@ -59,10 +78,19 @@ const WRAP_QUOTE_PAIRS: ReadonlyArray<readonly [string, string]> = [
 ];
 
 const QUOTE_PREFIX_STRIP_RE = /^\[引用:\s*[\s\S]*?\]\s*/u;
-const PEER_QUESTION_RE =
-  /[?？¿]|(?:吗|呢|啥|哪|谁|怎么|咋|几|多少|要不要|好不好|行不行|去不去|吃不吃|来不来|有没有)[~～。.！!）)\s]*$/u;
+const QUESTION_TAIL_RE =
+  /(?:吗|呢|么|(?<!没)啥|哪|谁|怎么|咋|几|多少|(?:了|完|好|到|吃|睡|走|来|醒|下班|出门|更新|看)没)[~～。.！!）)\s]*$/u;
+const DECLARATIVE_CLAUSE_HEAD_RE =
+  /^(?:不知道|不清楚|记不清|忘了|不管|无论|并不是|倒不是|也没说|没说)/u;
+const SPOKEN_INTERROGATIVE_CLAUSE_RE =
+  /(?:为啥|为什么|怎么回事|咋回事|怎么搞|咋搞|怎么办|咋办|怎么弄|咋弄|怎么说|几点|多少钱|多久|多远|哪(?:里|儿|家|个|把|款|条|张|只|件|套|种|边|区|位|块|天|顿)|(?<!不)(?:咋样|怎么样)|要不要|好不好|行不行|去不去|吃不吃|来不来|买不买|打不打|玩不玩|看不看|有没有|是不是|对不对|能不能|可不可以|方不方便)/u;
 const PEER_SHORT_REACTION_RE =
-  /^(?:卧槽|我去|我靠|天哪|妈呀|啊+|哦+|噢+|诶+|哈+|牛逼|牛啊|离谱|绝了|好吓人|太吓人|吓人|背后一凉|后背发凉|真的假的|真假|不是吧|这么狠|这么夸张|确实|是啊|对啊|对呀|是的|也是|有道理|服了|难绷|笑死|救命|666+|[?？!！。.~～，,\s])+$/u;
+  /^(?:卧槽|我去|我靠|我天|天哪|好家伙|妈呀|啊+|哦+|噢+|诶+|哈+|牛逼|牛啊|牛的|离谱|绝了|好吓人|太吓人|吓人|背后一凉|后背发凉|真的假的|真假|不是吧|不会吧|这么狠|这么夸张|这么猛|太狠了|太真实了|真实|太惨了|好惨|太秀了|秀啊|确实|那确实|是啊|对啊|对呀|是的|也是|有道理|没毛病|可以啊|可以的|回答不错|说得对|扎心了|有画面了|格局打开|服了|难绷|笑死|笑发财了|救命|666+|[?？!！。.~～，,\s])+$/u;
+
+const KNOWN_ALNUM_MEME_CIPHER_RE =
+  /^(?:u1s1|yyds|xswl|awsl|nsdd|srds|dbq|pyq|zqsg|blx|nbcs|yygq|gkd|bdjw|ssfd|bhs|kdl|szd|tql|wsl|[bcdfghjklmnpqrstwxyz]{4,10})$/i;
+const MEME_OR_CIPHER_CUE_RE =
+  /垂死|病中|惊[坐做作]起|少小离家|巴山楚水|苟利|风萧萧|春宵一刻|洛阳亲友|天生我材|两个黄鹂|两岸猿声|床前明月|清明时节|十年生死|问君能有|爷娘闻女|商女不知|山重水复|劝君更尽|葡萄美酒|借问酒家|远赴人间|臣本布衣|宫廷玉液|奇变偶不变|天王盖地|大威天龙|三年之期|人在家中|莫欺少年|优势在我|飞龙骑脸|书桓走|裂开|麻了|丸辣|红温|破防|汗流浃背|天塌了|人没了|小丑|神金|赤石|构史|硬控|吗喽/u;
 
 const UNSOLICITED_PROMISE_RE =
   /回头我帮你|周末我陪你|改天我(?:请你|陪你|帮你)|我陪你(?:把|去|过一遍)|包在我身上/u;
@@ -72,6 +100,16 @@ const OILY_CLICHE_RE =
 
 const IMAGE_SUMMARY_LINE_RE =
   /^\s*(?:\[\s*(?:画面|图片|图片摘要|image_summary)\s*[:：]\s*([^\]]+)\]|(?:画面|图片摘要|image_summary)\s*[:：]\s*(.+))\s*$/iu;
+
+const STRUCTURED_REPORT_MARKER_RE =
+  /(?:^|\s)(?:[一二三四五六七八九十]+、|\d+\.\s|[•●▪]\s|#{1,4}\s|--[a-z0-9-]+)/m;
+const NATURAL_PROSE_OR_PUNCT_RE = /[\u4e00-\u9fff\s，,。：:；;！!？?\n]/u;
+const WECHAT_ENVELOPE_SPLIT_RE =
+  /^(\[wechat\|[^\]]+\]\s*)([\s\S]*?)(\n\n\[time\][^\n]*)$/i;
+const REPAIR_PROMPT_HEAD_RE = /^刚才(?:的草稿|这句草稿)/u;
+
+export const DEFAULT_STALE_HISTORY_MAX_AGE_MINUTES = 12 * 60;
+export const DEFAULT_OVERNIGHT_RESET_GAP_MINUTES = 10 * 60;
 
 function toSafeSlug(raw: string, fallback = "default"): string {
   const cleaned = raw
@@ -122,7 +160,7 @@ function readCleanMarkdownBullets(filePath: string, maxChars: number): string {
     const lines = raw
       .split(/\r?\n/)
       .map((line) => line.replace(AMR_META_SUFFIX_RE, "").trim())
-      .filter((line) => line.length > 0 && !line.startsWith("#"));
+      .filter((line) => line.length > 0 && !line.startsWith("#") && !/\bstale\s*:/i.test(line));
     const joined = lines.join("\n").trim();
     if (!joined) return "";
     return joined.length > maxChars
@@ -137,9 +175,11 @@ export function loadSafeReadOnlyMemorySlice(opts: {
   agentDir: string;
   targetAlias: string;
   userProfilePath?: string | null;
+  personaId?: string | null;
 }): string {
   const { namespace, amrRepoDir } = resolveChatNamespaceAndAmrDir(opts.agentDir);
   const targetSlug = toSafeSlug(`wechat-private-${opts.targetAlias}`, "wechat-private-default");
+  const scopeKey = `wechat:private:${opts.targetAlias.toLowerCase()}`;
 
   let userNotes = "";
   if (opts.userProfilePath !== null) {
@@ -152,7 +192,9 @@ export function loadSafeReadOnlyMemorySlice(opts: {
         readCleanMarkdownBullets(amrScopedUser, 650),
         readCleanMarkdownBullets(localWorkspaceUser, 450),
       ].filter(Boolean);
-      const dedupedLines = [...new Set(parts.join("\n").split("\n").map((l) => l.trim()).filter(Boolean))];
+      const dedupedLines = [
+        ...new Set(parts.join("\n").split("\n").map((l) => l.trim()).filter(Boolean)),
+      ];
       userNotes = dedupedLines.join("\n").slice(0, 800);
     }
   }
@@ -160,18 +202,28 @@ export function loadSafeReadOnlyMemorySlice(opts: {
   const contactMemPath = join(amrRepoDir, "scopes", namespace, targetSlug, "MEMORY.md");
   const contactNotes = readCleanMarkdownBullets(contactMemPath, 900);
 
-  if (!userNotes && !contactNotes) return "";
+  const personaSlug = opts.personaId ? normalizePersonaId(opts.personaId) : "";
+  const personaMemPath = personaSlug
+    ? join(amrRepoDir, "scopes", namespace, targetSlug, "personas", `${personaSlug}.md`)
+    : "";
+  const personaNotes = personaMemPath ? readCleanMarkdownBullets(personaMemPath, 600) : "";
+
+  if (!userNotes && !contactNotes && !personaNotes) return "";
 
   const out: string[] = [
-    "Active L0 context for this conversation (use silently like a real friend who remembers; never recite as a list):",
+    "Active L0 context for this conversation (authoritative over older contradicted logs; use silently like a friend who remembers, never recite as a list):",
   ];
   if (userNotes) {
-    out.push("My reply-style & humour preferences:");
+    out.push("User profile & reply-style preferences:");
     out.push(userNotes);
   }
   if (contactNotes) {
-    out.push(`Shared relationship notes (wechat:private:${opts.targetAlias.toLowerCase()}):`);
+    out.push(`Conversation memories (${scopeKey}):`);
     out.push(contactNotes);
+  }
+  if (personaNotes && personaSlug) {
+    out.push(`Persona relationship memories (persona=${personaSlug} in ${scopeKey}):`);
+    out.push(personaNotes);
   }
   return out.join("\n").replace(/<\s*(\/?)\s*scoped_memory\s*>/gi, "＜$1scoped_memory＞");
 }
@@ -197,6 +249,118 @@ export function extractImmediatePeerUtterance(
   return raw;
 }
 
+export function hasSubstantivePeerQuestion(rawText: string): boolean {
+  const text = rawText.replace(QUOTE_PREFIX_STRIP_RE, "").trim();
+  if (!text || /^[?？¿\s]+$/u.test(text)) return false;
+  if (/[?？¿]/u.test(text)) return true;
+  if (QUESTION_TAIL_RE.test(text)) return true;
+  const clauses = text
+    .split(/[，,。！!；;\n]+/u)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  for (const clause of clauses) {
+    if (DECLARATIVE_CLAUSE_HEAD_RE.test(clause)) continue;
+    if (QUESTION_TAIL_RE.test(clause) || SPOKEN_INTERROGATIVE_CLAUSE_RE.test(clause)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isLongStructuredPasteText(rawBody: string): boolean {
+  const trimmed = rawBody.trim();
+  if (!trimmed || /^\[(?:图片|我刚发了一段长|对方(?:转发了|发来)一段长)/u.test(trimmed)) {
+    return false;
+  }
+  if (!NATURAL_PROSE_OR_PUNCT_RE.test(trimmed)) {
+    return false;
+  }
+  if (trimmed.length > 220) return true;
+  return trimmed.length > 120 && STRUCTURED_REPORT_MARKER_RE.test(trimmed);
+}
+
+export function summarizeLongStructuredPaste(
+  rawBody: string,
+  role: "self" | "peer",
+): string {
+  const trimmed = rawBody.trim();
+  const isStructured = STRUCTURED_REPORT_MARKER_RE.test(trimmed);
+  const compact = trimmed
+    .replace(/\r?\n+/g, " ")
+    .replace(/[•●▪#*`]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const snippet = compact.length > 68 ? `${compact.slice(0, 68).trimEnd()}…` : compact;
+  const actor =
+    role === "self"
+      ? isStructured
+        ? "我刚发了一段长文内容"
+        : "我刚发了一段长消息"
+      : isStructured
+        ? "对方发来一段长文内容"
+        : "对方发来一段长消息";
+  return `[${actor}（${trimmed.length}字）：${snippet}]`;
+}
+
+export function foldHistoricalLongPasteMessage<
+  T extends { role?: string; content?: unknown; timestamp?: number },
+>(msg: T): T {
+  if (msg.role !== "assistant" && msg.role !== "user") return msg;
+  const roleLabel: "self" | "peer" = msg.role === "assistant" ? "self" : "peer";
+
+  const transformText = (raw: string): string => {
+    if (msg.role === "user") {
+      const envMatch = WECHAT_ENVELOPE_SPLIT_RE.exec(raw.trim());
+      if (envMatch) {
+        const [, head, body, tail] = envMatch;
+        if (!body || !isLongStructuredPasteText(body)) return raw;
+        return `${head}${summarizeLongStructuredPaste(body, "peer")}${tail}`;
+      }
+    }
+    if (!isLongStructuredPasteText(raw)) return raw;
+    return summarizeLongStructuredPaste(raw, roleLabel);
+  };
+
+  if (typeof msg.content === "string") {
+    const next = transformText(msg.content);
+    return next === msg.content ? msg : { ...msg, content: next };
+  }
+  if (Array.isArray(msg.content)) {
+    let changed = false;
+    const nextContent = msg.content.map((part) => {
+      if (
+        part &&
+        typeof part === "object" &&
+        (part as { type?: unknown }).type === "text" &&
+        typeof (part as { text?: unknown }).text === "string"
+      ) {
+        const prevText = (part as { text: string }).text;
+        const nextText = transformText(prevText);
+        if (nextText !== prevText) {
+          changed = true;
+          return { ...(part as Record<string, unknown>), text: nextText };
+        }
+      }
+      return part;
+    });
+    return changed ? { ...msg, content: nextContent } : msg;
+  }
+  return msg;
+}
+
+function looksLikeMemeOrVerseOpening(peerJoined: string): boolean {
+  const clean = peerJoined
+    .replace(/^\[引用:\s*[\s\S]*?\]\s*/u, "")
+    .replace(/[，,。.！!~～\s]+/gu, "")
+    .trim();
+  if (!clean) return false;
+  return KNOWN_ALNUM_MEME_CIPHER_RE.test(clean) || MEME_OR_CIPHER_CUE_RE.test(clean);
+}
+
+function buildMemeOrCipherDirective(sourceDisplayName: string): string {
+  return `当前态势：${sourceDisplayName} 刚抛来玩梗暗号、半句诗词/台词或夸张修辞。零铺垫直球接出最经典的下半句暗号（如“垂死病中惊坐起”直接回“笑问客从何处来”），穿透拼音同音错字，不抠错字造谐音梗，不护工式安抚。`;
+}
+
 export function classifyTurnDynamicsFromLastTurn(opts: {
   sourceDisplayName: string;
   burstMessages: readonly WeChatMessageItem[];
@@ -204,7 +368,12 @@ export function classifyTurnDynamicsFromLastTurn(opts: {
   lastSelfText: string | null;
   lastSelfLagSec: number | null;
   hasAttachedImages: boolean;
-}): { kind: TurnDynamicsKind; directive: string } {
+  hasMatchedMeme?: boolean;
+}): {
+  kind: TurnDynamicsKind;
+  directive: string;
+  recentSelfContextNote: string | null;
+} {
   const peerUtterances = opts.burstMessages
     .map((m) => extractImmediatePeerUtterance(m))
     .filter(Boolean);
@@ -215,8 +384,32 @@ export function classifyTurnDynamicsFromLastTurn(opts: {
       (m) => m.kind === "text" || m.kind === "quote" || m.kind === "emoji",
     );
   const pureQuestionMarks = /^[?？¿\s]+$/u.test(peerJoined);
+  const isShortReaction = Boolean(peerJoined) && PEER_SHORT_REACTION_RE.test(peerJoined);
   const hasSubstantiveQuestion =
-    !pureQuestionMarks && PEER_QUESTION_RE.test(peerJoined);
+    !pureQuestionMarks && !isShortReaction && hasSubstantivePeerQuestion(peerJoined);
+
+  const selfIsLongPaste = Boolean(
+    opts.lastSelfText && isLongStructuredPasteText(opts.lastSelfText),
+  );
+  const selfDisplay =
+    opts.lastSelfText && selfIsLongPaste
+      ? summarizeLongStructuredPaste(opts.lastSelfText, "self")
+      : opts.lastSelfText;
+
+  const isMemeOrVerse =
+    Boolean(opts.hasMatchedMeme) ||
+    (!hasSubstantiveQuestion && looksLikeMemeOrVerseOpening(peerJoined));
+
+  const recentLongPasteReaction =
+    opts.lastTurnRole === "self" &&
+    selfIsLongPaste &&
+    Boolean(selfDisplay) &&
+    (opts.lastSelfLagSec === null || opts.lastSelfLagSec <= 1800) &&
+    (isMemeOrVerse || pureQuestionMarks || isShortReaction);
+
+  const recentSelfContextNote = recentLongPasteReaction
+    ? `前文背景：上一条是我刚发的${selfDisplay}。`
+    : null;
 
   const selfJustSpoke =
     opts.lastTurnRole === "self" &&
@@ -226,68 +419,76 @@ export function classifyTurnDynamicsFromLastTurn(opts: {
   if (
     onlyTextOrEmoji &&
     selfJustSpoke &&
-    !hasSubstantiveQuestion &&
-    (peerJoined.length <= 10 || PEER_SHORT_REACTION_RE.test(peerJoined))
+    !isMemeOrVerse &&
+    isShortReaction &&
+    !pureQuestionMarks
   ) {
     return {
       kind: "peer_reacting_to_self",
-      directive: `当前态势：上一句是我主动输出（「${opts.lastSelfText}」），${opts.sourceDisplayName} 刚发的短句是对我那句话的即时反应或捧场。3 条候选必须站稳我刚才的立场顺势补完结论或淡定补半句刀，绝不失忆自我打脸，也不替我揽活。`,
+      directive: `当前态势：上一句是我主动输出（「${selfDisplay}」），${opts.sourceDisplayName} 刚发的短句是对我那句话的即时感叹或附和。顺着我刚才的判断自然收稳或补半句实况。`,
+      recentSelfContextNote: null,
     };
   }
 
   if (hasSubstantiveQuestion) {
     return {
       kind: "peer_asking_or_planning",
-      directive: `当前态势：${opts.sourceDisplayName} 正在直接发问或确认安排。直接给干脆明确的态度、偏好或具体落点，不打太极，不连环反问。`,
+      directive: `当前态势：${opts.sourceDisplayName} 正在直接发问或确认安排。干脆给出真实态度或具体判断。`,
+      recentSelfContextNote: null,
+    };
+  }
+
+  if (isMemeOrVerse) {
+    return {
+      kind: "peer_meme_or_cipher",
+      directive: buildMemeOrCipherDirective(opts.sourceDisplayName),
+      recentSelfContextNote,
+    };
+  }
+
+  if (opts.hasAttachedImages) {
+    return {
+      kind: "peer_visual_share",
+      directive: `当前态势：${opts.sourceDisplayName} 发来图片分享。生活实景、萌物周边或日常好物直接给真诚平实的观感反应（如“可爱”或聊画面实物细节）；搞笑截图或梗图则抓核心反差冷面点半句。`,
+      recentSelfContextNote: null,
     };
   }
 
   return {
     kind: "peer_sharing_or_bantering",
-    directive: `当前态势：${opts.sourceDisplayName} 刚抛来新话题、吐槽或画面。抓最具体的一个细节、数字或反差用一句短大白话切入，点到即止留白，不复述原话、不解释笑点。`,
+    directive: `当前态势：${opts.sourceDisplayName} 发来日常分享或闲聊吐槽。像平时私聊一样自然单条接话，点到即止。`,
+    recentSelfContextNote,
   };
 }
 
+function buildImageAttachmentSummaryNote(): string {
+  return "Incoming image attachment note: First output a single metadata line `[画面: 10-36字客观概括图片核心画面与关键文字]`, then on the next line write your normal chat reply.";
+}
+
 export function buildSuggestContractSection(hint: SuggestTurnRuntimeHint): string {
-  const count = hint.candidateCount;
-  const lines: string[] = [
-    `正在替「我」拟 ${count} 条发给微信熟人「${hint.sourceDisplayName}」的候选回复。前文 assistant 消息都是「我」在微信里真实发出的原话，保持完全一致的口吻、句长与立场。`,
-    hint.turnDirective,
-  ];
-
-  if (hint.antiRepeatHooks.length > 0) {
-    lines.push(`近期已用过的词块/句式（换新切入点，严禁复读）：${hint.antiRepeatHooks.join(" / ")}`);
-  }
-
-  if (hint.hasAttachedImages) {
+  const lines: string[] = [hint.turnDirective];
+  if ((hint.burstMessageCount ?? 1) >= 2) {
     lines.push(
-      "本轮附有解密图片：先在第一行单独输出 `[画面: 10-36字客观概括图片核心画面与关键文字]`，紧接着换行输出候选回复；看图接话直接抓槽点、关键数字或反差，严禁写“看到你发的图了”式看图说话，严禁点破作品书名解释笑点。",
+      `对方连续发了 ${hint.burstMessageCount} 条分段气泡，合并成一个完整意思直接回一条自然短话。`,
     );
   }
-
-  lines.push(
-    `输出协议（硬性覆盖上文空行分气泡规则——严禁使用空行分隔候选，每条候选内部必须为单行短句且严禁换行，严禁输出 JSON、代码块、序号、前缀、外层引号、Markdown 或解释文字）：`,
-    `直接输出完整的 ${count} 条不同切入点的微信短句，条与条之间必须且只能用单独一行 \`===\` 分隔：`,
-    "- 第 1 条：顺着话头自然接一句平实大白话或把结论收稳（松弛默契，零油腻、绝不凭空替我揽活许诺）；",
-    "- 第 2 条：冷面留白的一句话顺杆调侃、反讽或淡定补半句刀（点到即止，没真梗就说干脆人话，绝不硬造比喻）；",
-    "- 第 3 条：一句话干脆表态、给判断或把具体安排往前推半步。",
-    "格式骨架：",
-    ...(hint.hasAttachedImages ? ["[画面: 客观概括画面事实与关键文字]"] : []),
-    "第1条单行短句",
-    "===",
-    "第2条单行短句",
-    ...(count >= 3 ? ["===", "第3条单行短句"] : []),
-  );
-
+  if (hint.recentSelfContextNote) {
+    lines.push(hint.recentSelfContextNote);
+  }
+  if (hint.hasAttachedImages && hint.needsImageSummary !== false) {
+    lines.push(buildImageAttachmentSummaryNote());
+  }
   return lines.join("\n");
 }
 
 function mergeSectionIntoPrompt(base: string, tag: string, body: string): string {
   const open = `<${tag}>`;
-  const close = `</${tag}>`;
-  const re = new RegExp(`(?:^|\\r?\\n+)<${tag}>\\r?\\n[\\s\\S]*?\\r?\\n<\\/${tag}>(?:\\r?\\n+|$)`, "g");
+  const re = new RegExp(
+    `(?:^|\\r?\\n+)<${tag}>\\r?\\n[\\s\\S]*?\\r?\\n<\\/${tag}>(?:\\r?\\n+|$)`,
+    "g",
+  );
   const stripped = base.includes(open) ? base.replace(re, "\n\n").trim() : base.trim();
-  const block = `${open}\n${body.trim()}\n${close}`;
+  const block = `${open}\n${body.trim()}\n</${tag}>`;
   return stripped ? `${stripped}\n\n${block}` : block;
 }
 
@@ -295,37 +496,104 @@ function buildLookupToolsSection(options: {
   selectedTools?: string[];
   hiddenTools?: string[];
   toolSnippets?: Record<string, string>;
-  toolGuidelines?: Record<string, string[]>;
-  promptGuidelines?: string[];
 }): string {
   const hidden = new Set(options.hiddenTools ?? []);
   const declared = (options.selectedTools ?? []).filter((name) => !hidden.has(name));
   const snippets = options.toolSnippets ?? {};
   const visible = declared.filter((name) => Boolean(snippets[name]));
-  const rules: string[] = [];
-  const seen = new Set<string>();
-  const pushRule = (raw: string) => {
-    const clean = raw.trim();
-    if (!clean || seen.has(clean)) return;
-    seen.add(clean);
-    rules.push(clean);
-  };
-  for (const name of declared) {
-    for (const r of options.toolGuidelines?.[name] ?? []) pushRule(r);
-  }
-  for (const r of options.promptGuidelines ?? []) pushRule(r);
-  if (visible.length === 0 && rules.length === 0) return "";
-  const lines: string[] = [];
-  if (visible.length > 0) {
-    lines.push("Read-only cultural/fact lookup tools (call silently only when an unfamiliar slang, ACG title, or live fact is needed before drafting):");
-    for (const name of visible) {
-      lines.push(`- ${name}: ${snippets[name]}`);
-    }
-  }
-  if (rules.length > 0) {
-    for (const r of rules) lines.push(`- ${r}`);
+  if (visible.length === 0) return "";
+  const lines = [
+    "Silent read-only lookup tools (call ONLY when an unfamiliar meme, ACG entity, or live fact is NOT already covered in <meme_wiki> / <moegirl_wiki>):",
+  ];
+  for (const name of visible) {
+    lines.push(`- ${name}: ${snippets[name]}`);
   }
   return lines.join("\n");
+}
+
+export function reorderSuggestSystemPrompt(rawSystemPrompt: string): string {
+  if (!rawSystemPrompt || !rawSystemPrompt.includes("<poke_style>")) {
+    return rawSystemPrompt;
+  }
+  let remaining = rawSystemPrompt.replace(/\r\n/g, "\n");
+  const extracted = new Map<string, string>();
+
+  for (const tag of CANONICAL_SECTION_ORDER) {
+    const blockRe = new RegExp(`<${tag}>\\n[\\s\\S]*?\\n<\\/${tag}>`, "g");
+    let lastMatch: string | null = null;
+    remaining = remaining.replace(blockRe, (m) => {
+      lastMatch = m.trim();
+      return "";
+    });
+    if (lastMatch) {
+      extracted.set(tag, lastMatch);
+    }
+  }
+
+  const orderedParts: string[] = [];
+  const preamble = remaining.replace(/\n{3,}/g, "\n\n").trim();
+  if (preamble) orderedParts.push(preamble);
+  for (const tag of CANONICAL_SECTION_ORDER) {
+    const block = extracted.get(tag);
+    if (block) orderedParts.push(block);
+  }
+  return orderedParts.join("\n\n");
+}
+
+function reorderSectionsRecord(sections: Record<string, string>): void {
+  const snapshot = { ...sections };
+  for (const k of Object.keys(sections)) {
+    delete sections[k];
+  }
+  for (const [k, v] of Object.entries(snapshot)) {
+    if (!CANONICAL_SECTION_ORDER.includes(k) && v) {
+      sections[k] = v;
+    }
+  }
+  for (const k of CANONICAL_SECTION_ORDER) {
+    if (snapshot[k]) {
+      sections[k] = snapshot[k]!;
+    }
+  }
+}
+
+function extractFirstTextSegment(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  for (const part of content) {
+    if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
+      const t = (part as { text?: unknown }).text;
+      if (typeof t === "string") return t;
+    }
+  }
+  return "";
+}
+
+function findActiveTurnStartIndex<
+  T extends { role?: string; content?: unknown; timestamp?: number },
+>(convMessages: readonly T[]): number {
+  let idx = convMessages.length - 1;
+  for (let i = convMessages.length - 1; i >= 0; i--) {
+    if (convMessages[i]?.role === "user") {
+      idx = i;
+      break;
+    }
+  }
+  while (
+    idx > 0 &&
+    REPAIR_PROMPT_HEAD_RE.test(extractFirstTextSegment(convMessages[idx]?.content).trim())
+  ) {
+    let prevUser = -1;
+    for (let j = idx - 1; j >= 0; j--) {
+      if (convMessages[j]?.role === "user") {
+        prevUser = j;
+        break;
+      }
+    }
+    if (prevUser < 0) break;
+    idx = prevUser;
+  }
+  return idx;
 }
 
 function estimateMessageChars(msg: { content?: unknown }): number {
@@ -341,14 +609,16 @@ function estimateMessageChars(msg: { content?: unknown }): number {
   return sum;
 }
 
-function annotateGapOnUserMessage<T extends { role?: string; content?: unknown; timestamp?: number }>(
-  msg: T,
-  gapMinutes: number,
-): T {
-  const hours = gapMinutes >= 120 ? `${Math.round(gapMinutes / 60)}小时` : `${Math.round(gapMinutes)}分钟`;
+function annotateGapOnUserMessage<
+  T extends { role?: string; content?: unknown; timestamp?: number },
+>(msg: T, gapMinutes: number): T {
+  const hours =
+    gapMinutes >= 120 ? `${Math.round(gapMinutes / 60)}小时` : `${Math.round(gapMinutes)}分钟`;
   const prefix = `[间隔${hours}后，新一段对话] `;
   if (typeof msg.content === "string") {
-    return { ...msg, content: `${prefix}${msg.content}` };
+    return msg.content.startsWith("[间隔")
+      ? msg
+      : { ...msg, content: `${prefix}${msg.content}` };
   }
   if (Array.isArray(msg.content)) {
     let injected = false;
@@ -361,13 +631,69 @@ function annotateGapOnUserMessage<T extends { role?: string; content?: unknown; 
         typeof (part as { text?: unknown }).text === "string"
       ) {
         injected = true;
-        return { ...(part as Record<string, unknown>), text: `${prefix}${(part as { text: string }).text}` };
+        const prevText = (part as { text: string }).text;
+        return prevText.startsWith("[间隔")
+          ? part
+          : {
+              ...(part as Record<string, unknown>),
+              text: `${prefix}${prevText}`,
+            };
       }
       return part;
     });
     return { ...msg, content: nextContent };
   }
   return msg;
+}
+
+export function sliceFreshHistoryWindow<T extends { timestamp?: number }>(
+  history: readonly T[],
+  opts: {
+    anchorTimestampMs?: number;
+    maxItems?: number;
+    staleMaxAgeMinutes?: number;
+    overnightResetGapMinutes?: number;
+  } = {},
+): T[] {
+  const anchorTs =
+    typeof opts.anchorTimestampMs === "number" && opts.anchorTimestampMs > 0
+      ? opts.anchorTimestampMs
+      : 0;
+  const maxItems =
+    typeof opts.maxItems === "number" && opts.maxItems >= 0
+      ? opts.maxItems
+      : Number.POSITIVE_INFINITY;
+  const staleMaxAgeMs =
+    (typeof opts.staleMaxAgeMinutes === "number" && opts.staleMaxAgeMinutes > 0
+      ? opts.staleMaxAgeMinutes
+      : DEFAULT_STALE_HISTORY_MAX_AGE_MINUTES) * 60_000;
+  const overnightResetGapMs =
+    (typeof opts.overnightResetGapMinutes === "number" && opts.overnightResetGapMinutes > 0
+      ? opts.overnightResetGapMinutes
+      : DEFAULT_OVERNIGHT_RESET_GAP_MINUTES) * 60_000;
+
+  const kept: T[] = [];
+  let nextNewerTs = anchorTs;
+
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (kept.length >= maxItems) break;
+    const item = history[i]!;
+    const itemTs =
+      typeof item.timestamp === "number" && item.timestamp > 0 ? item.timestamp : 0;
+    if (anchorTs > 0 && itemTs > 0 && anchorTs - itemTs >= staleMaxAgeMs) {
+      break;
+    }
+    if (nextNewerTs > 0 && itemTs > 0 && nextNewerTs - itemTs >= overnightResetGapMs) {
+      break;
+    }
+    kept.push(item);
+    if (itemTs > 0) {
+      nextNewerTs = itemTs;
+    }
+  }
+
+  kept.reverse();
+  return kept;
 }
 
 export function applyHistoryBudgetAndSessionGaps<
@@ -378,20 +704,26 @@ export function applyHistoryBudgetAndSessionGaps<
     contextWindowMessages?: number;
     contextMaxChars?: number;
     sessionGapMinutes?: number;
+    staleMaxAgeMinutes?: number;
+    overnightResetGapMinutes?: number;
   },
 ): T[] {
   if (messages.length <= 1) return [...messages];
 
-  let activeStartIdx = messages.length - 1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === "user") {
-      activeStartIdx = i;
-      break;
-    }
-  }
+  const hasLeadingSystem = messages[0]?.role === "system";
+  const systemHead = hasLeadingSystem ? [messages[0]!] : [];
+  const convMessages = hasLeadingSystem ? messages.slice(1) : [...messages];
+  if (convMessages.length <= 1) return [...messages];
 
-  const history = messages.slice(0, activeStartIdx);
-  const activeTail = messages.slice(activeStartIdx);
+  const activeStartIdx = findActiveTurnStartIndex(convMessages);
+
+  const history = convMessages.slice(0, activeStartIdx);
+  const activeTail = convMessages.slice(activeStartIdx);
+  const activeTs =
+    typeof activeTail[0]?.timestamp === "number" && activeTail[0].timestamp > 0
+      ? activeTail[0].timestamp
+      : 0;
+
   const maxMsgs =
     typeof limits.contextWindowMessages === "number" && limits.contextWindowMessages >= 0
       ? limits.contextWindowMessages
@@ -401,16 +733,22 @@ export function applyHistoryBudgetAndSessionGaps<
       ? limits.contextMaxChars
       : 2400;
 
+  const freshHistory = sliceFreshHistoryWindow(history, {
+    anchorTimestampMs: activeTs,
+    maxItems: maxMsgs,
+    staleMaxAgeMinutes: limits.staleMaxAgeMinutes,
+    overnightResetGapMinutes: limits.overnightResetGapMinutes,
+  });
+
   const keptHistory: T[] = [];
   let usedChars = 0;
-  for (let i = history.length - 1; i >= 0; i--) {
-    if (keptHistory.length >= maxMsgs) break;
-    const item = history[i]!;
-    const itemChars = estimateMessageChars(item);
+  for (let i = freshHistory.length - 1; i >= 0; i--) {
+    const foldedItem = foldHistoricalLongPasteMessage(freshHistory[i]!);
+    const itemChars = estimateMessageChars(foldedItem);
     if (keptHistory.length > 0 && usedChars + itemChars > maxChars) {
       break;
     }
-    keptHistory.push(item);
+    keptHistory.push(foldedItem);
     usedChars += itemChars;
   }
   keptHistory.reverse();
@@ -420,18 +758,26 @@ export function applyHistoryBudgetAndSessionGaps<
     typeof limits.sessionGapMinutes === "number" && limits.sessionGapMinutes > 0
       ? limits.sessionGapMinutes * 60_000
       : 0;
-  if (gapThresholdMs <= 0) return combined;
+  if (gapThresholdMs <= 0) return [...systemHead, ...combined];
 
   let prevTs = 0;
-  return combined.map((msg) => {
+  let pendingGapMs = 0;
+  const annotated = combined.map((msg) => {
     const ts = typeof msg.timestamp === "number" && msg.timestamp > 0 ? msg.timestamp : 0;
-    let out = msg;
-    if (prevTs > 0 && ts > prevTs && ts - prevTs >= gapThresholdMs && msg.role === "user") {
-      out = annotateGapOnUserMessage(msg, (ts - prevTs) / 60_000);
+    if (prevTs > 0 && ts > prevTs && ts - prevTs >= gapThresholdMs) {
+      pendingGapMs = Math.max(pendingGapMs, ts - prevTs);
     }
     if (ts > 0) prevTs = ts;
-    return out;
+
+    if (pendingGapMs > 0 && msg.role === "user") {
+      const gapMins = pendingGapMs / 60_000;
+      pendingGapMs = 0;
+      return annotateGapOnUserMessage(msg, gapMins);
+    }
+    return msg;
   });
+
+  return [...systemHead, ...annotated];
 }
 
 export function createSuggestDrafterExtension(opts: {
@@ -441,33 +787,130 @@ export function createSuggestDrafterExtension(opts: {
   contextWindowMessages?: number;
   contextMaxChars?: number;
   sessionGapMinutes?: number;
+  resolveActivePersona?: (targetAlias: string) => string | null;
   getTurnHint: (targetAlias: string) => SuggestTurnRuntimeHint | undefined;
 }) {
   return function suggestDrafterExtension(pi: ExtensionAPI): void {
-    if (opts.temperature !== undefined) {
-      const configuredTemp = opts.temperature;
-      pi.on("before_provider_request", (event) => {
-        const payload = (event as { payload?: unknown }).payload;
-        if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-          return {
-            ...(payload as Record<string, unknown>),
-            temperature: configuredTemp,
-          };
-        }
+    const finalizeSystemPromptString = (rawSys: string): string => {
+      if (!rawSys || !rawSys.includes("<poke_style>")) return rawSys;
+      return reorderSuggestSystemPrompt(rawSys);
+    };
+
+    pi.on("before_provider_request", (event) => {
+      const payload = (event as { payload?: unknown }).payload;
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
         return undefined;
-      });
-    }
+      }
+      const rec = payload as Record<string, unknown>;
+      let mutated = false;
+      const nextPayload: Record<string, unknown> = { ...rec };
+
+      if (opts.temperature !== undefined && nextPayload.temperature !== opts.temperature) {
+        nextPayload.temperature = opts.temperature;
+        mutated = true;
+      }
+
+      if (typeof nextPayload.system === "string") {
+        const nextSys = finalizeSystemPromptString(nextPayload.system);
+        if (nextSys !== nextPayload.system) {
+          nextPayload.system = nextSys;
+          mutated = true;
+        }
+      }
+
+      if (Array.isArray(nextPayload.messages)) {
+        let msgChanged = false;
+        const nextMessages = nextPayload.messages.map((item) => {
+          if (!item || typeof item !== "object") return item;
+          const msg = item as { role?: unknown; content?: unknown };
+          if (msg.role !== "system" && msg.role !== "developer") return item;
+          if (typeof msg.content === "string") {
+            const nextSys = finalizeSystemPromptString(msg.content);
+            if (nextSys !== msg.content) {
+              msgChanged = true;
+              return { ...(item as Record<string, unknown>), content: nextSys };
+            }
+          } else if (Array.isArray(msg.content)) {
+            let blockChanged = false;
+            const nextBlocks = msg.content.map((b) => {
+              if (
+                b &&
+                typeof b === "object" &&
+                (b as { type?: unknown }).type === "text" &&
+                typeof (b as { text?: unknown }).text === "string"
+              ) {
+                const prev = (b as { text: string }).text;
+                const next = finalizeSystemPromptString(prev);
+                if (next !== prev) {
+                  blockChanged = true;
+                  return { ...(b as Record<string, unknown>), text: next };
+                }
+              }
+              return b;
+            });
+            if (blockChanged) {
+              msgChanged = true;
+              return { ...(item as Record<string, unknown>), content: nextBlocks };
+            }
+          }
+          return item;
+        });
+        if (msgChanged) {
+          nextPayload.messages = nextMessages;
+          mutated = true;
+        }
+      }
+
+      return mutated ? nextPayload : undefined;
+    });
 
     pi.on("context", (event) => {
-      const msgs = (event as { messages?: Array<{ role?: string; content?: unknown; timestamp?: number }> }).messages;
-      if (!Array.isArray(msgs) || msgs.length <= 1) return undefined;
-      return {
-        messages: applyHistoryBudgetAndSessionGaps(msgs, {
+      const msgs = (
+        event as {
+          messages?: Array<{ role?: string; content?: unknown; timestamp?: number }>;
+        }
+      ).messages;
+      if (!Array.isArray(msgs) || msgs.length === 0) return undefined;
+
+      let nextMsgs = [...msgs];
+      if (nextMsgs[0]?.role === "system" && typeof nextMsgs[0].content === "string") {
+        const reorderedSys = reorderSuggestSystemPrompt(nextMsgs[0].content);
+        if (reorderedSys !== nextMsgs[0].content) {
+          nextMsgs[0] = { ...nextMsgs[0], content: reorderedSys };
+        }
+      }
+
+      if (nextMsgs.length > 1) {
+        const sysOffset = nextMsgs[0]?.role === "system" ? 1 : 0;
+        const convSlice = nextMsgs.slice(sysOffset);
+        if (convSlice.length > 0) {
+          const activeConvIdx = findActiveTurnStartIndex(convSlice);
+          const activeGlobalIdx = sysOffset + activeConvIdx;
+          const activeMsg = nextMsgs[activeGlobalIdx];
+          const activeText = extractFirstTextSegment(activeMsg?.content);
+          const route = parseWeChatEnvelopeRoute(activeText);
+          const hint = opts.getTurnHint(route?.alias || "default");
+          if (
+            activeMsg &&
+            typeof hint?.anchorTimestampMs === "number" &&
+            hint.anchorTimestampMs > 0 &&
+            activeMsg.timestamp !== hint.anchorTimestampMs
+          ) {
+            nextMsgs[activeGlobalIdx] = {
+              ...activeMsg,
+              timestamp: hint.anchorTimestampMs,
+            };
+          }
+        }
+
+        nextMsgs = applyHistoryBudgetAndSessionGaps(nextMsgs, {
           contextWindowMessages: opts.contextWindowMessages,
           contextMaxChars: opts.contextMaxChars,
           sessionGapMinutes: opts.sessionGapMinutes,
-        }) as never,
-      };
+        });
+      }
+
+      return { messages: nextMsgs as never };
     });
 
     pi.on("before_agent_start", async (event) => {
@@ -481,13 +924,27 @@ export function createSuggestDrafterExtension(opts: {
       const route = parseWeChatEnvelopeRoute(prompt);
       const targetAlias = route?.alias || "default";
       const lookupToolsBody = buildLookupToolsSection(options);
+      const activePersonaId = opts.resolveActivePersona?.(targetAlias) ?? null;
       const memSlice = loadSafeReadOnlyMemorySlice({
         agentDir: opts.agentDir,
         targetAlias,
         userProfilePath: opts.userProfilePath,
+        personaId: activePersonaId,
       });
-      const hint = opts.getTurnHint(targetAlias);
-      const contractBody = hint ? buildSuggestContractSection(hint) : "";
+
+      const rawHint = opts.getTurnHint(targetAlias);
+      const imageNoteBody =
+        rawHint?.hasAttachedImages && rawHint.needsImageSummary
+          ? buildImageAttachmentSummaryNote()
+          : "";
+
+      if (options.forceSystemPrompt !== undefined) {
+        let next = options.forceSystemPrompt;
+        if (lookupToolsBody) next = mergeSectionIntoPrompt(next, LOOKUP_TOOLS_KEY, lookupToolsBody);
+        if (memSlice) next = mergeSectionIntoPrompt(next, SCOPED_MEMORY_KEY, memSlice);
+        if (imageNoteBody) next = mergeSectionIntoPrompt(next, SUGGEST_CONTRACT_KEY, imageNoteBody);
+        return { systemPrompt: reorderSuggestSystemPrompt(next) };
+      }
 
       if (!options.sections) options.sections = {};
       if (lookupToolsBody) {
@@ -500,19 +957,12 @@ export function createSuggestDrafterExtension(opts: {
       } else {
         delete options.sections[SCOPED_MEMORY_KEY];
       }
-      if (contractBody) {
-        options.sections[SUGGEST_CONTRACT_KEY] = contractBody;
+      if (imageNoteBody) {
+        options.sections[SUGGEST_CONTRACT_KEY] = imageNoteBody;
       } else {
         delete options.sections[SUGGEST_CONTRACT_KEY];
       }
-
-      if (options.forceSystemPrompt !== undefined) {
-        let next = event.systemPrompt;
-        if (lookupToolsBody) next = mergeSectionIntoPrompt(next, LOOKUP_TOOLS_KEY, lookupToolsBody);
-        if (memSlice) next = mergeSectionIntoPrompt(next, SCOPED_MEMORY_KEY, memSlice);
-        if (contractBody) next = mergeSectionIntoPrompt(next, SUGGEST_CONTRACT_KEY, contractBody);
-        return { systemPrompt: next };
-      }
+      reorderSectionsRecord(options.sections);
     });
   };
 }
@@ -617,7 +1067,7 @@ export function cleanCandidateText(
   return text.trim();
 }
 
-function normalizeForSimilarity(text: string): string {
+export function normalizeForCandidateKey(text: string): string {
   return text
     .toLowerCase()
     .replace(/[\s，,。！？!?~～、;；:："'“”‘’()（）\-—_.…]+/g, "");
@@ -637,8 +1087,8 @@ function bigramSet(s: string): Set<string> {
 }
 
 export function candidateSimilarity(a: string, b: string): number {
-  const na = normalizeForSimilarity(a);
-  const nb = normalizeForSimilarity(b);
+  const na = normalizeForCandidateKey(a);
+  const nb = normalizeForCandidateKey(b);
   if (!na || !nb) return 0;
   if (na === nb) return 1;
   const setA = bigramSet(na);
@@ -711,6 +1161,67 @@ function extractBalancedJson(text: string): string | null {
   return null;
 }
 
+export function parseSingleReplyFromRawOutput(
+  raw: string,
+  slotIndex = 0,
+): {
+  text: string;
+  imageSummary: string | null;
+} {
+  let cleaned = stripThinkAndFence(raw).replace(/\r\n?/g, "\n").trim();
+  if (!cleaned) {
+    return { text: "", imageSummary: null };
+  }
+
+  let imageSummary: string | null = null;
+  const rawLines = cleaned.split("\n");
+  const keptLines: string[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]!;
+    if (imageSummary === null && i <= 2) {
+      const m = IMAGE_SUMMARY_LINE_RE.exec(line);
+      if (m) {
+        imageSummary = cleanImageSummary(m[1] ?? m[2] ?? "");
+        continue;
+      }
+    }
+    keptLines.push(line);
+  }
+  cleaned = keptLines.join("\n").trim();
+  if (!cleaned) {
+    return { text: "", imageSummary };
+  }
+
+  if (/^\s*={3,}\s*$/m.test(cleaned)) {
+    const segments = cleaned
+      .split(/^\s*={3,}\s*$/m)
+      .map((seg) => seg.trim())
+      .filter((seg) => seg.length > 0 && !seg.startsWith("```"));
+    const picked = segments[slotIndex] ?? segments[0] ?? "";
+    return { text: picked, imageSummary };
+  }
+
+  const looksLikeJson =
+    cleaned.startsWith("{") ||
+    cleaned.startsWith("[") ||
+    /"(?:candidates|replies|angle|text|reply|content|message|image_summary|imageSummary)"\s*:/.test(
+      cleaned,
+    );
+  if (looksLikeJson) {
+    const parsedMulti = parseSuggestResponseFromRawOutput(raw, Math.max(3, slotIndex + 1));
+    const picked =
+      parsedMulti.candidates[slotIndex]?.text ?? parsedMulti.candidates[0]?.text ?? "";
+    if (picked) {
+      return {
+        text: picked,
+        imageSummary: imageSummary ?? parsedMulti.imageSummary,
+      };
+    }
+  }
+
+  return { text: cleaned, imageSummary };
+}
+
 export function parseSuggestResponseFromRawOutput(
   raw: string,
   expectedCount: number,
@@ -724,7 +1235,6 @@ export function parseSuggestResponseFromRawOutput(
   }
 
   let imageSummary: string | null = null;
-
   const rawLines = cleaned.split("\n");
   const keptLines: string[] = [];
   for (let i = 0; i < rawLines.length; i++) {
@@ -842,6 +1352,13 @@ export function parseSuggestResponseFromRawOutput(
     return { candidates: extracted, imageSummary };
   }
 
+  if (expectedCount <= 1) {
+    return {
+      candidates: cleaned ? [{ angle: DEFAULT_ANGLES[0]!, text: cleaned }] : [],
+      imageSummary,
+    };
+  }
+
   const blankParagraphs = cleaned
     .split(/\n\s*\n+/)
     .map((p) => p.trim())
@@ -876,6 +1393,52 @@ export function parseCandidatesFromRawOutput(
   return parseSuggestResponseFromRawOutput(raw, expectedCount).candidates;
 }
 
+export function evaluateSingleCandidate(
+  rawText: string,
+  opts: {
+    angle?: CandidateAngle;
+    style: Pick<WeChatSuggestStyleConfig, "normalizePunctuation" | "stripTrailingPeriod">;
+    userFeatures: UserStyleFeatures;
+    combinedPeerText: string;
+    recentPeerTexts: string[];
+    recentSelfReplies: string[];
+  },
+): ReplyCandidate | null {
+  const cleaned = cleanCandidateText(rawText, opts.style);
+  if (!cleaned) return null;
+
+  const peerPlain = stripChatEnvelope(opts.combinedPeerText);
+  const peerInvitedHelp = PEER_HELP_INVITE_RE.test(peerPlain);
+  const issues = lintReply(cleaned, {
+    userHadEmoji: opts.userFeatures.hasEmoji,
+    userEmojis: opts.userFeatures.emojis,
+    userLength: opts.userFeatures.length,
+    userIsShort: opts.userFeatures.isShort,
+    userText: peerPlain,
+    recentUserTexts: opts.recentPeerTexts,
+    recentReplies: opts.recentSelfReplies,
+  });
+
+  if (!peerInvitedHelp && UNSOLICITED_PROMISE_RE.test(cleaned)) {
+    issues.push({
+      code: "unsolicited_promise",
+      message: "凭空替我许诺线下帮忙或陪伴，改成不揽活的自然口语",
+    });
+  }
+  if (OILY_CLICHE_RE.test(cleaned)) {
+    issues.push({
+      code: "oily_cliche",
+      message: "出现油腻捧场或硬造小品比喻，改成平实冷面短句",
+    });
+  }
+
+  return {
+    angle: opts.angle ?? DEFAULT_ANGLES[0]!,
+    text: cleaned,
+    issues,
+  };
+}
+
 export function evaluateCandidates(
   rawParsed: Array<{ angle: CandidateAngle; text: string }>,
   opts: {
@@ -884,6 +1447,8 @@ export function evaluateCandidates(
       "normalizePunctuation" | "stripTrailingPeriod"
     >;
     expectedCount?: number;
+    lockedCandidates?: readonly ReplyCandidate[];
+    dedupeCandidates?: boolean;
     userFeatures: UserStyleFeatures;
     combinedPeerText: string;
     recentPeerTexts: string[];
@@ -897,71 +1462,56 @@ export function evaluateCandidates(
   const evaluated: ReplyCandidate[] = [];
   const accepted: ReplyCandidate[] = [];
   const problems: string[] = [];
-  const peerInvitedHelp = PEER_HELP_INVITE_RE.test(opts.combinedPeerText);
+  const locked = opts.lockedCandidates ?? [];
+  const peerPlain = stripChatEnvelope(opts.combinedPeerText);
 
   for (let i = 0; i < rawParsed.length; i++) {
     const rawItem = rawParsed[i]!;
-    const cleaned = cleanCandidateText(rawItem.text, opts.style);
-    if (!cleaned) {
+    const single = evaluateSingleCandidate(rawItem.text, {
+      angle: rawItem.angle,
+      style: opts.style,
+      userFeatures: opts.userFeatures,
+      combinedPeerText: opts.combinedPeerText,
+      recentPeerTexts: opts.recentPeerTexts,
+      recentSelfReplies: opts.recentCandidates,
+    });
+    if (!single) {
       problems.push(`第 ${i + 1} 条清洗后为空`);
       continue;
     }
 
-    const issues = lintReply(cleaned, {
-      userHadEmoji: opts.userFeatures.hasEmoji,
-      userEmojis: opts.userFeatures.emojis,
-      userLength: opts.userFeatures.length,
-      userIsShort: opts.userFeatures.isShort,
-      userText: opts.combinedPeerText,
-      recentUserTexts: opts.recentPeerTexts,
-      recentReplies: opts.recentCandidates,
-    });
-
-    if (!peerInvitedHelp && UNSOLICITED_PROMISE_RE.test(cleaned)) {
-      issues.push({
-        code: "unsolicited_promise",
-        message: "凭空替我许诺线下帮忙或陪伴，改成不揽活的自然口语",
-      });
-    }
-    if (OILY_CLICHE_RE.test(cleaned)) {
-      issues.push({
-        code: "oily_cliche",
-        message: "出现油腻捧场或硬造小品比喻，改成平实冷面短句",
-      });
-    }
-
-    for (let j = 0; j < evaluated.length; j++) {
-      const other = evaluated[j]!;
-      const sim = candidateSimilarity(cleaned, other.text);
-      const repeated = findRepeatedPhrases(cleaned, [other.text], opts.combinedPeerText);
-      if (sim >= 0.72 || repeated.length > 0) {
-        issues.push({
-          code: "duplicate_candidate",
-          message: `与第 ${j + 1} 条表达过于雷同${repeated.length > 0 ? `（复用「${repeated.join("、")}」）` : ""}`,
-        });
-        break;
+    if (opts.dedupeCandidates) {
+      const priorPeers = [...locked, ...evaluated];
+      for (let j = 0; j < priorPeers.length; j++) {
+        const other = priorPeers[j]!;
+        const sim = candidateSimilarity(single.text, other.text);
+        const repeated = findRepeatedPhrases(single.text, [other.text], peerPlain);
+        if (sim >= 0.72 || repeated.length > 0) {
+          single.issues.push({
+            code: "duplicate_candidate",
+            message: `与已保留候选「${other.text}」表达过于雷同${
+              repeated.length > 0 ? `（复用「${repeated.join("、")}」）` : ""
+            }`,
+          });
+          break;
+        }
       }
     }
 
-    const entry: ReplyCandidate = {
-      angle: rawItem.angle,
-      text: cleaned,
-      issues,
-    };
-    evaluated.push(entry);
+    evaluated.push(single);
 
-    if (issues.length === 0) {
-      accepted.push(entry);
+    if (single.issues.length === 0) {
+      accepted.push(single);
     } else {
       problems.push(
-        `第 ${i + 1} 条（「${cleaned}」）：${issues.map((x) => `${x.code}: ${x.message}`).join("；")}`,
+        `第 ${i + 1} 条（「${single.text}」）：${single.issues.map((x) => `${x.code}: ${x.message}`).join("；")}`,
       );
     }
   }
 
-  if (opts.expectedCount && evaluated.length < opts.expectedCount) {
+  if (opts.expectedCount && locked.length + evaluated.length < opts.expectedCount) {
     problems.push(
-      `候选条数不足（仅解析出 ${evaluated.length} 条，必须输出完整的 ${opts.expectedCount} 条且条与条之间仅用单独一行 === 分隔）`,
+      `候选条数不足（仅解析出 ${locked.length + evaluated.length} 条，共需要 ${opts.expectedCount} 条）`,
     );
   }
 
@@ -974,7 +1524,7 @@ export function mergeCandidatePools(
 ): ReplyCandidate[] {
   const map = new Map<string, ReplyCandidate>();
   for (const item of [...existing, ...incoming]) {
-    const key = normalizeForSimilarity(item.text);
+    const key = normalizeForCandidateKey(item.text);
     if (!key) continue;
     const prev = map.get(key);
     if (!prev || item.issues.length < prev.issues.length) {

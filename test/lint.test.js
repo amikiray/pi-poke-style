@@ -164,6 +164,102 @@ describe("lintReply", () => {
     assert.ok(!quotedUserFollowup.some((i) => i.code === "self_repeat"));
   });
 
+  it("flags unsolicited meal nagging and bedside caretaking on meme hyperbole while allowing genuine food replies", () => {
+    const bedside = lintReply("醒了就好，别急着起身", {
+      userText: "垂死病中惊做起",
+    });
+    assert.ok(bedside.some((i) => i.code === "nagging_caretaker"));
+
+    const mealNag = lintReply("都一点多了，午饭没解决就先去吃", {
+      userText: "垂死病中惊做起",
+    });
+    assert.ok(mealNag.some((i) => i.code === "nagging_caretaker"));
+
+    const duet = lintReply("笑问客从何处来", {
+      userText: "垂死病中惊做起",
+    });
+    assert.equal(duet.length, 0);
+
+    const askedFood = lintReply("还没吃就先去吃点热的垫垫", {
+      userText: "饿死我了午饭还没吃",
+    });
+    assert.ok(!askedFood.some((i) => i.code === "nagging_caretaker"));
+
+    const nonFoodMian = lintReply("都一点多了，午饭没解决就先去吃", {
+      userText: "帮我看下这个页面后面怎么改",
+    });
+    assert.ok(nonFoodMian.some((i) => i.code === "nagging_caretaker"));
+
+    const nonFoodCai = lintReply("先去吃口饭别饿着", {
+      userText: "对面这波操作太菜了",
+    });
+    assert.ok(nonFoodCai.some((i) => i.code === "nagging_caretaker"));
+
+    const zuoqiPun = lintReply("病中都不忘做起活，这病难好", {
+      userText: "垂死病中惊做起",
+    });
+    assert.ok(zuoqiPun.some((i) => i.code === "forced_typo_pun"));
+
+    const buyaoPun = lintReply("这副补药太苦我可喝不下", {
+      userText: "补药再改需求了",
+    });
+    assert.ok(buyaoPun.some((i) => i.code === "forced_typo_pun"));
+  });
+
+  it("flags stale copywriting clichés and forced weather/scenery personification while allowing plain factual speech", () => {
+    assert.ok(
+      lintReply("雪很大，你忍一下", { userText: "南边也很大" }).some(
+        (i) => i.code === "stale_meme_cliche",
+      ),
+    );
+    assert.ok(
+      lintReply("小城：那我走？", { userText: "南边也很大" }).some(
+        (i) => i.code === "stale_meme_cliche",
+      ),
+    );
+    assert.ok(
+      lintReply("贵不是它的缺点，是我的缺点", { userText: "可惜可爱的东西都很贵" }).some(
+        (i) => i.code === "stale_meme_cliche",
+      ),
+    );
+
+    assert.ok(
+      !lintReply("你忍一下，马上就调通了", { userText: "要我忍一下是吧" }).some(
+        (i) => i.code === "stale_meme_cliche",
+      ),
+    );
+
+    for (const cringe of [
+      "雪估计堵在路上了吧",
+      "雨先把雪的位置给占了",
+      "看来雪跟城区比较熟",
+      "朋友圈的雪下得最敬业",
+      "雪下得这么认真，树是一点没打算配合",
+      "园子里只有雪自己在忙",
+    ]) {
+      assert.ok(
+        lintReply(cringe, { userText: "为啥还没下雪" }).some(
+          (i) => i.code === "forced_personification",
+        ),
+        `expected forced_personification on ${cringe}`,
+      );
+    }
+
+    for (const natural of [
+      "楼层不够高吧",
+      "我到楼下发现下的是雨",
+      "北边的雪下得大",
+      "这边已经停了",
+      "那默认不是正版",
+    ]) {
+      assert.equal(
+        lintReply(natural, { userText: "为啥还没下雪" }).length,
+        0,
+        `unexpected lint issue on ${natural}`,
+      );
+    }
+  });
+
   it("formatLintFeedback lists codes", () => {
     const text = formatLintFeedback([{ code: "bot_let_me_know", message: "客服收尾" }]);
     assert.match(text, /bot_let_me_know/);

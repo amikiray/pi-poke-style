@@ -11,6 +11,11 @@ export interface StoredContextMessage {
   text: string;
 }
 
+export interface StoredCandidateEntry {
+  text: string;
+  ts: number;
+}
+
 export interface WeChatSuggestState {
   version: 1;
   sourceTarget: string;
@@ -20,6 +25,7 @@ export interface WeChatSuggestState {
   trunkLeafId: string | null;
   recentMessages: StoredContextMessage[];
   recentCandidates: string[];
+  recentCandidateEntries?: StoredCandidateEntry[];
   lastDeliveredAt: number | null;
   lastError: string | null;
 }
@@ -28,6 +34,8 @@ export interface MultiSourceSuggestState {
   version: 2;
   sources: Record<string, WeChatSuggestState>;
 }
+
+export const DEFAULT_RECENT_CANDIDATE_MAX_AGE_SEC = 2 * 3600;
 
 const MAX_SEEN_KEYS = 256;
 const SAFE_TARGET_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -42,6 +50,7 @@ export function createEmptyState(sourceTarget: string): WeChatSuggestState {
     trunkLeafId: null,
     recentMessages: [],
     recentCandidates: [],
+    recentCandidateEntries: [],
     lastDeliveredAt: null,
     lastError: null,
   };
@@ -64,6 +73,36 @@ function sanitizeContextMessages(raw: unknown, maxItems: number): StoredContextM
   return maxItems > 0 ? out.slice(-maxItems) : [];
 }
 
+function sanitizeCandidateEntries(
+  rawEntries: unknown,
+  rawStrings: unknown,
+  fallbackTsSec: number,
+  maxItems: number,
+): StoredCandidateEntry[] {
+  if (Array.isArray(rawEntries) && rawEntries.length > 0) {
+    const parsed: StoredCandidateEntry[] = [];
+    for (const item of rawEntries) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const text = typeof obj.text === "string" ? obj.text.trim() : "";
+      if (!text) continue;
+      const ts =
+        typeof obj.ts === "number" && Number.isFinite(obj.ts) && obj.ts > 0
+          ? Math.floor(obj.ts)
+          : 0;
+      parsed.push({ text, ts });
+    }
+    if (parsed.length > 0) {
+      return maxItems > 0 ? parsed.slice(-maxItems) : parsed;
+    }
+  }
+  if (!Array.isArray(rawStrings)) return [];
+  const migrated = rawStrings
+    .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+    .map((c) => ({ text: c.trim(), ts: fallbackTsSec > 0 ? Math.floor(fallbackTsSec) : 0 }));
+  return maxItems > 0 ? migrated.slice(-maxItems) : migrated;
+}
+
 function parseSingleSourceRecord(
   raw: Record<string, unknown>,
   sourceTarget: string,
@@ -74,11 +113,25 @@ function parseSingleSourceRecord(
         .filter((k): k is string => typeof k === "string" && k.length > 0)
         .slice(-MAX_SEEN_KEYS)
     : [];
-  const recentCandidates = Array.isArray(raw.recentCandidates)
-    ? raw.recentCandidates
-        .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
-        .slice(-(limits.recentCandidatesLimit ?? 12))
-    : [];
+  const recentMessages = sanitizeContextMessages(
+    raw.recentMessages,
+    limits.contextWindowMessages ?? 16,
+  );
+  const lastDeliveredAt =
+    typeof raw.lastDeliveredAt === "number" && Number.isFinite(raw.lastDeliveredAt)
+      ? raw.lastDeliveredAt
+      : null;
+  const fallbackTsSec =
+    lastDeliveredAt && lastDeliveredAt > 0
+      ? Math.floor(lastDeliveredAt / 1000)
+      : recentMessages[recentMessages.length - 1]?.ts ?? 0;
+  const recentCandidateEntries = sanitizeCandidateEntries(
+    raw.recentCandidateEntries,
+    raw.recentCandidates,
+    fallbackTsSec,
+    limits.recentCandidatesLimit ?? 12,
+  );
+  const recentCandidates = recentCandidateEntries.map((e) => e.text);
   const trunkLeafId =
     typeof raw.trunkLeafId === "string" && raw.trunkLeafId.trim()
       ? raw.trunkLeafId.trim()
@@ -93,15 +146,10 @@ function parseSingleSourceRecord(
         : 0,
     seenKeys,
     trunkLeafId,
-    recentMessages: sanitizeContextMessages(
-      raw.recentMessages,
-      limits.contextWindowMessages ?? 16,
-    ),
+    recentMessages,
     recentCandidates,
-    lastDeliveredAt:
-      typeof raw.lastDeliveredAt === "number" && Number.isFinite(raw.lastDeliveredAt)
-        ? raw.lastDeliveredAt
-        : null,
+    recentCandidateEntries,
+    lastDeliveredAt,
     lastError: typeof raw.lastError === "string" ? raw.lastError : null,
   };
 }
@@ -309,17 +357,90 @@ export function appendRecentCandidates(
   state: WeChatSuggestState,
   candidates: readonly string[],
   maxItems: number,
+  tsSec = 0,
 ): void {
   if (maxItems <= 0) {
     state.recentCandidates = [];
+    state.recentCandidateEntries = [];
     return;
+  }
+  const stamp = Number.isFinite(tsSec) && tsSec > 0 ? Math.floor(tsSec) : 0;
+  if (
+    !Array.isArray(state.recentCandidateEntries) ||
+    state.recentCandidateEntries.length !== state.recentCandidates.length
+  ) {
+    state.recentCandidateEntries = state.recentCandidates
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .map((text) => ({ text, ts: 0 }));
+    state.recentCandidates = state.recentCandidateEntries.map((e) => e.text);
   }
   for (const text of candidates) {
     const clean = text.trim();
     if (!clean) continue;
     state.recentCandidates.push(clean);
+    state.recentCandidateEntries.push({ text: clean, ts: stamp });
   }
   if (state.recentCandidates.length > maxItems) {
     state.recentCandidates.splice(0, state.recentCandidates.length - maxItems);
   }
+  if (state.recentCandidateEntries.length > maxItems) {
+    state.recentCandidateEntries.splice(
+      0,
+      state.recentCandidateEntries.length - maxItems,
+    );
+  }
+}
+
+export function selectFreshRecentCandidates(opts: {
+  recentCandidates?: readonly string[];
+  recentCandidateEntries?: readonly StoredCandidateEntry[];
+  anchorTsSec?: number;
+  maxAgeSec?: number;
+  sessionFloorTsSec?: number;
+  dropUntimestamped?: boolean;
+}): string[] {
+  const anchorTsSec =
+    typeof opts.anchorTsSec === "number" && Number.isFinite(opts.anchorTsSec) && opts.anchorTsSec > 0
+      ? Math.floor(opts.anchorTsSec)
+      : 0;
+  const maxAgeSec =
+    typeof opts.maxAgeSec === "number" && Number.isFinite(opts.maxAgeSec) && opts.maxAgeSec > 0
+      ? Math.floor(opts.maxAgeSec)
+      : DEFAULT_RECENT_CANDIDATE_MAX_AGE_SEC;
+  const floorTsSec =
+    typeof opts.sessionFloorTsSec === "number" &&
+    Number.isFinite(opts.sessionFloorTsSec) &&
+    opts.sessionFloorTsSec > 0
+      ? Math.floor(opts.sessionFloorTsSec)
+      : 0;
+
+  if (Array.isArray(opts.recentCandidateEntries) && opts.recentCandidateEntries.length > 0) {
+    const kept: string[] = [];
+    for (const entry of opts.recentCandidateEntries) {
+      const clean = (entry?.text ?? "").trim();
+      if (!clean) continue;
+      const entryTs =
+        typeof entry.ts === "number" && Number.isFinite(entry.ts) && entry.ts > 0
+          ? Math.floor(entry.ts)
+          : 0;
+      if (entryTs <= 0) {
+        if (!opts.dropUntimestamped) kept.push(clean);
+        continue;
+      }
+      if (anchorTsSec > 0 && anchorTsSec - entryTs > maxAgeSec) {
+        continue;
+      }
+      if (floorTsSec > 0 && entryTs < floorTsSec - 5) {
+        continue;
+      }
+      kept.push(clean);
+    }
+    return kept;
+  }
+
+  if (opts.dropUntimestamped) {
+    return [];
+  }
+  return (opts.recentCandidates ?? []).map((c) => c.trim()).filter(Boolean);
 }

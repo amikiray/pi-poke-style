@@ -7,14 +7,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
+  appendRecentCandidates,
   applyHistoryBudgetAndSessionGaps,
+  buildSuggestContractSection,
+  classifyTurnDynamicsFromLastTurn,
   cleanCandidateText,
   cleanImageSummary,
   createEmptyState,
   DEFAULT_SUGGEST_PERSONA,
   evaluateCandidates,
+  foldHistoricalLongPasteMessage,
   formatIncomingSummary,
   generatePokeSuggestions,
+  hasSubstantivePeerQuestion,
   loadMultiSuggestState,
   loadSuggestState,
   loadWeChatSuggestConfig,
@@ -25,8 +30,13 @@ import {
   parseSuggestResponseFromRawOutput,
   parseWeChatSuggestConfig,
   rememberSeenKey,
+  reorderSuggestSystemPrompt,
   saveSuggestState,
+  selectFreshRecentCandidates,
+  shouldSkipClosingAckBurst,
+  sliceFreshHistoryWindow,
   SuggestSessionPool,
+  summarizeLongStructuredPaste,
   WeChatAgentClient,
   WeChatAgentHttpError,
   WeChatSuggestRunner,
@@ -248,7 +258,7 @@ const silentLogger = {
 const instantSleep = async () => {};
 
 describe("wechat-suggest v2 config", () => {
-  it("resolves credentials from tokenFile & agentDir settings/models and defaults persona to poke-friend", async () => {
+  it("resolves credentials from tokenFile & agentDir settings/models and inherits default persona from poke-style.json", async () => {
     await withTempDir((dir) => {
       writeFileSync(
         join(dir, "wx_lan.json"),
@@ -299,7 +309,9 @@ describe("wechat-suggest v2 config", () => {
       assert.equal(cfg.llm.apiKey, "key_local_999");
       assert.equal(cfg.llm.model, "auto/deepseek-v4.1-flash");
       assert.equal(cfg.llm.reasoningEffort, "max");
-      assert.equal(cfg.style.persona, DEFAULT_SUGGEST_PERSONA);
+      assert.equal(DEFAULT_SUGGEST_PERSONA, "perlica");
+      assert.equal(cfg.style.persona, "perlica");
+      assert.equal(cfg.style.inheritDefaultPersona, true);
       assert.equal(cfg.style.candidateCount, 3);
 
       const pureCfg = parseWeChatSuggestConfig(
@@ -315,6 +327,7 @@ describe("wechat-suggest v2 config", () => {
         { baseDir: dir },
       );
       assert.equal(pureCfg.style.persona, null);
+      assert.equal(pureCfg.style.inheritDefaultPersona, false);
     });
   });
 
@@ -599,31 +612,11 @@ describe("Embedded Pi SDK Shadow AgentSession, DAG Trunk/Branch & Privacy Sandbo
 
       await withMockOpenAiServer(
         async (_body, callIdx) => {
-          if (callIdx === 1) {
-            return [
-              "1. 您好，完全没问题，回头我帮你看看 😊",
-              "===",
-              "今天这波算我赚到，给我办个人画展呢",
-              "===",
-              "多半就是运营商自己干的",
-            ].join("\n");
-          }
-          if (callIdx === 2) {
-            return [
-              "多半就是运营商自己搞的，习惯就好",
-              "===",
-              "问就是反诈",
-              "===",
-              "改个加密DNS能挡掉大半",
-            ].join("\n");
-          }
-          return [
-            "行啊，周五老规矩潮汕牛肉？",
-            "===",
-            "你这算盘我在十公里外都听见了",
-            "===",
-            "七点门口碰头",
-          ].join("\n");
+          if (callIdx === 1) return "多半就是运营商自己干的";
+          if (callIdx === 2) return "1. 您好，完全没问题，回头我帮你看看 😊";
+          if (callIdx === 3) return "问就是反诈";
+          if (callIdx === 4) return "改个加密DNS能挡掉大半";
+          return "笑问客从何处来";
         },
         async ({ baseUrl, recorded }) => {
           const cfg = parseWeChatSuggestConfig(
@@ -693,7 +686,7 @@ describe("Embedded Pi SDK Shadow AgentSession, DAG Trunk/Branch & Privacy Sandbo
             assert.equal(draft1.attempts, 2);
             assert.deepEqual(
               draft1.candidates.map((c) => c.text),
-              ["多半就是运营商自己搞的，习惯就好", "问就是反诈", "改个加密DNS能挡掉大半"],
+              ["多半就是运营商自己干的", "问就是反诈", "改个加密DNS能挡掉大半"],
             );
 
             for (const forbidden of [
@@ -718,13 +711,19 @@ describe("Embedded Pi SDK Shadow AgentSession, DAG Trunk/Branch & Privacy Sandbo
               .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
               .join("\n");
             assert.match(sysText, /<poke_style>/);
-            assert.match(sysText, /Poke Friend/);
+            assert.match(sysText, /Perlica \(佩丽卡\)/);
+            assert.match(sysText, /WeChat delivery notes:/);
+            assert.doesNotMatch(sysText, /<wechat_suggest_contract>/);
             assert.doesNotMatch(sysText, /You are a coding assistant|<docs>/);
-            assert.doesNotMatch(sysText, /Endfield Industries|帝江号/);
             assert.match(sysText, /偏好冷面留白/);
             assert.match(sysText, /潮汕牛肉火锅/);
             assert.doesNotMatch(sysText, /TOP_SECRET_BANK_BALANCE_987654321/);
             assert.equal(existsSync(join(dir, "state", "scoped-memory")), false);
+
+            const slot3NonSys = recorded[3].body.messages.filter(
+              (m) => m.role !== "system" && m.role !== "developer",
+            );
+            assert.doesNotMatch(JSON.stringify(slot3NonSys), /多半就是运营商自己干的|刚才这句草稿/);
 
             leaf = await pool.commitSelfMessageToTrunk({
               sourceTarget: "alice",
@@ -745,7 +744,7 @@ describe("Embedded Pi SDK Shadow AgentSession, DAG Trunk/Branch & Privacy Sandbo
                   kind: "text",
                   sender_role: "peer",
                   sender_name: "alice",
-                  text: "周五晚上出来吃肉吗",
+                  text: "垂死病中惊坐起",
                   redacted: false,
                 },
               ],
@@ -754,9 +753,14 @@ describe("Embedded Pi SDK Shadow AgentSession, DAG Trunk/Branch & Privacy Sandbo
             });
 
             assert.equal(draft2.repaired, false);
-            assert.equal(recorded.length, 3);
+            assert.equal(draft2.attempts, 1);
+            assert.deepEqual(
+              draft2.candidates.map((c) => c.text),
+              ["笑问客从何处来", "笑问客从何处来", "笑问客从何处来"],
+            );
+            assert.equal(recorded.length, 7);
 
-            const round2NonSys = recorded[2].body.messages.filter(
+            const round2NonSys = recorded[4].body.messages.filter(
               (m) => m.role !== "system" && m.role !== "developer",
             );
             const serializedRound2 = JSON.stringify(round2NonSys);
@@ -764,8 +768,8 @@ describe("Embedded Pi SDK Shadow AgentSession, DAG Trunk/Branch & Privacy Sandbo
             assert.match(serializedRound2, /背后一凉/);
             assert.match(serializedRound2, /问就是反诈/);
             assert.doesNotMatch(serializedRound2, /改个加密DNS能挡掉大半/);
-            assert.doesNotMatch(serializedRound2, /多半就是运营商自己搞的/);
-            assert.doesNotMatch(serializedRound2, /刚才的草稿未全部通过文风校验/);
+            assert.doesNotMatch(serializedRound2, /多半就是运营商自己干的/);
+            assert.doesNotMatch(serializedRound2, /刚才这句草稿/);
 
             const snap = await pool.inspectSourceSession("alice", "alice", draft2.trunkLeafId);
             assert.equal(snap.trunkMessages.length, 4);
@@ -1019,7 +1023,7 @@ describe("WeChatSuggestRunner & MultiSourceSuggestRunner v2 end-to-end", () => {
             );
             fakeNow += 4000;
             assert.equal(await runner.pollOnce({ flushImmediately: true }), null);
-            assert.equal(recorded.length, 1);
+            assert.equal(recorded.length, 3);
 
             messages.push({
               key: "svr:unreadable",
@@ -1032,7 +1036,7 @@ describe("WeChatSuggestRunner & MultiSourceSuggestRunner v2 end-to-end", () => {
               redacted: false,
             });
             assert.equal(await runner.pollOnce({ flushImmediately: true }), null);
-            assert.equal(recorded.length, 1);
+            assert.equal(recorded.length, 3);
 
             messages.push(
               {
@@ -1058,7 +1062,7 @@ describe("WeChatSuggestRunner & MultiSourceSuggestRunner v2 end-to-end", () => {
             );
             const imgRec = await runner.pollOnce({ flushImmediately: true });
             assert.ok(imgRec);
-            assert.equal(recorded[1].body.model, "vision-pro-model");
+            assert.equal(recorded[3].body.model, "vision-pro-model");
             assert.equal(imgRec.imageSummary, "黑白两款机械键盘对比照片");
 
             sentCalls.length = 0;
@@ -1075,7 +1079,7 @@ describe("WeChatSuggestRunner & MultiSourceSuggestRunner v2 end-to-end", () => {
             });
             const heldRec = await runner.pollOnce({ flushImmediately: true });
             assert.ok(heldRec);
-            assert.equal(recorded[2].body.model, "text-fast-model");
+            assert.equal(recorded[6].body.model, "text-fast-model");
             assert.equal(heldRec.haltedByHeld, true);
             assert.equal(sentCalls.length, 2);
           } finally {
@@ -1406,7 +1410,7 @@ describe("v2 audit regressions (P1-P3)", () => {
     });
   });
 
-  it("isolates shadow model selection from poke-style scope overrides, preserves models.json metadata, and forwards temperature", async () => {
+  it("isolates shadow model selection, omits locked temperature when reasoningEffort is active, and forwards temperature when reasoningEffort is none", async () => {
     await withTempDir(async (dir) => {
       const tinyPng = createValid1x1PngBuffer();
       await withMockOpenAiServer(
@@ -1467,7 +1471,7 @@ describe("v2 audit regressions (P1-P3)", () => {
             }),
           );
 
-          const cfg = parseWeChatSuggestConfig(
+          const cfgReasoning = parseWeChatSuggestConfig(
             {
               agentDir: dir,
               sessionDir: join(dir, "sessions"),
@@ -1485,15 +1489,15 @@ describe("v2 audit regressions (P1-P3)", () => {
                 model: "auto/deepseek-v4.1-flash",
                 visionModel: "vision-custom-v2",
                 reasoningEffort: "max",
-                temperature: 0.85,
+                temperature: 0.65,
               },
             },
             { baseDir: dir },
           );
 
-          const pool = new SuggestSessionPool(cfg, { inMemoryOnly: true });
+          const pool1 = new SuggestSessionPool(cfgReasoning, { inMemoryOnly: true });
           try {
-            const res = await pool.draftSuggestions({
+            const res = await pool1.draftSuggestions({
               sourceTarget: "alice",
               sourceDisplayName: "alice",
               burstMessages: [
@@ -1519,11 +1523,60 @@ describe("v2 audit regressions (P1-P3)", () => {
               ephemeralOnly: true,
             });
             assert.equal(res.candidates.length, 3);
-            assert.equal(recorded.length, 1);
+            assert.equal(recorded.length, 3);
             assert.equal(recorded[0].body.model, "vision-custom-v2");
-            assert.equal(recorded[0].body.temperature, 0.85);
+            assert.equal(recorded[0].body.temperature, undefined);
           } finally {
-            await pool.dispose();
+            await pool1.dispose();
+          }
+
+          const cfgNonReasoning = parseWeChatSuggestConfig(
+            {
+              agentDir: dir,
+              sessionDir: join(dir, "sessions"),
+              wechat: {
+                agentUrl: "127.0.0.1:8765",
+                token: "tok_reg2_12345678",
+                sourceTarget: "alice",
+                sourceDisplayName: "alice",
+                sinkTarget: "msg_candidates",
+              },
+              llm: {
+                provider: "magpie",
+                baseUrl,
+                apiKey: "k_override",
+                model: "auto/deepseek-v4.1-flash",
+                reasoningEffort: "none",
+                temperature: 0.85,
+              },
+            },
+            { baseDir: dir },
+          );
+
+          const pool2 = new SuggestSessionPool(cfgNonReasoning, { inMemoryOnly: true });
+          try {
+            await pool2.draftSuggestions({
+              sourceTarget: "alice",
+              sourceDisplayName: "alice",
+              burstMessages: [
+                {
+                  key: "svr:v2",
+                  sort_seq: 2,
+                  ts: 1765920010,
+                  kind: "text",
+                  sender_role: "peer",
+                  sender_name: "alice",
+                  text: "这图绝了",
+                  redacted: false,
+                },
+              ],
+              recentCandidates: [],
+              ephemeralOnly: true,
+            });
+            assert.equal(recorded.length, 6);
+            assert.equal(recorded[3].body.temperature, 0.85);
+          } finally {
+            await pool2.dispose();
           }
         },
       );
@@ -1630,13 +1683,13 @@ describe("v2 audit regressions (P1-P3)", () => {
           try {
             const deferred = await runner.pollOnce({ flushImmediately: true });
             assert.ok(deferred);
-            assert.equal(recorded.length, 1);
+            assert.equal(recorded.length, 3);
             assert.equal(runner.getPendingCount(), 1);
 
             fakeNow += 2000;
             const ok = await runner.pollOnce();
             assert.ok(ok);
-            assert.equal(recorded.length, 1);
+            assert.equal(recorded.length, 3);
             assert.equal(sentCalls.length, 5);
 
             messages.push({
@@ -1725,5 +1778,820 @@ describe("v2 audit regressions (P1-P3)", () => {
     const stMap = { alice: createEmptyState("alice") };
     mergeReadOnlyCursorSnapshot("/nonexistent/cursors.json", stMap);
     assert.equal(stMap.alice.afterSeq, 0);
+  });
+
+  it("routes meme ciphers with homophone typos, folds long pastes, prunes stale overnight meals, orders <poke_style> at prompt tail, and rejects forced typo puns", () => {
+    const longReport = [
+      "刚给 router-core 梳理了一套入站安全加固方案，主要分三块：",
+      "一、配置解析严校验",
+      "1. 封死字段污染：把路由表改造成严格闭合结构，出现未知键直接报错拦截，不再静默忽略拼写错误。",
+      "2. 收紧通道开关：所有外部 webhook 入口默认要求显式签名校验与来源白名单。",
+      "二、转发面防回环与限流",
+      "• 入站突发队列统一走令牌桶限速，超大附件在流式读取阶段直接断连返回 413。",
+    ].join("\n");
+
+    const dynamics = classifyTurnDynamicsFromLastTurn({
+      sourceDisplayName: "alice",
+      burstMessages: [
+        {
+          key: "svr:m1",
+          sort_seq: 10,
+          ts: 1_766_034_684,
+          kind: "text",
+          sender_role: "peer",
+          sender_name: "alice",
+          text: "垂死病中惊做起",
+          redacted: false,
+        },
+      ],
+      lastTurnRole: "self",
+      lastSelfText: longReport,
+      lastSelfLagSec: 1200,
+      hasAttachedImages: false,
+    });
+    assert.equal(dynamics.kind, "peer_meme_or_cipher");
+    assert.ok(dynamics.recentSelfContextNote?.includes("我刚发了一段长文内容"));
+    assert.match(summarizeLongStructuredPaste("哈".repeat(240), "peer"), /^\[对方发来一段长消息/);
+
+    const contract = buildSuggestContractSection({
+      sourceTarget: "alice",
+      sourceDisplayName: "alice",
+      candidateCount: 3,
+      hasAttachedImages: false,
+      turnDynamics: dynamics.kind,
+      turnDirective: dynamics.directive,
+      recentSelfContextNote: dynamics.recentSelfContextNote,
+      antiRepeatHooks: [],
+    });
+    assert.match(contract, /笑问客从何处来/);
+    assert.doesNotMatch(contract, /往前推半步/);
+
+    const invertedPrompt = [
+      "You draft WeChat private-chat reply candidates.",
+      "<poke_style>\nCORE_POKE_RULES\n</poke_style>",
+      "<model>\nmodel-info\n</model>",
+      "<lookup_tools>\n- search_meme_wiki\n</lookup_tools>",
+      "<scoped_memory>\nmem-slice\n</scoped_memory>",
+      "<meme_wiki>\nMEME_DUET\n</meme_wiki>",
+      "<wechat_suggest_contract>\nCONTRACT\n</wechat_suggest_contract>",
+    ].join("\n\n");
+    const reordered = reorderSuggestSystemPrompt(invertedPrompt);
+    const idxLookup = reordered.indexOf("<lookup_tools>");
+    const idxMem = reordered.indexOf("<scoped_memory>");
+    const idxMeme = reordered.indexOf("<meme_wiki>");
+    const idxPoke = reordered.indexOf("<poke_style>");
+    const idxContract = reordered.indexOf("<wechat_suggest_contract>");
+    assert.ok(idxLookup < idxMem && idxMem < idxMeme && idxMeme < idxPoke && idxPoke < idxContract);
+
+    const baseTs = 1_766_034_684_000;
+    const pruned = applyHistoryBudgetAndSessionGaps(
+      [
+        { role: "system", content: invertedPrompt },
+        { role: "user", content: "中午吃牛肉面", timestamp: baseTs - 38 * 3600_000 },
+        { role: "assistant", content: "好嘞", timestamp: baseTs - 21 * 3600_000 },
+        { role: "assistant", content: longReport, timestamp: baseTs - 20 * 60_000 },
+        { role: "user", content: "垂死病中惊做起", timestamp: baseTs },
+      ],
+      {
+        contextWindowMessages: 16,
+        contextMaxChars: 2400,
+        sessionGapMinutes: 90,
+      },
+    );
+    assert.equal(pruned.length, 3);
+    assert.doesNotMatch(JSON.stringify(pruned), /中午吃牛肉面/);
+    assert.match(String(pruned[1].content), /^\[我刚发了一段长文内容/);
+    assert.equal(foldHistoricalLongPasteMessage({ role: "assistant", content: "收到" }).content, "收到");
+    assert.equal(
+      sliceFreshHistoryWindow(
+        [
+          { timestamp: baseTs - 20 * 3600_000 },
+          { timestamp: baseTs - 20 * 60_000 },
+        ],
+        { anchorTimestampMs: baseTs },
+      ).length,
+      1,
+    );
+
+    const badThree = evaluateCandidates(
+      [
+        { angle: "warm", text: "醒了就好，别急着起身" },
+        { angle: "wit", text: "病中都不忘做起活，这病难好" },
+        { angle: "direct", text: "都一点多了，午饭没解决就先去吃" },
+      ],
+      {
+        style: { normalizePunctuation: true, stripTrailingPeriod: true },
+        expectedCount: 3,
+        userFeatures: {
+          text: "垂死病中惊做起",
+          length: 7,
+          wordCount: 7,
+          mostlyLowercase: false,
+          isShort: true,
+          isGreeting: false,
+          hasEmoji: false,
+          emojis: [],
+          hasCjk: true,
+          hasLatin: false,
+          languageHint: "zh",
+        },
+        combinedPeerText: "垂死病中惊做起",
+        recentPeerTexts: [],
+        recentCandidates: [],
+      },
+    );
+    assert.equal(badThree.accepted.length, 0);
+    assert.deepEqual(
+      badThree.evaluated.map((e) => e.issues[0]?.code),
+      ["nagging_caretaker", "forced_typo_pun", "nagging_caretaker"],
+    );
+  });
+
+  it("extends debounce on unfinished lead-in bubbles, coalesces late bubbles arriving mid-draft without split pushes, and preempts mid-draft self replies", async () => {
+    await withTempDir(async (dir) => {
+      const messages = [];
+      const sentCalls = [];
+      let injectedLatePeer = false;
+      let injectSelfDuringDraft = false;
+
+      await withMockOpenAiServer(
+        async (_body, callIdx) => {
+          if (callIdx === 1 && !injectedLatePeer) {
+            injectedLatePeer = true;
+            messages.push({
+              key: "svr:b3",
+              sort_seq: 13,
+              ts: 1_766_040_033,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "审批流程巨长",
+              redacted: false,
+            });
+            return "老版确实省心不少\n===\n怎么突然又改回去了\n===\n估计年底收紧规则";
+          }
+          if (injectSelfDuringDraft) {
+            injectSelfDuringDraft = false;
+            messages.push({
+              key: "svr:s_live",
+              sort_seq: 21,
+              ts: 1_766_040_125,
+              kind: "text",
+              sender_role: "self",
+              sender_name: "我",
+              text: "刚下班准备走",
+              redacted: false,
+            });
+            return "我也还在工位坐牢\n===\n准备收拾东西溜了\n===\n再顶半小时就撤";
+          }
+          return "反向优化最致命\n===\n这波纯折腾审批人\n===\n财务月底有的忙了";
+        },
+        async ({ baseUrl, recorded }) => {
+          const cfg = parseWeChatSuggestConfig(
+            {
+              agentDir: dir,
+              stateFile: join(dir, "state.json"),
+              cursorFile: join(dir, "cursors.json"),
+              sessionDir: join(dir, "sessions"),
+              wechat: {
+                agentUrl: "127.0.0.1:8765",
+                token: "tok_coalesce_12345678",
+                sourceTarget: "alice",
+                sourceDisplayName: "alice",
+                sinkTarget: "msg_candidates",
+                fetchImages: false,
+              },
+              llm: { baseUrl, apiKey: "k", model: "m" },
+              polling: { bootstrap: "from_zero" },
+              delivery: { sendGapMs: 0 },
+            },
+            { baseDir: dir },
+          );
+
+          assert.equal(cfg.polling.pollIntervalMs, 2500);
+          assert.equal(cfg.polling.debounceMs, 15_000);
+          assert.equal(cfg.polling.maxDebounceMs, 45_000);
+
+          const client = new WeChatAgentClient({
+            wechat: cfg.wechat,
+            delivery: cfg.delivery,
+            sleepFn: instantSleep,
+            requestFn: async (req) => {
+              const path = new URL(req.url).pathname;
+              const body = req.body ? JSON.parse(req.body.toString("utf8")) : {};
+              if (path === "/v1/messages/read") {
+                const filtered = messages.filter((m) => m.sort_seq > body.after_seq);
+                return jsonResp(200, {
+                  schema: 2,
+                  items: filtered,
+                  next_seq:
+                    filtered.length > 0 ? filtered[filtered.length - 1].sort_seq : body.after_seq,
+                  has_more: false,
+                  sync_ts: 1_766_040_200,
+                  db_mtime: 1_766_040_200,
+                  wal_applied: true,
+                });
+              }
+              if (path === "/v1/messages/send") {
+                sentCalls.push(body);
+                return jsonResp(200, {
+                  status: "sent",
+                  results: [{ chat: body.chat, status: "sent", reason: null, stage: "verified" }],
+                });
+              }
+              return jsonResp(404, { error: { code: "not_found", retryable: false } });
+            },
+          });
+
+          let fakeNow = 1_766_040_000_000;
+          const runner = new WeChatSuggestRunner(cfg, {
+            client,
+            logger: silentLogger,
+            nowFn: () => fakeNow,
+            sleepFn: instantSleep,
+          });
+
+          try {
+            messages.push({
+              key: "svr:b1",
+              sort_seq: 11,
+              ts: 1_766_040_000,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "以前可以",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            assert.equal(runner.getPendingCount(), 1);
+
+            fakeNow += 16_000;
+            assert.equal(await runner.pollOnce(), null);
+            assert.equal(recorded.length, 0);
+            assert.equal(runner.getPendingCount(), 1);
+
+            fakeNow += 1000;
+            messages.push({
+              key: "svr:b2",
+              sort_seq: 12,
+              ts: 1_766_040_017,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "现在改了",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            assert.equal(runner.getPendingCount(), 2);
+
+            fakeNow += 15_000;
+            assert.equal(await runner.pollOnce(), null);
+            assert.equal(recorded.length, 3);
+            assert.equal(sentCalls.length, 0);
+            assert.equal(runner.getPendingCount(), 3);
+
+            fakeNow += 15_000;
+            const coalescedResult = await runner.pollOnce();
+            assert.ok(coalescedResult);
+            assert.equal(coalescedResult.burstCount, 3);
+            assert.equal(recorded.length, 6);
+            assert.equal(sentCalls.length, 4);
+            assert.match(sentCalls[0].text, /以前可以 \/ 现在改了 \/ 审批流程巨长/);
+            assert.equal(sentCalls[1].text, "反向优化最致命");
+
+            const reqPrompt2 = JSON.stringify(recorded[3].body.messages);
+            assert.match(reqPrompt2, /以前可以\\n现在改了\\n审批流程巨长/);
+
+            sentCalls.length = 0;
+            fakeNow += 60_000;
+            messages.push({
+              key: "svr:p_late",
+              sort_seq: 20,
+              ts: 1_766_040_120,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "今晚还加班吗",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            injectSelfDuringDraft = true;
+            fakeNow += 15_000;
+            assert.equal(await runner.pollOnce(), null);
+            assert.equal(sentCalls.length, 0);
+            assert.equal(runner.getPendingCount(), 0);
+
+            const snap = await runner
+              .getSessionPool()
+              .inspectSourceSession("alice", "alice", runner.getState().trunkLeafId);
+            assert.equal(snap.trunkMessages.length, 3);
+            assert.deepEqual(
+              snap.trunkMessages.map((m) => m.role),
+              ["user", "user", "assistant"],
+            );
+            assert.match(snap.trunkMessages[0].text, /以前可以\n现在改了\n审批流程巨长/);
+            assert.equal(snap.trunkMessages[2].text, "刚下班准备走");
+          } finally {
+            await runner.stop();
+          }
+        },
+      );
+    });
+  });
+
+  it("avoids false-positive cipher classification on everyday 5/7-char phrases and ordinary English/digits, anchors mid-draft timestamps without extra penalty, preserves overflow tail bubbles, and compacts >2MiB session files", async () => {
+    for (const plainText of ["good", "wait", "okay", "884210", "v210", "刚到地铁站", "电脑突然蓝屏了"]) {
+      const dyn = classifyTurnDynamicsFromLastTurn({
+        sourceDisplayName: "alice",
+        burstMessages: [
+          {
+            key: `svr:${plainText}`,
+            sort_seq: 1,
+            ts: 1_766_050_000,
+            kind: "text",
+            sender_role: "peer",
+            sender_name: "alice",
+            text: plainText,
+            redacted: false,
+          },
+        ],
+        lastTurnRole: null,
+        lastSelfText: null,
+        lastSelfLagSec: null,
+        hasAttachedImages: false,
+      });
+      assert.equal(dyn.kind, "peer_sharing_or_bantering", `unexpected cipher trigger on ${plainText}`);
+    }
+
+    for (const cipherText of ["kskbl", "yyds", "u1s1", "天王盖地虎"]) {
+      const dyn = classifyTurnDynamicsFromLastTurn({
+        sourceDisplayName: "alice",
+        burstMessages: [
+          {
+            key: `svr:${cipherText}`,
+            sort_seq: 2,
+            ts: 1_766_050_010,
+            kind: "text",
+            sender_role: "peer",
+            sender_name: "alice",
+            text: cipherText,
+            redacted: false,
+          },
+        ],
+        lastTurnRole: null,
+        lastSelfText: null,
+        lastSelfLagSec: null,
+        hasAttachedImages: false,
+      });
+      assert.equal(dyn.kind, "peer_meme_or_cipher", `expected cipher trigger on ${cipherText}`);
+    }
+
+    await withTempDir(async (dir) => {
+      const messages = [];
+      const sentCalls = [];
+      let fakeNow = 1_766_060_000_000;
+      let mode = "real_ts_redraft";
+      let floodPass = 0;
+
+      await withMockOpenAiServer(
+        async () => {
+          if (mode === "real_ts_redraft") {
+            mode = "done_real_ts";
+            messages.push({
+              key: "svr:rt2",
+              sort_seq: 102,
+              ts: 1_766_060_017,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "顺便带杯美式",
+              redacted: false,
+            });
+            fakeNow += 22_000;
+            return ["马上下来", "===", "电梯刚到一楼", "===", "两分钟门口见"].join("\n");
+          }
+          if (mode === "done_real_ts") {
+            return ["行，冰美式安排上", "===", "跑腿费记你账上", "===", "拿完咖啡就过来"].join("\n");
+          }
+          if (mode === "flood_overflow") {
+            floodPass += 1;
+            if (floodPass % 3 === 1) {
+              const batchIdx = Math.floor((floodPass - 1) / 3) + 1;
+              if (batchIdx <= 3) {
+                const seq = 201 + batchIdx;
+                messages.push({
+                  key: `svr:fl_${seq}`,
+                  sort_seq: seq,
+                  ts: Math.floor(fakeNow / 1000),
+                  kind: "text",
+                  sender_role: "peer",
+                  sender_name: "alice",
+                  text: `连发补充第${batchIdx}条`,
+                  redacted: false,
+                });
+              }
+            }
+            const batchIdx = Math.min(3, Math.floor((floodPass - 1) / 3) + 1);
+            const distinctByPass = [
+              ["先记下这茬了", "你这打字跟开倍速似的", "重点我瞅见了"],
+              ["两件事一块办了", "手速快赶上弹幕了", "行，按新的来"],
+              ["三条全看明白了", "搁这儿连载小说呢", "直接拍板最后一个"],
+            ];
+            return distinctByPass[batchIdx - 1].join("\n===\n");
+          }
+          return ["尾巴气泡收到了", "===", "这手速跟机关枪似的", "===", "说完没我一次回"].join("\n");
+        },
+        async ({ baseUrl, recorded }) => {
+          const sessionDir = join(dir, "sessions");
+          const cfg = parseWeChatSuggestConfig(
+            {
+              agentDir: dir,
+              stateFile: join(dir, "state.json"),
+              cursorFile: join(dir, "cursors.json"),
+              sessionDir,
+              wechat: {
+                agentUrl: "127.0.0.1:8765",
+                token: "tok_review_fixes_12345",
+                sourceTarget: "alice",
+                sourceDisplayName: "alice",
+                sinkTarget: "msg_candidates",
+                fetchImages: false,
+              },
+              llm: { baseUrl, apiKey: "k", model: "m" },
+              polling: { bootstrap: "from_zero" },
+              delivery: { sendGapMs: 0 },
+            },
+            { baseDir: dir },
+          );
+
+          const client = new WeChatAgentClient({
+            wechat: cfg.wechat,
+            delivery: cfg.delivery,
+            sleepFn: instantSleep,
+            requestFn: async (req) => {
+              const path = new URL(req.url).pathname;
+              const body = req.body ? JSON.parse(req.body.toString("utf8")) : {};
+              if (path === "/v1/messages/read") {
+                const filtered = messages.filter((m) => m.sort_seq > body.after_seq);
+                return jsonResp(200, {
+                  schema: 2,
+                  items: filtered,
+                  next_seq:
+                    filtered.length > 0 ? filtered[filtered.length - 1].sort_seq : body.after_seq,
+                  has_more: false,
+                  sync_ts: 1_766_060_500,
+                  db_mtime: 1_766_060_500,
+                  wal_applied: true,
+                });
+              }
+              if (path === "/v1/messages/send") {
+                sentCalls.push(body);
+                return jsonResp(200, {
+                  status: "sent",
+                  results: [{ chat: body.chat, status: "sent", reason: null, stage: "verified" }],
+                });
+              }
+              return jsonResp(404, { error: { code: "not_found", retryable: false } });
+            },
+          });
+
+          const runner = new WeChatSuggestRunner(cfg, {
+            client,
+            logger: silentLogger,
+            nowFn: () => fakeNow,
+            sleepFn: instantSleep,
+          });
+
+          try {
+            messages.push({
+              key: "svr:rt1",
+              sort_seq: 101,
+              ts: 1_766_060_000,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "到楼下了",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 15_000;
+            const immediateCoalesced = await runner.pollOnce();
+            assert.ok(immediateCoalesced);
+            assert.equal(immediateCoalesced.burstCount, 2);
+            assert.equal(recorded.length, 6);
+            assert.equal(sentCalls.length, 4);
+            assert.match(sentCalls[0].text, /到楼下了 \/ 顺便带杯美式/);
+            assert.equal(sentCalls[1].text, "行，冰美式安排上");
+
+            sentCalls.length = 0;
+            mode = "flood_overflow";
+            fakeNow += 60_000;
+            messages.push({
+              key: "svr:fl_201",
+              sort_seq: 201,
+              ts: Math.floor(fakeNow / 1000),
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "连发第一条",
+              redacted: false,
+            });
+            const cappedBatch = await runner.pollOnce({ flushImmediately: true });
+            assert.ok(cappedBatch);
+            assert.equal(cappedBatch.burstCount, 3);
+            assert.equal(runner.getPendingCount(), 1);
+            assert.equal(runner.getState().afterSeq, 203);
+
+            const midSnap = await runner
+              .getSessionPool()
+              .inspectSourceSession("alice", "alice", null);
+            assert.equal(midSnap.trunkLeafId, runner.getState().trunkLeafId);
+
+            mode = "flood_tail";
+            const tailBatch = await runner.pollOnce({ flushImmediately: true });
+            assert.ok(tailBatch);
+            assert.equal(tailBatch.burstCount, 1);
+            assert.equal(runner.getPendingCount(), 0);
+            assert.equal(runner.getState().afterSeq, 204);
+            assert.match(sentCalls[4].text, /连发补充第3条/);
+
+            const sessionFile = join(sessionDir, "alice.jsonl");
+            const paddingLine = JSON.stringify({
+              type: "custom",
+              id: "bloat-pad-1",
+              parentId: null,
+              timestamp: new Date().toISOString(),
+              customType: "pad",
+              data: "X".repeat(2 * 1024 * 1024 + 65_536),
+            });
+            writeFileSync(sessionFile, `${paddingLine}\n`, { flag: "a" });
+            assert.ok(statSync(sessionFile).size > 2 * 1024 * 1024);
+
+            fakeNow += 30_000;
+            messages.push({
+              key: "svr:after_bloat",
+              sort_seq: 205,
+              ts: Math.floor(fakeNow / 1000),
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "测试体积轮转",
+              redacted: false,
+            });
+            const postRotate = await runner.pollOnce({ flushImmediately: true });
+            assert.ok(postRotate);
+            assert.ok(statSync(sessionFile).size < 200_000);
+
+            const rotatedSnap = await runner
+              .getSessionPool()
+              .inspectSourceSession("alice", "alice", null);
+            assert.equal(rotatedSnap.trunkLeafId, runner.getState().trunkLeafId);
+            assert.ok(rotatedSnap.trunkMessages.some((m) => m.text.includes("测试体积轮转")));
+          } finally {
+            await runner.stop();
+          }
+        },
+      );
+    });
+  });
+
+  it("accurately classifies unpunctuated spoken questions, short factual replies, visual shares, consecutive self bubbles, and overnight expired candidates", async () => {
+    for (const q of ["为啥还没下雪", "这个咋样", "选哪把", "睡了没", "今晚吃啥", "哪个区雪最大"]) {
+      assert.equal(hasSubstantivePeerQuestion(q), true, `expected question on ${q}`);
+      const dyn = classifyTurnDynamicsFromLastTurn({
+        sourceDisplayName: "alice",
+        burstMessages: [
+          {
+            key: `svr:q_${q}`,
+            sort_seq: 1,
+            ts: 1_766_100_000,
+            kind: "text",
+            sender_role: "peer",
+            sender_name: "alice",
+            text: q,
+            redacted: false,
+          },
+        ],
+        lastTurnRole: "self",
+        lastSelfText: "我去，下雪了",
+        lastSelfLagSec: 120,
+        hasAttachedImages: false,
+      });
+      assert.equal(dyn.kind, "peer_asking_or_planning", `expected asking on ${q}`);
+      assert.equal(dyn.recentSelfContextNote, null);
+    }
+
+    for (const nonQ of [
+      "不知道为啥今天还是下雨",
+      "这店味道不怎么样",
+      "没说分辨率，也没说CPU",
+      "没啥",
+      "人没了",
+    ]) {
+      assert.equal(hasSubstantivePeerQuestion(nonQ), false, `unexpected question on ${nonQ}`);
+    }
+
+    for (const shortStatement of [
+      "朋友圈都开始下雪了",
+      "南边也很大",
+      "成本是放玩偶树的房子",
+    ]) {
+      const dyn = classifyTurnDynamicsFromLastTurn({
+        sourceDisplayName: "alice",
+        burstMessages: [
+          {
+            key: `svr:st_${shortStatement}`,
+            sort_seq: 2,
+            ts: 1_766_100_100,
+            kind: "text",
+            sender_role: "peer",
+            sender_name: "alice",
+            text: shortStatement,
+            redacted: false,
+          },
+        ],
+        lastTurnRole: "self",
+        lastSelfText: "这边已经停了",
+        lastSelfLagSec: 300,
+        hasAttachedImages: false,
+      });
+      assert.equal(dyn.kind, "peer_sharing_or_bantering", `expected bantering on ${shortStatement}`);
+      assert.equal(dyn.recentSelfContextNote, null);
+    }
+
+    const visualDyn = classifyTurnDynamicsFromLastTurn({
+      sourceDisplayName: "alice",
+      burstMessages: [
+        {
+          key: "svr:img_tree",
+          sort_seq: 3,
+          ts: 1_766_100_200,
+          kind: "image",
+          sender_role: "peer",
+          sender_name: "alice",
+          text: "",
+          redacted: false,
+        },
+      ],
+      lastTurnRole: null,
+      lastSelfText: null,
+      lastSelfLagSec: null,
+      hasAttachedImages: true,
+    });
+    assert.equal(visualDyn.kind, "peer_visual_share");
+    const visualContract = buildSuggestContractSection({
+      sourceTarget: "alice",
+      sourceDisplayName: "alice",
+      candidateCount: 3,
+      hasAttachedImages: true,
+      turnDynamics: visualDyn.kind,
+      turnDirective: visualDyn.directive,
+      recentSelfContextNote: visualDyn.recentSelfContextNote,
+      antiRepeatHooks: [],
+    });
+    assert.match(visualContract, /可爱/);
+    assert.match(visualContract, /生活实景/);
+
+    assert.equal(
+      shouldSkipClosingAckBurst({
+        burst: [
+          {
+            key: "svr:ack1",
+            sort_seq: 10,
+            ts: 1_766_100_310,
+            kind: "text",
+            sender_role: "peer",
+            sender_name: "alice",
+            text: "行",
+            redacted: false,
+          },
+        ],
+        recentMessages: [
+          { key: "svr:s_q1", ts: 1_766_100_300, role: "self", kind: "text", text: "这个咋样" },
+          { key: "svr:s_q2", ts: 1_766_100_303, role: "self", kind: "text", text: "看着还不错" },
+        ],
+        skipLowSignalAck: true,
+      }),
+      false,
+    );
+
+    const st = createEmptyState("alice");
+    appendRecentCandidates(st, ["黑底白猫，安静得像被按了静音键"], 12, 1_766_000_000);
+    appendRecentCandidates(st, ["北边的雪下得大"], 12, 1_766_054_000);
+    assert.deepEqual(
+      selectFreshRecentCandidates({
+        recentCandidates: st.recentCandidates,
+        recentCandidateEntries: st.recentCandidateEntries,
+        anchorTsSec: 1_766_054_300,
+        maxAgeSec: 7200,
+      }),
+      ["北边的雪下得大"],
+    );
+
+    await withTempDir(async (dir) => {
+      const tinyPng = createValid1x1PngBuffer();
+      await withMockOpenAiServer(
+        async (_body, callIdx) => {
+          if (callIdx <= 3) {
+            return "确实，地段才是大头\n===\n商场中庭那块场地费不便宜\n===\n玩偶反倒成了最省钱的部分";
+          }
+          return "[画面: 高楼间大雪纷飞，木栈道空无一人]\n下这么大了\n===\n树还是绿的就开始飘雪了\n===\n楼下居然一个人都没有";
+        },
+        async ({ baseUrl, recorded }) => {
+          const cfg = parseWeChatSuggestConfig(
+            {
+              agentDir: dir,
+              sessionDir: join(dir, "sessions"),
+              wechat: {
+                agentUrl: "127.0.0.1:8765",
+                token: "tok_fix6_12345678",
+                sourceTarget: "alice",
+                sourceDisplayName: "alice",
+                sinkTarget: "msg_candidates",
+              },
+              llm: { provider: "magpie", baseUrl, apiKey: "k", model: "m" },
+            },
+            { baseDir: dir },
+          );
+
+          const pool = new SuggestSessionPool(cfg, { inMemoryOnly: true });
+          try {
+            let leaf = await pool.commitSelfMessageToTrunk({
+              sourceTarget: "alice",
+              sourceDisplayName: "alice",
+              text: "玩偶树看着很大，其实成本不高",
+              timestampSec: 1_766_000_000,
+            });
+            leaf = await pool.commitSelfMessageToTrunk({
+              sourceTarget: "alice",
+              sourceDisplayName: "alice",
+              text: "如果是限定款，那很有实力了",
+              timestampSec: 1_766_000_020,
+              trunkLeafId: leaf,
+            });
+
+            const res1 = await pool.draftSuggestions({
+              sourceTarget: "alice",
+              sourceDisplayName: "alice",
+              burstMessages: [
+                {
+                  key: "svr:house1",
+                  sort_seq: 10,
+                  ts: 1_766_000_030,
+                  kind: "text",
+                  sender_role: "peer",
+                  sender_name: "alice",
+                  text: "好家伙",
+                  redacted: false,
+                },
+              ],
+              recentCandidates: [],
+              trunkLeafId: leaf,
+              ephemeralOnly: true,
+            });
+            assert.equal(res1.turnDynamics, "peer_reacting_to_self");
+            const req1 = JSON.stringify(recorded[0].body.messages);
+            assert.match(req1, /玩偶树看着很大，其实成本不高/);
+            assert.match(req1, /如果是限定款，那很有实力了/);
+
+            const res2 = await pool.draftSuggestions({
+              sourceTarget: "alice",
+              sourceDisplayName: "alice",
+              burstMessages: [
+                {
+                  key: "svr:snow_next_day",
+                  sort_seq: 11,
+                  ts: 1_766_000_030 + 15 * 3600,
+                  kind: "image",
+                  sender_role: "peer",
+                  sender_name: "alice",
+                  text: "",
+                  redacted: false,
+                },
+              ],
+              images: [
+                {
+                  key: "svr:snow_next_day",
+                  dataUrl: `data:image/png;base64,${tinyPng.toString("base64")}`,
+                  mimeType: "image/png",
+                },
+              ],
+              recentCandidates: ["黑底白猫，安静得像被按了静音键", "这猫是省电模式吧"],
+              recentCandidateEntries: [
+                { text: "黑底白猫，安静得像被按了静音键", ts: 1_766_000_010 },
+                { text: "这猫是省电模式吧", ts: 1_766_000_010 },
+              ],
+              trunkLeafId: leaf,
+              ephemeralOnly: true,
+            });
+            assert.equal(res2.turnDynamics, "peer_visual_share");
+            const sys2 = JSON.stringify(recorded[3].body.messages);
+            assert.doesNotMatch(sys2, /黑底白猫|省电模式/);
+          } finally {
+            await pool.dispose();
+          }
+        },
+      );
+    });
   });
 });

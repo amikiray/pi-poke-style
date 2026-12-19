@@ -10,6 +10,7 @@ import {
   mergeReadOnlyCursorSnapshot,
   MultiSourceSuggestRunner,
   openSyncedCursorStore,
+  resolveEffectiveSourcePersona,
   saveMultiSuggestState,
   SuggestSessionPool,
   WeChatAgentClient,
@@ -155,7 +156,7 @@ async function main() {
         const st = store.sources[src.target] ?? createEmptyState(src.target);
         sourceStates[src.target] = {
           displayName: src.displayName,
-          persona: src.persona !== undefined ? src.persona : config.style.persona,
+          persona: resolveEffectiveSourcePersona(config, src.target),
           bootstrapped: st.bootstrapped,
           afterSeq: st.afterSeq,
           trunkLeafId: st.trunkLeafId,
@@ -196,7 +197,8 @@ async function main() {
               maxSessionEntries: config.polling.maxSessionEntries,
             },
             style: {
-              persona: config.style.persona,
+              persona: resolveEffectiveSourcePersona(config),
+              inheritDefaultPersona: config.style.inheritDefaultPersona !== false,
               allowWebSearch: config.style.allowWebSearch,
               candidateCount: config.style.candidateCount,
             },
@@ -421,6 +423,7 @@ async function main() {
         sourceDisplayName: src.displayName,
         burstMessages,
         recentCandidates: srcState?.recentCandidates ?? [],
+        recentCandidateEntries: srcState?.recentCandidateEntries,
         images,
         trunkLeafId,
         ephemeralOnly: true,
@@ -441,7 +444,7 @@ async function main() {
         JSON.stringify(
           {
             source: src,
-            persona: src.persona !== undefined ? src.persona : config.style.persona,
+            persona: resolveEffectiveSourcePersona(config, src.target),
             turnDynamics: result.turnDynamics,
             activeTools: result.activeTools,
             imageCount: images.length,
