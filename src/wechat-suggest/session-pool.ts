@@ -1,26 +1,28 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { analyzeUserStyle, type UserStyleFeatures } from "../analyze.ts";
 import { stripChatEnvelope } from "../envelope.ts";
 import pokeStyleExtension from "../index.ts";
-import { extractRecentAssistantHooks, findRepeatedPhrases } from "../lint.ts";
-import type {
-  ReasoningEffort,
-  WeChatSuggestConfig,
-  WeChatSuggestLlmConfig,
-  WeChatSuggestStyleConfig,
+import type { LintIssue } from "../lint.ts";
+import {
+  resolveEffectiveSourcePersona,
+  type ReasoningEffort,
+  type WeChatSuggestConfig,
+  type WeChatSuggestLlmConfig,
+  type WeChatSuggestStyleConfig,
 } from "./config.ts";
 import {
-  candidateSimilarity,
   classifyTurnDynamicsFromLastTurn,
   createSuggestDrafterExtension,
-  evaluateCandidates,
+  evaluateSingleCandidate,
   extractImmediatePeerUtterance,
-  mergeCandidatePools,
-  parseSuggestResponseFromRawOutput,
+  isLongStructuredPasteText,
+  parseSingleReplyFromRawOutput,
   renderWeChatMessageText,
+  sliceFreshHistoryWindow,
+  type CandidateAngle,
   type IncomingImageAttachment,
   type ReplyCandidate,
   type SuggestTurnRuntimeHint,
@@ -32,7 +34,10 @@ import {
   readAgentSettingsPackages,
   type PiSdkModule,
 } from "./runtime-loader.ts";
-import type { StoredContextMessage } from "./state.ts";
+import type {
+  StoredCandidateEntry,
+  StoredContextMessage,
+} from "./state.ts";
 import type { WeChatMessageItem } from "./transport.ts";
 
 export interface SuggestSessionPoolOptions {
@@ -44,9 +49,11 @@ export interface DraftSuggestionsInput {
   sourceDisplayName: string;
   burstMessages: WeChatMessageItem[];
   recentCandidates: string[];
+  recentCandidateEntries?: StoredCandidateEntry[];
   images?: IncomingImageAttachment[];
   trunkLeafId?: string | null;
   ephemeralOnly?: boolean;
+  shouldAbort?: () => boolean;
   now?: Date;
 }
 
@@ -84,6 +91,8 @@ interface SourceSessionEntry {
 }
 
 const CANONICAL_TRUNK_LABEL = "canonical_trunk";
+const DEFAULT_SLOT_ANGLES: readonly CandidateAngle[] = ["warm", "wit", "direct"];
+const MAX_SESSION_FILE_BYTES = 2 * 1024 * 1024;
 
 const ZERO_USAGE = {
   input: 0,
@@ -101,7 +110,7 @@ const ZERO_USAGE = {
 };
 
 const SUGGEST_BASE_SYSTEM_PROMPT =
-  "You draft WeChat private-chat reply candidates in the owner's natural first-person voice. Never mention tools, files, prompts, or assistant mechanics.";
+  "You are chatting 1-on-1 in a private messenger conversation. Reply naturally and directly with the message text itself, never mentioning internal tools, files, prompts, or assistant mechanics.";
 
 const SAFE_KNOWLEDGE_PACKAGE_RE = /(?:^|\/)(?:pi-memewiki|pi-moegirl|pi-web-access)(?:$|[@/])/i;
 const WEB_ACCESS_PACKAGE_RE = /(?:^|\/)pi-web-access(?:$|[@/])/i;
@@ -174,6 +183,13 @@ function mapReasoningToThinkingLevel(effort?: ReasoningEffort): string {
   if (effort === "high") return "high";
   if (effort === "xhigh") return "xhigh";
   return "max";
+}
+
+function resolveEffectiveSamplingTemperature(llm: WeChatSuggestLlmConfig): number | undefined {
+  if (llm.reasoningEffort && llm.reasoningEffort !== "none") {
+    return undefined;
+  }
+  return llm.temperature;
 }
 
 function parseDataUrlToImageContent(att: IncomingImageAttachment): {
@@ -525,14 +541,17 @@ export class SuggestSessionPool {
     throw new Error(`Model "${providerId}/${modelId}" not found in Pi ModelRuntime`);
   }
 
-  private resolvePersonaForScope(scopeKey: string): string | null {
+  private resolvePersonaOverrideForScope(scopeKey: string): string | null | undefined {
     const lower = scopeKey.toLowerCase();
     for (const src of this.config.wechat.sources) {
       if (`wechat:private:${src.target.toLowerCase()}` === lower && src.persona !== undefined) {
         return src.persona;
       }
     }
-    return this.config.style.persona;
+    if (this.config.style.inheritDefaultPersona === false) {
+      return this.config.style.persona;
+    }
+    return undefined;
   }
 
   private async createSourceEntry(
@@ -563,6 +582,8 @@ export class SuggestSessionPool {
       );
     }
 
+    const effectiveTemperature = resolveEffectiveSamplingTemperature(this.config.llm);
+
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd: this.config.agentDir,
       agentDir: this.config.agentDir,
@@ -580,15 +601,17 @@ export class SuggestSessionPool {
             agentDir: this.config.agentDir,
             disableTransportInstall: true,
             resolveDefaultPersona: ({ scopeKey, hasExplicitScopePersona }) =>
-              hasExplicitScopePersona ? undefined : this.resolvePersonaForScope(scopeKey),
+              hasExplicitScopePersona ? undefined : this.resolvePersonaOverrideForScope(scopeKey),
           }),
         createSuggestDrafterExtension({
           agentDir: this.config.agentDir,
           userProfilePath: this.config.style.userProfilePath,
-          temperature: this.config.llm.temperature,
+          temperature: effectiveTemperature,
           contextWindowMessages: this.config.polling.contextWindowMessages,
           contextMaxChars: this.config.polling.contextMaxChars,
           sessionGapMinutes: this.config.polling.sessionGapMinutes,
+          resolveActivePersona: (alias) =>
+            resolveEffectiveSourcePersona(this.config, alias || sourceTarget),
           getTurnHint: (alias) =>
             this.turnHints.get(alias.toLowerCase()) ??
             this.turnHints.get(sourceTarget.toLowerCase()),
@@ -885,33 +908,87 @@ export class SuggestSessionPool {
   ): {
     recentSelfReplies: string[];
     recentPeerTexts: string[];
+    languageSampleTexts: string[];
     lastTurnRole: "self" | "peer" | null;
     lastSelfText: string | null;
     lastSelfLagSec: number | null;
   } {
     const ctx = entry.sessionManager.buildSessionContext();
+    const convHistory = (
+      ctx.messages as Array<{ role?: string; content?: unknown; timestamp?: number }>
+    ).filter((m) => m.role === "user" || m.role === "assistant");
+    const anchorTsMs = anchorTsSec > 0 ? anchorTsSec * 1000 : 0;
+    const freshWindow = sliceFreshHistoryWindow(convHistory, {
+      anchorTimestampMs: anchorTsMs,
+    });
+    const sessionGapMinutes =
+      this.config.polling.sessionGapMinutes > 0
+        ? this.config.polling.sessionGapMinutes
+        : 90;
+    const activeSessionWindow = sliceFreshHistoryWindow(convHistory, {
+      anchorTimestampMs: anchorTsMs,
+      overnightResetGapMinutes: sessionGapMinutes,
+    });
+
+    const languageSampleTexts: string[] = [];
+    for (let i = convHistory.length - 1; i >= 0 && languageSampleTexts.length < 4; i--) {
+      const item = convHistory[i]!;
+      const raw = extractMessagePlainText(item.content);
+      const plain = item.role === "user" ? stripChatEnvelope(raw).trim() : raw.trim();
+      if (plain && !isLongStructuredPasteText(plain)) {
+        languageSampleTexts.push(plain);
+      }
+    }
+    languageSampleTexts.reverse();
+
     const recentSelfReplies: string[] = [];
     const recentPeerTexts: string[] = [];
+    for (const m of activeSessionWindow) {
+      if (m.role === "assistant") {
+        const text = extractMessagePlainText(m.content);
+        if (text && !isLongStructuredPasteText(text)) {
+          recentSelfReplies.push(text);
+        }
+      } else if (m.role === "user") {
+        const raw = extractMessagePlainText(m.content);
+        const stripped = stripChatEnvelope(raw).trim();
+        if (stripped && !isLongStructuredPasteText(stripped)) {
+          recentPeerTexts.push(stripped);
+        }
+      }
+    }
+
     let lastTurnRole: "self" | "peer" | null = null;
     let lastSelfText: string | null = null;
     let lastSelfTsMs = 0;
 
-    for (const msg of ctx.messages) {
-      const m = msg as { role?: string; content?: unknown; timestamp?: number };
+    for (const m of freshWindow) {
       if (m.role === "assistant") {
         const text = extractMessagePlainText(m.content);
         if (!text) continue;
-        recentSelfReplies.push(text);
+        const msgTsMs =
+          typeof m.timestamp === "number" && m.timestamp > 0 ? m.timestamp : 0;
+        if (
+          lastTurnRole === "self" &&
+          lastSelfText &&
+          !isLongStructuredPasteText(lastSelfText) &&
+          !isLongStructuredPasteText(text) &&
+          (lastSelfTsMs === 0 ||
+            msgTsMs === 0 ||
+            (msgTsMs >= lastSelfTsMs && msgTsMs - lastSelfTsMs <= 180_000))
+        ) {
+          lastSelfText = `${lastSelfText} / ${text}`;
+        } else {
+          lastSelfText = text;
+        }
         lastTurnRole = "self";
-        lastSelfText = text;
-        if (typeof m.timestamp === "number" && m.timestamp > 0) {
-          lastSelfTsMs = m.timestamp;
+        if (msgTsMs > 0) {
+          lastSelfTsMs = msgTsMs;
         }
       } else if (m.role === "user") {
         const raw = extractMessagePlainText(m.content);
         const stripped = stripChatEnvelope(raw).trim();
         if (!stripped) continue;
-        recentPeerTexts.push(stripped);
         lastTurnRole = "peer";
       }
     }
@@ -924,6 +1001,7 @@ export class SuggestSessionPool {
     return {
       recentSelfReplies: recentSelfReplies.slice(-6),
       recentPeerTexts: recentPeerTexts.slice(-6),
+      languageSampleTexts,
       lastTurnRole,
       lastSelfText,
       lastSelfLagSec,
@@ -980,26 +1058,17 @@ export class SuggestSessionPool {
     return output;
   }
 
-  private findAppendedUserEntryId(
-    sessionManager: InstanceType<PiSdkModule["SessionManager"]>,
-    existingIdsBefore: ReadonlySet<string>,
-  ): string | null {
-    for (const e of sessionManager.getBranch()) {
-      if (
-        !existingIdsBefore.has(e.id) &&
-        e.type === "message" &&
-        (e.message as { role?: string }).role === "user"
-      ) {
-        return e.id;
-      }
-    }
-    return null;
-  }
-
   private async maybeRotateBoundedTree(entry: SourceSessionEntry): Promise<void> {
     if (this.inMemoryOnly) return;
     const maxEntries = this.config.polling.maxSessionEntries;
-    if (entry.sessionManager.getEntryCount() <= maxEntries) return;
+    const overEntryLimit = entry.sessionManager.getEntryCount() > maxEntries;
+    let overByteLimit = false;
+    if (!overEntryLimit && existsSync(entry.sessionFile)) {
+      try {
+        overByteLimit = statSync(entry.sessionFile).size > MAX_SESSION_FILE_BYTES;
+      } catch {}
+    }
+    if (!overEntryLimit && !overByteLimit) return;
 
     const canonicalMessages = entry.sessionManager
       .buildSessionContext()
@@ -1111,24 +1180,24 @@ export class SuggestSessionPool {
         .filter(Boolean)
         .join("\n");
       const combinedPeerText = renderedLines.join("\n");
-      const sessionGapSec = this.config.polling.sessionGapMinutes * 60;
-      const isFreshSessionAfterGap =
-        signals.lastSelfLagSec !== null &&
-        sessionGapSec > 0 &&
-        signals.lastSelfLagSec >= sessionGapSec;
-      const fallbackText = isFreshSessionAfterGap
-        ? signals.recentPeerTexts.slice(-1).join("\n")
-        : [
-            ...signals.recentSelfReplies.slice(-3),
-            ...signals.recentPeerTexts.slice(-3),
-          ].join("\n");
+      const activeFallbackLines = [
+        ...signals.recentSelfReplies.slice(-3),
+        ...signals.recentPeerTexts.slice(-3),
+      ];
+      const fallbackText = (
+        activeFallbackLines.length > 0 ? activeFallbackLines : signals.languageSampleTexts
+      ).join("\n");
       const rawFeatures = rawUserProse ? analyzeUserStyle(rawUserProse) : null;
       const fallbackFeatures = analyzeUserStyle(fallbackText);
 
+      const allShortBubbles =
+        input.burstMessages.length >= 2 &&
+        rawUserProse.length <= 42 &&
+        input.burstMessages.every((m) => extractImmediatePeerUtterance(m).length <= 16);
       const userFeatures: UserStyleFeatures = rawFeatures
         ? {
             ...rawFeatures,
-            isShort: hasImages ? false : rawFeatures.isShort,
+            isShort: hasImages ? false : rawFeatures.isShort || allShortBubbles,
             languageHint:
               rawFeatures.languageHint === "other" &&
               fallbackFeatures.languageHint !== "other"
@@ -1159,15 +1228,6 @@ export class SuggestSessionPool {
         hasAttachedImages: hasImages,
       });
 
-      const recentRepliesForLint = [
-        ...signals.recentSelfReplies,
-        ...input.recentCandidates,
-      ].slice(-8);
-      const antiRepeatHooks = extractRecentAssistantHooks(
-        recentRepliesForLint,
-        signals.recentPeerTexts,
-      );
-
       const targetModelId =
         hasImages && this.config.llm.visionModel
           ? this.config.llm.visionModel
@@ -1185,17 +1245,6 @@ export class SuggestSessionPool {
         entry.session.setThinkingLevel(desiredThinking as never);
       }
 
-      const hintKey = input.sourceTarget.toLowerCase();
-      this.turnHints.set(hintKey, {
-        sourceTarget: input.sourceTarget,
-        sourceDisplayName: input.sourceDisplayName,
-        candidateCount: this.config.style.candidateCount,
-        hasAttachedImages: hasImages,
-        turnDynamics: dynamics.kind,
-        turnDirective: dynamics.directive,
-        antiRepeatHooks,
-      });
-
       const envelopePrompt = formatPeerWeChatEnvelope({
         targetAlias: input.sourceTarget,
         displayName: input.sourceDisplayName,
@@ -1204,142 +1253,129 @@ export class SuggestSessionPool {
         timeZone: this.config.style.timeZone,
       });
 
-      const existingIdsBefore = new Set(
-        entry.sessionManager.getEntries().map((e) => e.id),
-      );
-
+      const hintKey = input.sourceTarget.toLowerCase();
       const targetCount = this.config.style.candidateCount;
-      const maxAttempts = 1 + this.config.style.maxRepairAttempts;
-      let bestPool: ReplyCandidate[] = [];
+      const maxSlotAttempts = 1 + this.config.style.maxRepairAttempts;
+      const collectedCandidates: ReplyCandidate[] = [];
       let bestImageSummary: string | null = null;
       let repaired = false;
-      let attemptsUsed = 0;
-      let userBurstEntryId: string | null = null;
+      let maxAttemptsUsed = 1;
       let succeeded = false;
 
       try {
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          attemptsUsed = attempt;
-          const rawOutput =
-            attempt === 1
-              ? await this.promptWithTimeout(
-                  entry.session,
-                  envelopePrompt,
-                  piImages,
-                  this.config.llm.timeoutMs,
-                )
-              : await this.promptWithTimeout(
-                  entry.session,
-                  this.buildRepairPrompt(
-                    targetCount,
-                    hasImages && !bestImageSummary,
-                    bestPool,
-                    combinedPeerText,
-                    userFeatures,
-                    signals.recentPeerTexts,
-                    recentRepliesForLint,
-                  ),
-                  [],
-                  this.config.llm.timeoutMs,
-                );
-
-          if (attempt === 1) {
-            userBurstEntryId = this.findAppendedUserEntryId(
-              entry.sessionManager,
-              existingIdsBefore,
-            );
+        for (let slotIdx = 0; slotIdx < targetCount; slotIdx++) {
+          if (slotIdx > 0 && input.shouldAbort?.()) {
+            throw new Error("Draft aborted");
           }
+          this.rewindEntryToTrunk(entry, baseLeafId);
 
-          const parsed = parseSuggestResponseFromRawOutput(rawOutput, targetCount);
-          if (hasImages && parsed.imageSummary && !bestImageSummary) {
-            bestImageSummary = parsed.imageSummary;
-          }
+          const slotAngle = DEFAULT_SLOT_ANGLES[slotIdx] ?? `opt${slotIdx + 1}`;
+          let bestSlotCandidate: ReplyCandidate | null = null;
+          let lastIssues: LintIssue[] = [];
 
-          const effectivePeerText = bestImageSummary
-            ? `${combinedPeerText}\n${bestImageSummary}`
-            : combinedPeerText;
-          const evalResult = evaluateCandidates(parsed.candidates, {
-            style: this.config.style,
-            expectedCount: targetCount,
-            userFeatures,
-            combinedPeerText: effectivePeerText,
-            recentPeerTexts: signals.recentPeerTexts,
-            recentCandidates: recentRepliesForLint,
-          });
-
-          bestPool = mergeCandidatePools(bestPool, evalResult.evaluated);
-
-          if (evalResult.accepted.length >= targetCount) {
-            succeeded = true;
-            return {
-              candidates: evalResult.accepted.slice(0, targetCount),
-              imageSummary: bestImageSummary,
-              userFeatures,
+          for (let attempt = 1; attempt <= maxSlotAttempts; attempt++) {
+            const needsImageSummary = hasImages && !bestImageSummary;
+            this.turnHints.set(hintKey, {
+              sourceTarget: input.sourceTarget,
+              sourceDisplayName: input.sourceDisplayName,
+              candidateCount: targetCount,
+              hasAttachedImages: hasImages,
+              needsImageSummary,
+              burstMessageCount: input.burstMessages.length,
               turnDynamics: dynamics.kind,
-              attempts: attempt,
-              repaired: attempt > 1,
-              trunkLeafId: this.finalizeDraftBranch(
-                entry,
-                baseLeafId,
-                userBurstEntryId,
-                Boolean(input.ephemeralOnly),
-                hasImages,
-                bestImageSummary,
-                input,
-                attachedImageKeys,
-                anchorTsSec,
-              ),
-              activeTools: entry.session.getActiveToolNames(),
-            };
+              turnDirective: dynamics.directive,
+              recentSelfContextNote: dynamics.recentSelfContextNote,
+              antiRepeatHooks: [],
+              anchorTimestampMs: anchorTsSec > 0 ? anchorTsSec * 1000 : undefined,
+            });
+
+            const rawOutput =
+              attempt === 1
+                ? await this.promptWithTimeout(
+                    entry.session,
+                    envelopePrompt,
+                    piImages,
+                    this.config.llm.timeoutMs,
+                  )
+                : await this.promptWithTimeout(
+                    entry.session,
+                    this.buildSingleReplyRepairPrompt({
+                      issues: lastIssues,
+                      needsImageSummary,
+                    }),
+                    [],
+                    this.config.llm.timeoutMs,
+                  );
+
+            const parsed = parseSingleReplyFromRawOutput(rawOutput, slotIdx);
+            if (hasImages && parsed.imageSummary && !bestImageSummary) {
+              bestImageSummary = parsed.imageSummary;
+            }
+
+            const effectivePeerText = bestImageSummary
+              ? `${combinedPeerText}\n${bestImageSummary}`
+              : combinedPeerText;
+            const evaluated = evaluateSingleCandidate(parsed.text, {
+              angle: slotAngle,
+              style: this.config.style,
+              userFeatures,
+              combinedPeerText: effectivePeerText,
+              recentPeerTexts: signals.recentPeerTexts,
+              recentSelfReplies: signals.recentSelfReplies,
+            });
+
+            if (attempt > 1) {
+              repaired = true;
+              maxAttemptsUsed = Math.max(maxAttemptsUsed, attempt);
+            }
+
+            if (evaluated) {
+              if (
+                !bestSlotCandidate ||
+                evaluated.issues.length < bestSlotCandidate.issues.length
+              ) {
+                bestSlotCandidate = evaluated;
+              }
+              if (evaluated.issues.length === 0) {
+                break;
+              }
+              lastIssues = evaluated.issues;
+            } else {
+              lastIssues = [{ code: "empty_reply", message: "回复清洗后为空" }];
+            }
           }
 
-          if (attempt < maxAttempts) {
-            repaired = true;
+          if (bestSlotCandidate) {
+            collectedCandidates.push(bestSlotCandidate);
           }
         }
 
-        const effectivePeerText = bestImageSummary
-          ? `${combinedPeerText}\n${bestImageSummary}`
-          : combinedPeerText;
-        const ranked = [...bestPool].sort((a, b) => a.issues.length - b.issues.length);
-        const finalSelection: ReplyCandidate[] = [];
-        for (const cand of ranked) {
-          if (finalSelection.length >= targetCount) break;
-          if (
-            finalSelection.some(
-              (x) =>
-                candidateSimilarity(x.text, cand.text) >= 0.72 ||
-                findRepeatedPhrases(cand.text, [x.text], effectivePeerText).length > 0,
-            )
-          ) {
-            continue;
-          }
-          finalSelection.push(cand);
-        }
-
-        if (finalSelection.length === 0) {
+        if (collectedCandidates.length === 0) {
           throw new Error("Failed to produce any valid Poke-style reply candidates");
         }
 
+        this.finalizeDraftBranch(
+          entry,
+          baseLeafId,
+          Boolean(input.ephemeralOnly),
+          hasImages,
+          bestImageSummary,
+          input,
+          attachedImageKeys,
+          anchorTsSec,
+        );
+        if (!this.inMemoryOnly && !input.ephemeralOnly) {
+          await this.maybeRotateBoundedTree(entry).catch(() => {});
+        }
         succeeded = true;
         return {
-          candidates: finalSelection,
+          candidates: collectedCandidates,
           imageSummary: bestImageSummary,
           userFeatures,
           turnDynamics: dynamics.kind,
-          attempts: attemptsUsed,
+          attempts: maxAttemptsUsed,
           repaired,
-          trunkLeafId: this.finalizeDraftBranch(
-            entry,
-            baseLeafId,
-            userBurstEntryId,
-            Boolean(input.ephemeralOnly),
-            hasImages,
-            bestImageSummary,
-            input,
-            attachedImageKeys,
-            anchorTsSec,
-          ),
+          trunkLeafId: entry.trunkLeafId,
           activeTools: entry.session.getActiveToolNames(),
         };
       } finally {
@@ -1348,50 +1384,32 @@ export class SuggestSessionPool {
           entry.trunkLeafId = baseLeafId;
           this.rewindEntryToTrunk(entry, baseLeafId);
         } else if (!this.inMemoryOnly) {
-          if (!input.ephemeralOnly) {
-            await this.maybeRotateBoundedTree(entry).catch(() => {});
-          }
           await tightenSessionPermissions(entry.sessionManager.getSessionFile());
         }
       }
     });
   }
 
-  private buildRepairPrompt(
-    targetCount: number,
-    needsImageSummary: boolean,
-    pool: readonly ReplyCandidate[],
-    combinedPeerText: string,
-    userFeatures: UserStyleFeatures,
-    recentPeerTexts: string[],
-    recentCandidates: string[],
-  ): string {
-    const evalCheck = evaluateCandidates(
-      pool.map((p) => ({ angle: p.angle, text: p.text })),
-      {
-        style: this.config.style,
-        expectedCount: targetCount,
-        userFeatures,
-        combinedPeerText,
-        recentPeerTexts,
-        recentCandidates,
-      },
-    );
+  private buildSingleReplyRepairPrompt(opts: {
+    issues: readonly LintIssue[];
+    needsImageSummary: boolean;
+  }): string {
     const lines: string[] = [
-      `刚才的草稿未全部通过文风校验（需要 ${targetCount} 条零违规、互不雷同的单行短句）：`,
-      ...evalCheck.problems.map((p) => `- ${p}`),
-      needsImageSummary
-        ? "第一行先补上 `[画面: 10-50字客观概括画面事实与关键文字]`，随后换行输出候选。"
-        : "",
-      `请直接重写完整的 ${targetCount} 条纯文本单行微信短句，严禁用空行分隔，条与条之间必须且只能用单独一行 \`===\` 分隔，绝不输出 JSON、编号、引号或解释。`,
-    ].filter(Boolean);
+      "刚才这句草稿未通过口吻校验：",
+      ...opts.issues.map((x) => `- ${x.code}: ${x.message}`),
+    ];
+    if (opts.needsImageSummary) {
+      lines.push(
+        "第一行先补上 `[画面: 10-36字客观概括画面事实与关键文字]`，随后换行输出回复。",
+      );
+    }
+    lines.push("请直接重写 1 条自然口语短句回复（不要加编号、引号或任何解释）。");
     return lines.join("\n");
   }
 
   private finalizeDraftBranch(
     entry: SourceSessionEntry,
     baseLeafId: string | null,
-    userBurstEntryId: string | null,
     ephemeralOnly: boolean,
     hasImages: boolean,
     imageSummary: string | null,
@@ -1399,17 +1417,13 @@ export class SuggestSessionPool {
     attachedImageKeys: ReadonlySet<string>,
     anchorTsSec: number,
   ): string | null {
-    if (ephemeralOnly || !userBurstEntryId) {
-      entry.trunkLeafId = baseLeafId;
-      this.rewindEntryToTrunk(entry, baseLeafId);
+    this.rewindEntryToTrunk(entry, baseLeafId);
+    if (ephemeralOnly) {
       return entry.trunkLeafId;
     }
 
-    entry.sessionManager.branch(userBurstEntryId);
-    let nextTrunkLeaf = userBurstEntryId;
-
+    let lastAttachedImgIdx = -1;
     if (hasImages) {
-      let lastAttachedImgIdx = -1;
       for (let i = input.burstMessages.length - 1; i >= 0; i--) {
         const it = input.burstMessages[i];
         if (
@@ -1420,24 +1434,37 @@ export class SuggestSessionPool {
           break;
         }
       }
-      const compactLines = input.burstMessages
-        .map((m, idx) =>
-          renderWeChatMessageText(m, {
-            imageSummary: idx === lastAttachedImgIdx ? imageSummary : null,
-          }),
-        )
-        .filter(Boolean);
-      const compactEnvelope = formatPeerWeChatEnvelope({
-        targetAlias: input.sourceTarget,
-        displayName: input.sourceDisplayName,
-        lines: compactLines,
-        timestampSec: anchorTsSec,
-        timeZone: this.config.style.timeZone,
-      });
-      nextTrunkLeaf = entry.sessionManager.appendContextEdit(userBurstEntryId, {
-        content: [{ type: "text", text: compactEnvelope }],
-      });
     }
+
+    const compactLines = input.burstMessages
+      .map((m, idx) =>
+        renderWeChatMessageText(m, {
+          imageSummary: hasImages && idx === lastAttachedImgIdx ? imageSummary : null,
+          imageUnloaded:
+            hasImages &&
+            m.kind === "image" &&
+            attachedImageKeys.size > 0 &&
+            !attachedImageKeys.has(m.key),
+        }),
+      )
+      .filter(Boolean);
+    if (compactLines.length === 0) {
+      return entry.trunkLeafId;
+    }
+
+    const compactEnvelope = formatPeerWeChatEnvelope({
+      targetAlias: input.sourceTarget,
+      displayName: input.sourceDisplayName,
+      lines: compactLines,
+      timestampSec: anchorTsSec,
+      timeZone: this.config.style.timeZone,
+    });
+    const tsMs = anchorTsSec > 0 ? anchorTsSec * 1000 : Date.now();
+    const nextTrunkLeaf = entry.sessionManager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: compactEnvelope }],
+      timestamp: tsMs,
+    } as never);
 
     markCanonicalTrunkLeaf(entry.sessionManager, baseLeafId, nextTrunkLeaf);
     entry.trunkLeafId = nextTrunkLeaf;
@@ -1485,6 +1512,41 @@ export class SuggestSessionPool {
     });
   }
 
+  async restoreCanonicalTrunk(opts: {
+    sourceTarget: string;
+    sourceDisplayName: string;
+    trunkLeafId: string | null;
+  }): Promise<string | null> {
+    const entry = await this.getOrCreateSourceSession(
+      opts.sourceTarget,
+      opts.sourceDisplayName,
+      opts.trunkLeafId,
+    );
+    return entry.lock(async () => {
+      const prevLeaf = entry.trunkLeafId;
+      if (
+        prevLeaf &&
+        prevLeaf !== opts.trunkLeafId &&
+        entry.sessionManager.getEntry(prevLeaf) &&
+        entry.sessionManager.getLabel(prevLeaf) === CANONICAL_TRUNK_LABEL
+      ) {
+        entry.sessionManager.appendLabelChange(prevLeaf, undefined);
+      }
+      if (opts.trunkLeafId && entry.sessionManager.getEntry(opts.trunkLeafId)) {
+        markCanonicalTrunkLeaf(entry.sessionManager, null, opts.trunkLeafId);
+        entry.trunkLeafId = opts.trunkLeafId;
+        entry.session.refreshContext();
+      } else {
+        entry.trunkLeafId = null;
+        this.rewindEntryToTrunk(entry, null);
+      }
+      if (!this.inMemoryOnly) {
+        await tightenSessionPermissions(entry.sessionManager.getSessionFile());
+      }
+      return entry.trunkLeafId;
+    });
+  }
+
   async resetSourceSession(sourceTarget: string): Promise<void> {
     const key = sourceTarget.toLowerCase();
     const existingPromise = this.sessions.get(key);
@@ -1527,6 +1589,7 @@ export async function generatePokeSuggestions(input: {
   burstMessages: WeChatMessageItem[];
   recentMessages?: StoredContextMessage[];
   recentCandidates?: string[];
+  recentCandidateEntries?: StoredCandidateEntry[];
   images?: IncomingImageAttachment[];
   style: WeChatSuggestStyleConfig;
   llm: WeChatSuggestLlmConfig;
@@ -1572,10 +1635,10 @@ export async function generatePokeSuggestions(input: {
     },
     polling: {
       bootstrap: "latest",
-      pollIntervalMs: 4000,
+      pollIntervalMs: 2500,
       maxBackoffMs: 30_000,
-      debounceMs: 8000,
-      maxDebounceMs: 20_000,
+      debounceMs: 15_000,
+      maxDebounceMs: 45_000,
       skipLowSignalAck: true,
       readLimit: 50,
       fresh: false,
@@ -1609,6 +1672,7 @@ export async function generatePokeSuggestions(input: {
       sourceDisplayName: input.sourceDisplayName,
       burstMessages: input.burstMessages,
       recentCandidates: input.recentCandidates ?? [],
+      recentCandidateEntries: input.recentCandidateEntries,
       images: input.images,
       trunkLeafId,
       ephemeralOnly: isEphemeral,

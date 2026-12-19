@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  DEFAULT_POKE_CONFIG,
+  loadConfigSync,
+  resolveEffectivePokeConfig,
+} from "../config.ts";
 
 export type BootstrapMode = "latest" | "from_zero";
 export type ReasoningEffort =
@@ -54,6 +59,7 @@ export interface WeChatSuggestLlmConfig {
 
 export interface WeChatSuggestStyleConfig {
   persona: string | null;
+  inheritDefaultPersona?: boolean;
   agentDir: string;
   allowWebSearch: boolean;
   userProfilePath?: string | null;
@@ -102,13 +108,14 @@ export interface WeChatSuggestConfig {
   delivery: WeChatSuggestDeliveryConfig;
 }
 
-export const DEFAULT_SUGGEST_PERSONA = "poke-friend";
+export const DEFAULT_SUGGEST_PERSONA = DEFAULT_POKE_CONFIG.persona ?? "perlica";
 
 const HTTP_SCHEME = ["ht", "tp://"].join("");
 const TARGET_ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const TOKEN_RE = /^[\x21-\x7e]+$/;
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
 const EXPLICIT_NONE_PERSONA_VALUES = new Set(["none", "off"]);
+const INHERIT_PERSONA_VALUES = new Set(["default", "inherit"]);
 const REASONING_EFFORTS = new Set<ReasoningEffort>([
   "none",
   "minimal",
@@ -276,17 +283,22 @@ function reqTargetAlias(raw: unknown, label: string): string {
   return raw.trim();
 }
 
-function parseSuggestPersonaValue(
+function parseSuggestPersonaOption(
   raw: unknown,
-  fallback: string | null | undefined,
-): string | null | undefined {
-  if (raw === undefined) return fallback;
-  if (raw === null) return DEFAULT_SUGGEST_PERSONA;
-  if (typeof raw !== "string") return fallback;
+): { mode: "inherit" } | { mode: "explicit"; persona: string | null } {
+  if (raw === undefined || raw === null) return { mode: "inherit" };
+  if (typeof raw !== "string") {
+    throw new Error("persona must be a string or null");
+  }
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.toLowerCase() === "default") return DEFAULT_SUGGEST_PERSONA;
-  if (EXPLICIT_NONE_PERSONA_VALUES.has(trimmed.toLowerCase())) return null;
-  return trimmed;
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || INHERIT_PERSONA_VALUES.has(lower)) {
+    return { mode: "inherit" };
+  }
+  if (EXPLICIT_NONE_PERSONA_VALUES.has(lower)) {
+    return { mode: "explicit", persona: null };
+  }
+  return { mode: "explicit", persona: trimmed };
 }
 
 function parseReasoningEffort(raw: unknown): ReasoningEffort | undefined {
@@ -553,11 +565,13 @@ export function parseWeChatSuggestConfig(
         typeof entry.displayName === "string" && entry.displayName.trim()
           ? entry.displayName.trim()
           : target;
-      const sourcePersona = parseSuggestPersonaValue(entry.persona, undefined);
+      const sourcePersonaOpt = parseSuggestPersonaOption(entry.persona);
       sources.push({
         target,
         displayName,
-        ...(sourcePersona !== undefined ? { persona: sourcePersona } : {}),
+        ...(sourcePersonaOpt.mode === "explicit"
+          ? { persona: sourcePersonaOpt.persona }
+          : {}),
       });
     }
   } else {
@@ -591,10 +605,10 @@ export function parseWeChatSuggestConfig(
   const bootstrap: BootstrapMode =
     bootstrapRaw === "from_zero" || bootstrapRaw === "latest" ? bootstrapRaw : "latest";
 
-  const debounceMs = clampInt(rawPolling.debounceMs, 8000, 0, 60_000);
+  const debounceMs = clampInt(rawPolling.debounceMs, 15_000, 0, 60_000);
   const maxDebounceMs = Math.max(
     debounceMs,
-    clampInt(rawPolling.maxDebounceMs, 20_000, 0, 120_000),
+    clampInt(rawPolling.maxDebounceMs, 45_000, 0, 180_000),
   );
 
   const stateFile =
@@ -612,7 +626,12 @@ export function parseWeChatSuggestConfig(
       ? resolveMaybeRelative(raw.sessionDir, opts.baseDir ?? resolvedAgentDir)
       : join(resolvedAgentDir, "sessions", "wechat-suggest");
 
-  const persona = parseSuggestPersonaValue(rawStyle.persona, DEFAULT_SUGGEST_PERSONA) ?? null;
+  const stylePersonaOpt = parseSuggestPersonaOption(rawStyle.persona);
+  const inheritDefaultPersona = stylePersonaOpt.mode === "inherit";
+  const persona =
+    stylePersonaOpt.mode === "explicit"
+      ? stylePersonaOpt.persona
+      : loadConfigSync(resolvedAgentDir).config.persona;
 
   let userProfilePath: string | null | undefined;
   if (rawStyle.userProfilePath === null) {
@@ -684,6 +703,7 @@ export function parseWeChatSuggestConfig(
     },
     style: {
       persona,
+      inheritDefaultPersona,
       agentDir: resolvedAgentDir,
       allowWebSearch: optBool(rawStyle.allowWebSearch, true),
       userProfilePath,
@@ -698,7 +718,7 @@ export function parseWeChatSuggestConfig(
     },
     polling: {
       bootstrap,
-      pollIntervalMs: clampInt(rawPolling.pollIntervalMs, 4000, 500, 120_000),
+      pollIntervalMs: clampInt(rawPolling.pollIntervalMs, 2500, 500, 120_000),
       maxBackoffMs: clampInt(rawPolling.maxBackoffMs, 30_000, 2000, 300_000),
       debounceMs,
       maxDebounceMs,
@@ -719,6 +739,30 @@ export function parseWeChatSuggestConfig(
       includeAngleHintInSummary: optBool(rawDelivery.includeAngleHintInSummary, false),
     },
   };
+}
+
+export function resolveEffectiveSourcePersona(
+  config: Pick<WeChatSuggestConfig, "agentDir" | "wechat" | "style">,
+  sourceTarget?: string,
+): string | null {
+  const target = (sourceTarget || config.wechat.sourceTarget || "").trim();
+  if (target) {
+    const lower = target.toLowerCase();
+    const matched = config.wechat.sources.find(
+      (s) => s.target.toLowerCase() === lower,
+    );
+    if (matched && matched.persona !== undefined) {
+      return matched.persona;
+    }
+  }
+  if (config.style.inheritDefaultPersona === false) {
+    return config.style.persona;
+  }
+  const pokeCfg = loadConfigSync(config.agentDir).config;
+  const scopeKey = target
+    ? `wechat:private:${target.toLowerCase()}`
+    : "local:default";
+  return resolveEffectivePokeConfig(pokeCfg, scopeKey).persona;
 }
 
 export function loadWeChatSuggestConfig(configPath?: string): WeChatSuggestConfig {

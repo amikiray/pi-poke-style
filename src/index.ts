@@ -2075,7 +2075,7 @@ export default function pokeStyleExtension(
       previousIssues: shadowMode ? [] : convState.previousIssues,
       recentReplies: shadowMode ? [] : convState.recentReplies,
       recentUserTexts: convState.recentUserTexts,
-      platform: shadowMode ? null : deliveryPlatform,
+      platform: deliveryPlatform,
       platformBubbles,
       progressBubbles: shadowMode ? false : turnProgressBubbles,
       localTime: timeCtx.bucketLine,
@@ -2084,7 +2084,7 @@ export default function pokeStyleExtension(
       memoryDir: hasExternalMemory ? undefined : extOptions?.agentDir,
     });
 
-    if (lastUserFeatures?.text) {
+    if (!shadowMode && lastUserFeatures?.text) {
       convState.recentUserTexts.push(lastUserFeatures.text);
       if (convState.recentUserTexts.length > 4) {
         convState.recentUserTexts = convState.recentUserTexts.slice(-4);

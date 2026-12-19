@@ -27,6 +27,28 @@ const LIST_LINE_RE = /^\s*(?:[-*•]|\d+[.)])\s+/;
 const FRAME_OR_PREDICATE_CHAR_RE =
   /[我你他她它咱别不没莫勿再先可要会能敢肯还就都真太更最总又也只才偏把被让叫给连替跟向往对想说讲问看瞧盯吃喝拿抓抱夹欠收算是有在来去]/u;
 
+const USER_FOOD_TOPIC_RE =
+  /吃|饭|饿|餐|粥|火锅|烧烤|奶茶|咖啡|宵夜|夜宵|外卖|食堂|下馆子|点啥|面条|泡面|方便面|牛肉面|拉面|拌面|汤面|炒面|热干面|刀削面|炸酱面|阳春面|云吞面|车仔面|意面|米粉|螺蛳粉|酸辣粉|河粉|米线|粉丝汤|买菜|做菜|点菜|炒菜|青菜|冒菜|卤菜|烤肉|吃肉|红烧肉|五花肉|牛肉|羊肉|猪肉|鸡肉|汉堡|披萨|零食|甜点/u;
+const USER_REAL_AILMENT_OR_SLEEP_RE =
+  /发烧|感冒|生病|头疼|胃疼|嗓子疼|不舒服|医院|吃药|好困|太困|犯困|熬夜|失眠|刚醒|刚睡醒|起不来/u;
+const UNSOLICITED_MEAL_NAGGING_RE =
+  /(?:午饭|晚饭|早饭)(?:还)?没(?:吃|解决)[^\n。！？!?]{0,12}(?:吃|垫)|(?:先|快|赶紧)去吃(?:点|口|午饭|晚饭|早饭|饭)|记得(?:按时)?吃饭|别饿着/u;
+const UNSOLICITED_BEDSIDE_CARE_RE =
+  /醒了就好|别急着起身|慢点起身|别起太猛|多喝(?:点)?热水|注意(?:身体|休息|保暖)/u;
+const USER_ZUOQI_TYPO_RE = /惊[做作]起/u;
+const FORCED_ZUOQI_PUN_RE = /[做作]起活|病中[^\n]{0,8}[做作]活/u;
+const USER_BUYAO_SLANG_RE = /补药/u;
+const USER_REAL_MEDICINE_RE = /中药|西药|吃药|喝药|药方|汤药|开药/u;
+const FORCED_BUYAO_PUN_RE =
+  /补药[^\n]{0,8}(?:吃|喝|苦|方|汤|补身体)|(?:喝|吃|熬|开)[^\n]{0,6}补药/u;
+const STALE_RENYIXIA_RE = /你忍一下/u;
+const STALE_ROLEPLAY_NAWOZOU_RE =
+  /(?:^|[，,。！？!?\n\s])[\u4e00-\u9fffA-Za-z0-9]{1,10}[:：]\s*那我走[?？~～。.]*$/u;
+const STALE_PRICE_MY_FAULT_RE =
+  /不是(?:它|这.{0,4}|东西|价格)的缺点[，,\s]*是我的缺点/u;
+const FORCED_SCENERY_PERSONIFICATION_RE =
+  /(?:雪|雨|太阳|冷空气)(?:估计|大概|可能|八成|看来)?(?:堵在路上|跟.{1,8}比较熟|先把.{1,6}位置.{0,4}占了|路过.{1,8}(?:直接)?绕道|自己(?:在)?忙)|朋友圈的雪[^\n。！？!?]{0,6}敬业|树(?:是)?一点(?:也|都)?没打算配合/u;
+
 const COMMON_3CHAR_GLUE = new Set([
   "是不是",
   "不知道",
@@ -238,6 +260,71 @@ export function lintReply(text: string, options: LintOptions = {}): LintIssue[] 
         code: "mixed_en_title",
         message: "纯中文对话里夹杂了英文称呼 Administrator，中文里用“你”或自然称“管理员”",
       });
+    }
+
+    if (
+      !userRaw.includes("忍一下") &&
+      STALE_RENYIXIA_RE.test(conversationalProse)
+    ) {
+      issues.push({
+        code: "stale_meme_cliche",
+        message: "硬套不合时宜的擦边老梗“你忍一下”，改成平实自然口语",
+      });
+    } else if (
+      !userRaw.includes("那我走") &&
+      STALE_ROLEPLAY_NAWOZOU_RE.test(conversationalProse)
+    ) {
+      issues.push({
+        code: "stale_meme_cliche",
+        message: "硬套“XX：那我走？”过时小品剧本格式，改成第一人称自然短句",
+      });
+    } else if (
+      !userRaw.includes("我的缺点") &&
+      STALE_PRICE_MY_FAULT_RE.test(conversationalProse)
+    ) {
+      issues.push({
+        code: "stale_meme_cliche",
+        message: "套用陈年营销号文案“贵不是它的缺点是我的缺点”，改成具体实在的经验判断或顺手接话",
+      });
+    }
+
+    if (FORCED_SCENERY_PERSONIFICATION_RE.test(conversationalProse)) {
+      issues.push({
+        code: "forced_personification",
+        message: "把雨雪树木硬拗成童话拟人段子，改成平实具体的事实或日常大白话",
+      });
+    }
+
+    if (userRaw.trim()) {
+      if (!USER_FOOD_TOPIC_RE.test(userRaw) && UNSOLICITED_MEAL_NAGGING_RE.test(conversationalProse)) {
+        issues.push({
+          code: "nagging_caretaker",
+          message: "对方没聊吃饭却主动催饭叮嘱，去掉家长式催饭，直接接对方的话题或梗",
+        });
+      } else if (
+        !USER_REAL_AILMENT_OR_SLEEP_RE.test(userRaw) &&
+        UNSOLICITED_BEDSIDE_CARE_RE.test(conversationalProse)
+      ) {
+        issues.push({
+          code: "nagging_caretaker",
+          message: "把夸张玩梗当成真病号或刚睡醒去护工式安抚，改成顺梗接下句或冷面吐槽",
+        });
+      }
+      if (USER_ZUOQI_TYPO_RE.test(userRaw) && FORCED_ZUOQI_PUN_RE.test(conversationalProse)) {
+        issues.push({
+          code: "forced_typo_pun",
+          message: "抠输入法同音错字硬造谐音烂梗，直接按原梗“垂死病中惊坐起”对暗号接下句",
+        });
+      } else if (
+        USER_BUYAO_SLANG_RE.test(userRaw) &&
+        !USER_REAL_MEDICINE_RE.test(userRaw) &&
+        FORCED_BUYAO_PUN_RE.test(conversationalProse)
+      ) {
+        issues.push({
+          code: "forced_typo_pun",
+          message: "把“补药（不要）”输入法谐音当真补药硬造烂梗，直接按“不要”原意自然接话",
+        });
+      }
     }
 
     if (!hasCodeBlock && options.recentReplies && options.recentReplies.length > 0) {

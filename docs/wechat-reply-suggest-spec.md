@@ -186,38 +186,26 @@ pi-poke-style/
 4. **会话树体积有界滚动**：
    - 当单源 JSONL 总条目数 `sessionManager.getEntryCount() > maxSessionEntries`（默认 `400`）时，提取主干最近 `24` 条真实 `user`/`assistant` 消息无缝重建新会话树并原子替换旧文件，确保长期常驻内存与磁盘恒定有界。
 
-### 4.3 第一人称熟人冷面人设（`personas/poke-friend.md`）与隐私安全记忆切片
+### 4.3 默认人格同源继承与隐私安全记忆切片
 
-1. **内置 `poke-friend` 代笔人设（解耦角色设定与中文冷面语感）**：
-   - 新增 `personas/poke-friend.md` 作为 `wechat-suggest` 默认激活人设（可通过 `style.persona` 或 `poke-style.json` 的 `scopes["wechat:private:<target>"].persona` 按联系人覆盖）：
-     - `<identity>`：明确当前是以**现实微信私聊中的「我」本人**第一人称给熟人朋友回消息——零 AI 助手身份、零虚构世界观名词（严禁出现帝江号、终末地、管理员、黎博利等角色设定词）、严禁替「我」凭空揽活或编造不存在的共同经历，完全继承主干历史中「我」已表达的立场与口吻。
-     - `<character>`：与私聊主栈**同源共享**全部中文冷面留白准则——熟人平视的「你」、冷面顺杆接话点到即止、拒绝「第一句复述铺垫 + 第二句抖包袱升华」的 AI 段子手模板、看到搞笑截图/离谱转述绝不带书名号解释笑点、日常琐事接短大白话不硬凹金句、半夜不催睡不当爹味家长、精准感知时间与餐点错位、聊吃喝只说普通名字绝不写美食点评文案。
+1. **默认继承 `poke-style.json` 全局与作用域人格**：
+   - 当 `wechat-suggest.json` 中 `style.persona` 为 `null`、未设置或 `"default"` / `"inherit"` 时，直接继承 `agentDir/poke-style.json` 配置的默认人格（默认 `"perlica"`，以及 `poke-style.json` 中针对 `wechat:private:<target>` 的 `scopes` 覆盖），与 `pi-telegram` 私聊保持 100% 同源人格与语感；同时保留内置 `personas/poke-friend.md`，供有需要时通过 `style.persona` 或单源 `sources[i].persona` 显式指定。
 2. **只读安全记忆切片（`drafter-ext.ts`）**：
-   - 内联扩展在 `before_agent_start` 中通过 `pi-scoped-memory` 同款 `<scoped_memory>` 结构只读注入两项安全数据：
+   - 内联扩展在 `before_agent_start` 中通过 `pi-scoped-memory` 同款 `<scoped_memory>` 结构只读注入安全 L0 切片：
      - `<amrRepoDir>/scopes/<namespace>/USER.md`：主人定义的聊天回复审美、接梗尺度与句长偏好（物理跳过 `users/<owner>.md` 私密档案）；
-     - `<amrRepoDir>/scopes/<namespace>/wechat-private-<target>/MEMORY.md`：该联系人的持久关系背景与相处默契（若存在）。
+     - `<amrRepoDir>/scopes/<namespace>/wechat-private-<target>/MEMORY.md` 及可选 `personas/<personaId>.md`：该联系人的持久关系背景与相处默契（若存在）。
 
-### 4.4 零 JSON 税的纯文本 `===` 三候选协议
+### 4.4 与 `pi-telegram` 私聊完全一致的三次独立单回复通道
 
-彻底废除 JSON 输出格式与 `warm` / `wit` / `direct` 显式标签字段。内联扩展 `drafter-ext.ts` 在 System Prompt 末尾注入轻量 `<wechat_suggest_contract>`：
+彻底废除 JSON 输出格式以及单次补全强凑 3 个 `===` 差异化切面的元提示词契约，每条候选直接走与 `pi-telegram` 私聊一致的单条自然回复通道：
 
-- **输出形态**：像真人在微信输入框里直接打字一样，连续给出 **3 条不同切入点**的候选回复，条与条之间仅用单独一行 `===` 分隔，绝不输出 JSON、绝不加编号/前缀/引号/Markdown/解释文字：
-  ```text
-  行啊，你几点能到，我想吃点热乎的
-  ===
-  你这算盘我在十公里外都听见了，说吧想蹭啥
-  ===
-  可以，七点左右？你有想吃的店吗
-  ```
-- **隐式三维张力（不输出标签名，仅体现在字里行间）**：
-  1. **顺接生活实感**：顺着对方话头自然接半句实话、默契吐槽或给个台阶；
-  2. **冷面顺杆调侃**：点到即止的冷幽默、反讽或顺杆往上捧半句，不解释笑点；
-  3. **干脆表态推进**：利落给结论、明确立场或把具体安排往前推半步，不连环追问。
-- **解析、净化与同分支单次修复**：
-  - 按 `/^\s*={3,}\s*$/m` 切分（若模型偶发漏写 `===` 但按空行产出了恰好 3 段独立单行短句，支持安全回退切分）；
-  - 逐条经过 `cleanSanitizedOutboundText` → 前缀/外层引号剥离 → `richMarkdownToPlainText` → `normalizeChinesePunctuation` + `stripTrailingChatPeriod`；
-  - 逐条执行 `lintReply`（拦截客服腔 `bot_*`、敬语 `formal_nin`、破折号、直角引号、未经先发的 Emoji、复用对方 Emoji、短消息长回及跨轮句式自复读 `self_repeat`）与候选间二元组重叠度去重（Jaccard `< 0.72` 且无 `findRepeatedPhrases` 撞车）；
-  - 若合格候选不足 3 条，在同一拟稿旁路分支上发送 1 条极简口语修复提示（点明具体违规项，保留已合格候选），重写后立即回切 `trunkLeafId`。
+- **三次独立主干分叉采样**：
+  - 对同一批防抖合并后的来信 `burstEnvelope`，从同一主干锚点 `baseLeafId` 依次分叉执行 `candidateCount`（默认 `3`）次独立的单轮回复生成；
+  - 每次采样前均调用 `rewindEntryToTrunk(entry, baseLeafId)` 切回真值主干锚点，3 次采样彼此完全隔离、互不可见，且无文本回合的额外元指令干扰（仅首轮含附图时提取一行 `[画面: ...]` 供主干无图摘要归档）；
+  - 全部采样结束后统一回切 `baseLeafId`，仅把真实来信写入 `canonical_trunk`。
+- **允许输出相同候选与单槽位独立校验修复**：
+  - 不做跨候选相似度或短语去重——当接头暗号或定型梗（如「垂死病中惊坐起」→「笑问客从何处来」）在多次独立采样中自然收敛到同一最佳回复时，原样保留全部 3 条并投递；
+  - 每个槽位独立经过 `cleanCandidateText` 净化与 `lintReply` 单条口吻校验（仅对齐主干真实已发 `self` 回复），若单条命中违规项且 `maxRepairAttempts > 0`，仅在该槽位旁路分支上单次重写后即刻回退主干。
 
 ### 4.5 `pi-wechat` Keep-Alive 传输复用与多模态防盲猜管线
 
@@ -263,7 +251,7 @@ pi-poke-style/
     "timeoutMs": 90000
   },
   "style": {
-    "persona": "poke-friend",
+    "persona": null,
     "allowWebSearch": true,
     "normalizePunctuation": true,
     "stripTrailingPeriod": true,
@@ -273,10 +261,10 @@ pi-poke-style/
   },
   "polling": {
     "bootstrap": "latest",
-    "pollIntervalMs": 4000,
+    "pollIntervalMs": 2500,
     "maxBackoffMs": 30000,
-    "debounceMs": 8000,
-    "maxDebounceMs": 20000,
+    "debounceMs": 15000,
+    "maxDebounceMs": 45000,
     "skipLowSignalAck": true,
     "readLimit": 50,
     "fresh": false,
@@ -300,8 +288,8 @@ pi-poke-style/
 
 1. **旧字段无感兼容**：v1 配置中的 `llm.modelsJsonPath`、`llm.temperature`、`llm.maxTokens`、`llm.visionMaxTokens`、`polling.sessionGapMinutes`、`polling.contextMaxChars`、`delivery.includeAngleHintInSummary` 在解析器中标记为兼容可选字段（不报 `unknown_key` 错误），升级无需手工改配置文件即可直接重启生效。
 2. **人设解析优先级**：
-   - `poke-style.json` 中针对 `wechat:private:<target>` 显式配置的 `scopes["wechat:private:<target>"].persona` 优先级最高（支持通过 `poke-ctl` 实时热切某位好友的代笔人设）；
-   - 其次为 `wechat-suggest.json` 中单源 `sources[i].persona` 或全局 `style.persona`（当 `style.persona` 为 `null` 或未填时，默认映射至内置 `"poke-friend"`，确保中文冷面 `<character>` 永远在线；若用户显式填 `"none"` 则回退至纯 `poke-style.md`）。
+   - `poke-style.json` 中针对 `wechat:private:<target>` 显式配置的 `scopes["wechat:private:<target>"].persona` 优先级最高（支持通过 `poke-ctl` 实时热切某位好友的人设）；
+   - 其次为 `wechat-suggest.json` 中显式配置的单源 `sources[i].persona` 或全局 `style.persona`（当 `style.persona` 为 `null`、未填或 `"default"` / `"inherit"` 时，直接继承 `poke-style.json` 全局默认人格如 `"perlica"`；若显式填 `"none"` / `"off"` 则回退至纯 `poke-style.md`）。
 3. **模型与推理挡位优先级**：
    - 默认使用 `llm.provider` + `llm.model`（未配置时继承 `agentDir/settings.json` 的 `defaultProvider` / `defaultModel`）与 `llm.reasoningEffort`（映射至 Pi `ThinkingLevel`，`"max"` 对应 `"xhigh"` / `"max"` 满血思考挡位）。
 
