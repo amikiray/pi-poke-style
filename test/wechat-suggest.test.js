@@ -2594,4 +2594,221 @@ describe("v2 audit regressions (P1-P3)", () => {
       );
     });
   });
+
+  it("holds pending bursts across extended desktop_unavailable sleep without burning retries or redrafting while asleep, coalesces new messages on wake, preempts on phone self-reply, and retries pre-boundary chat_opened failures", async () => {
+    await withTempDir(async (dir) => {
+      const messages = [];
+      const sentCalls = [];
+      let desktopAwake = false;
+      let transientChatOpenFailOnce = false;
+
+      await withMockOpenAiServer(
+        async (body) => {
+          const raw = JSON.stringify(body.messages);
+          if (raw.includes("下午喝杯咖啡吗")) {
+            return "行啊，正好去透透气";
+          }
+          return "刚醒看到，啥事";
+        },
+        async ({ baseUrl, recorded }) => {
+          const cfg = parseWeChatSuggestConfig(
+            {
+              agentDir: dir,
+              stateFile: join(dir, "state.json"),
+              cursorFile: join(dir, "cursors.json"),
+              sessionDir: join(dir, "sessions"),
+              wechat: {
+                agentUrl: "127.0.0.1:8765",
+                token: "tok_sleep_wait_12345",
+                sourceTarget: "alice",
+                sourceDisplayName: "alice",
+                sinkTarget: "suggest_sink",
+                fetchImages: false,
+              },
+              llm: { baseUrl, apiKey: "k", model: "m" },
+              polling: {
+                bootstrap: "from_zero",
+                debounceMs: 5000,
+                maxDebounceMs: 15_000,
+                maxBackoffMs: 30_000,
+              },
+              delivery: { sendGapMs: 0, busyRetryDelayMs: 5000 },
+            },
+            { baseDir: dir },
+          );
+
+          const client = new WeChatAgentClient({
+            wechat: cfg.wechat,
+            delivery: cfg.delivery,
+            sleepFn: instantSleep,
+            requestFn: async (req) => {
+              const path = new URL(req.url).pathname;
+              const body = req.body ? JSON.parse(req.body.toString("utf8")) : {};
+              if (path === "/v1/health") {
+                return jsonResp(200, {
+                  ok: true,
+                  version: "2.0.0",
+                  uptime_s: 3600,
+                  desktop: desktopAwake,
+                });
+              }
+              if (path === "/v1/messages/read") {
+                const filtered = messages.filter((m) => m.sort_seq > body.after_seq);
+                return jsonResp(200, {
+                  schema: 2,
+                  items: filtered,
+                  next_seq:
+                    filtered.length > 0 ? filtered[filtered.length - 1].sort_seq : body.after_seq,
+                  has_more: false,
+                  sync_ts: 1_766_200_500,
+                  db_mtime: 1_766_200_500,
+                  wal_applied: true,
+                });
+              }
+              if (path === "/v1/messages/send") {
+                sentCalls.push(body);
+                if (!desktopAwake) {
+                  return jsonResp(200, {
+                    status: "rejected",
+                    results: [
+                      {
+                        chat: body.chat,
+                        status: "rejected",
+                        reason: "desktop_unavailable",
+                        stage: "preflight",
+                      },
+                    ],
+                  });
+                }
+                if (transientChatOpenFailOnce) {
+                  transientChatOpenFailOnce = false;
+                  return jsonResp(200, {
+                    status: "failed",
+                    results: [
+                      {
+                        chat: body.chat,
+                        status: "failed",
+                        reason: "target_unverified",
+                        stage: "chat_opened",
+                      },
+                    ],
+                  });
+                }
+                return jsonResp(200, {
+                  status: "sent",
+                  results: [{ chat: body.chat, status: "sent", reason: null, stage: "verified" }],
+                });
+              }
+              return jsonResp(404, { error: { code: "not_found", retryable: false } });
+            },
+          });
+
+          let fakeNow = 1_766_200_000_000;
+          const runner = new WeChatSuggestRunner(cfg, {
+            client,
+            logger: silentLogger,
+            nowFn: () => fakeNow,
+            sleepFn: instantSleep,
+          });
+
+          try {
+            messages.push({
+              key: "svr:slp1",
+              sort_seq: 10,
+              ts: 1_766_200_000,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "早啊",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 6000;
+
+            for (let cycle = 0; cycle < 5; cycle++) {
+              const deferred = await runner.pollOnce();
+              assert.ok(deferred);
+              assert.equal(deferred.outcomes[0]?.reason, "desktop_unavailable");
+              assert.equal(runner.getPendingCount(), 1);
+              fakeNow += 35_000;
+            }
+            assert.equal(recorded.length, 3);
+
+            messages.push({
+              key: "svr:slp2",
+              sort_seq: 11,
+              ts: Math.floor(fakeNow / 1000),
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "下午喝杯咖啡吗",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 35_000;
+            assert.equal(await runner.pollOnce(), null);
+            assert.equal(recorded.length, 3);
+            assert.equal(runner.getPendingCount(), 2);
+
+            desktopAwake = true;
+            transientChatOpenFailOnce = true;
+            sentCalls.length = 0;
+            fakeNow += 35_000;
+            const retryablePreBoundary = await runner.pollOnce();
+            assert.ok(retryablePreBoundary);
+            assert.equal(retryablePreBoundary.outcomes[0]?.stage, "chat_opened");
+            assert.equal(recorded.length, 6);
+            assert.equal(runner.getPendingCount(), 2);
+
+            fakeNow += 10_000;
+            const deliveredOnWake = await runner.pollOnce();
+            assert.ok(deliveredOnWake);
+            assert.equal(recorded.length, 6);
+            assert.equal(sentCalls.length, 5);
+            assert.match(sentCalls[1].text, /早啊 \/ 下午喝杯咖啡吗/);
+            assert.equal(sentCalls[2].text, "行啊，正好去透透气");
+            assert.equal(runner.getPendingCount(), 0);
+
+            desktopAwake = false;
+            sentCalls.length = 0;
+            fakeNow += 60_000;
+            messages.push({
+              key: "svr:slp3",
+              sort_seq: 20,
+              ts: Math.floor(fakeNow / 1000),
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "alice",
+              text: "晚上吃啥",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 6000;
+            const deferred2 = await runner.pollOnce();
+            assert.ok(deferred2);
+            assert.equal(runner.getPendingCount(), 1);
+
+            fakeNow += 10_000;
+            messages.push({
+              key: "svr:self_phone",
+              sort_seq: 21,
+              ts: Math.floor(fakeNow / 1000),
+              kind: "text",
+              sender_role: "self",
+              sender_name: "我",
+              text: "吃火锅吧",
+              redacted: false,
+            });
+            desktopAwake = true;
+            sentCalls.length = 0;
+            assert.equal(await runner.pollOnce(), null);
+            assert.equal(runner.getPendingCount(), 0);
+            assert.equal(sentCalls.length, 0);
+          } finally {
+            await runner.stop();
+          }
+        },
+      );
+    });
+  });
 });
