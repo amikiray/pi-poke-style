@@ -713,6 +713,7 @@ describe("Embedded Pi SDK Shadow AgentSession, DAG Trunk/Branch & Privacy Sandbo
             assert.match(sysText, /<poke_style>/);
             assert.match(sysText, /Perlica \(佩丽卡\)/);
             assert.match(sysText, /WeChat delivery notes:/);
+            assert.match(sysText, /Reply only to the latest incoming message/);
             assert.doesNotMatch(sysText, /<wechat_suggest_contract>/);
             assert.doesNotMatch(sysText, /You are a coding assistant|<docs>/);
             assert.match(sysText, /偏好冷面留白/);

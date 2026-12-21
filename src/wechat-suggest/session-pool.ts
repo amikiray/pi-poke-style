@@ -110,7 +110,7 @@ const ZERO_USAGE = {
 };
 
 const SUGGEST_BASE_SYSTEM_PROMPT =
-  "You are chatting 1-on-1 in a private messenger conversation. Reply naturally and directly with the message text itself, never mentioning internal tools, files, prompts, or assistant mechanics.";
+  "You are chatting 1-on-1 in a private messenger conversation. Reply naturally and directly with the message text itself, never mentioning internal tools, files, prompts, or assistant mechanics. Reply only to the latest incoming message; treat any earlier unanswered messages as background context only and do not retroactively answer separate earlier questions.";
 
 const SAFE_KNOWLEDGE_PACKAGE_RE = /(?:^|\/)(?:pi-memewiki|pi-moegirl|pi-web-access)(?:$|[@/])/i;
 const WEB_ACCESS_PACKAGE_RE = /(?:^|\/)pi-web-access(?:$|[@/])/i;
