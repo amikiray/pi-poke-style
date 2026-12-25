@@ -12,11 +12,9 @@ import {
 } from "../delivery-core.ts";
 import type { PlatformTransportController } from "../platforms/types.ts";
 import {
-  normalizeTelegramBody,
-  sanitizeTelegramBody,
   stripTrailingChatPeriod,
-  stripTrailingPeriodFromBody,
   telegramMethodFromUrl,
+  transformTelegramBody,
 } from "../punctuation.ts";
 import {
   findMidTurnSteerCandidates,
@@ -50,7 +48,8 @@ import {
   telegramOutboundText,
 } from "./rich-to-plain.ts";
 
-const BOT_API_RE = /^https:\/\/api\.telegram\.org\/bot([^/]+)\/([A-Za-z0-9_]+)$/;
+const BOT_API_RE = /^https:\/\/api\.telegram\.org\/bot([^/]+)\/([A-Za-z0-9_]+)(?:\?[^#]*)?$/;
+const MAX_SESSIONS = 200;
 const REVEAL_STEPS = 3;
 const REVEAL_STEP_MS = 110;
 const STEER_ID_TTL_MS = 120_000;
@@ -92,6 +91,7 @@ interface PreviewState {
 interface DraftStreamState {
   lastDraft: string;
   committed: string[];
+  firstResult?: unknown;
   closed: boolean;
   meta?: TelegramRouteMetadata;
 }
@@ -128,7 +128,10 @@ interface ArmedState {
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+  return new Promise((r) => {
+    const t = setTimeout(r, ms);
+    t.unref?.();
+  });
 }
 
 function jsonResponse(result: unknown, httpOk = true): Response {
@@ -141,7 +144,10 @@ function jsonResponse(result: unknown, httpOk = true): Response {
 function parseBody(init?: RequestInit): Record<string, unknown> | null {
   if (!init || typeof init.body !== "string") return null;
   try {
-    return JSON.parse(init.body) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(init.body);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
@@ -207,16 +213,13 @@ export function createTelegramBubbleFetch(options?: {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = telegramMethodFromUrl(url);
-      const sanitized = sanitizeTelegramBody(method, init.body);
-      if (sanitized.emptyDraft) {
+      const transformed = transformTelegramBody(method, init.body, {
+        normalizePunctuation: features.normalizePunctuation,
+      });
+      if (transformed.emptyDraft) {
         return jsonResponse(true);
       }
-      let body = sanitized.body;
-      if (features.normalizePunctuation) {
-        body = normalizeTelegramBody(method, body);
-        body = stripTrailingPeriodFromBody(method, body);
-      }
-      if (body !== init.body) init = { ...init, body };
+      if (transformed.body !== init.body) init = { ...init, body: transformed.body };
     }
     return currentPassthrough(input, init);
   };
@@ -228,7 +231,7 @@ export function createTelegramBubbleFetch(options?: {
 
   const ackTracker = new AckTracker({
     baseFetch: transportFetch,
-    sleepFn,
+    ...(options?.sleepFn ? { sleepFn: options.sleepFn } : {}),
     ackDelayMs: options?.ackDelayMs ?? 10000,
     ackFetchTimeoutMs: options?.ackFetchTimeoutMs ?? 8000,
     ackWaitCapMs: options?.ackWaitCapMs ?? 8000,
@@ -245,6 +248,10 @@ export function createTelegramBubbleFetch(options?: {
   ): ChatSession => {
     let s = sessions.get(chatId);
     if (!s) {
+      if (sessions.size >= MAX_SESSIONS) {
+        const oldestKey = sessions.keys().next().value;
+        if (oldestKey !== undefined) sessions.delete(oldestKey);
+      }
       s = {
         token: token ?? "",
         draftModeSeen: false,
@@ -253,6 +260,9 @@ export function createTelegramBubbleFetch(options?: {
         rich: false,
         draftChain: Promise.resolve(),
       };
+      sessions.set(chatId, s);
+    } else {
+      sessions.delete(chatId);
       sessions.set(chatId, s);
     }
     if (token) s.token = token;
@@ -267,11 +277,14 @@ export function createTelegramBubbleFetch(options?: {
   const plainForChat = (chatId: number, text: string): string =>
     sessions.get(chatId)?.rich === true ? richMarkdownToPlainText(text) : text;
 
+  const maybeStripPeriod = (text: string): string =>
+    features.normalizePunctuation ? stripTrailingChatPeriod(text) : text;
+
   const prepareBubblePairs = (chatId: number, rawBubbles: string[]): PreparedBubblePair[] =>
     rawBubbles
       .map((raw) => ({
         raw,
-        out: stripTrailingChatPeriod(plainForChat(chatId, raw)),
+        out: maybeStripPeriod(plainForChat(chatId, raw)),
       }))
       .filter((item) => item.out.trim().length > 0);
 
@@ -281,6 +294,7 @@ export function createTelegramBubbleFetch(options?: {
     text: string,
     meta?: TelegramRouteMetadata,
   ): Promise<boolean> => {
+    if (!proxy.installed) return false;
     if (!text.trim() || /^(\.\.\.|…)$/.test(text.trim())) return true;
     const s = getSession(chatId, token);
     try {
@@ -315,7 +329,8 @@ export function createTelegramBubbleFetch(options?: {
     if (!cleaned.trim()) return false;
     ackTracker.noteVisible(chatId);
     await sleepFn(BUBBLE_PAUSE_MS);
-    const prepared = stripTrailingChatPeriod(plainForChat(chatId, cleaned));
+    if (!proxy.installed) return false;
+    const prepared = maybeStripPeriod(plainForChat(chatId, cleaned));
     for (const p of revealPrefixes(prepared)) {
       if (!(await sendDraftStep(token, chatId, p, meta))) break;
       await sleepFn(REVEAL_STEP_MS);
@@ -331,12 +346,13 @@ export function createTelegramBubbleFetch(options?: {
     meta?: TelegramRouteMetadata,
   ): void => {
     const s = getSession(chatId, token);
+    const prevMeta = s.preview?.messageId === messageId ? s.preview.meta : undefined;
     s.preview = {
       token,
       chatId,
       messageId,
       lastText: norm(text),
-      meta: mergeRouteMetadata(s.preview?.meta, meta),
+      meta: mergeRouteMetadata(prevMeta, meta),
     };
   };
 
@@ -355,10 +371,11 @@ export function createTelegramBubbleFetch(options?: {
     startIndex: number;
     totalCount: number;
     meta?: TelegramRouteMetadata;
+    armedRef?: ArmedState;
     onBubbleCommitted?: (rawBubble: string, result: unknown) => void;
   }): Promise<{ firstResult: unknown; sent: number }> => {
-    const { token, chatId, pairs, startIndex, totalCount, meta } = opts;
-    if (pairs.length === 0) return { firstResult: { message_id: 0 }, sent: 0 };
+    const { token, chatId, pairs, startIndex, totalCount, meta, armedRef } = opts;
+    if (pairs.length === 0 || !proxy.installed) return { firstResult: { message_id: 0 }, sent: 0 };
 
     const s = getSession(chatId, token);
     const useDrafts = s.draftModeSeen && !s.animOff;
@@ -369,11 +386,13 @@ export function createTelegramBubbleFetch(options?: {
 
     const sink: EnhancedMessageSink = {
       async sendMessage(text: string) {
+        if (!proxy.installed) return false;
         const pair = pairs[cursor]!;
         const globalIndex = startIndex + cursor;
         cursor++;
 
         if (ackTracker.hasInFlightAck) await ackTracker.awaitSettled();
+        if (!proxy.installed) return false;
         ackTracker.noteVisible(chatId);
 
         const url = `https://api.telegram.org/bot${token}/sendMessage`;
@@ -397,14 +416,16 @@ export function createTelegramBubbleFetch(options?: {
           }
         }
         sent++;
-        if (armed) armed.bubblesSent++;
+        if (armedRef) armedRef.bubblesSent++;
         opts.onBubbleCommitted?.(pair.raw, data.result);
       },
       async showDraft(text: string) {
+        if (!proxy.installed) return false;
         ackTracker.noteVisible(chatId);
         return sendDraftStep(token, chatId, text, meta);
       },
       async showTyping() {
+        if (!proxy.installed) return;
         await transportFetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -437,12 +458,14 @@ export function createTelegramBubbleFetch(options?: {
     via: "sendMessage" | "editMessageText",
     editMessageId?: number,
     meta?: TelegramRouteMetadata,
+    armedRef?: ArmedState,
   ): Promise<{ firstResult: unknown; sent: number }> => {
     const pairs = prepareBubblePairs(chatId, rawBubbles);
     if (pairs.length === 0) return { firstResult: { message_id: 0 }, sent: 0 };
 
     if (via === "editMessageText" && editMessageId !== undefined) {
       if (ackTracker.hasInFlightAck) await ackTracker.awaitSettled();
+      if (!proxy.installed) return { firstResult: { message_id: 0 }, sent: 0 };
       ackTracker.noteVisible(chatId);
       const firstText = pairs[0]!.out;
       const editBody = buildBubbleEditBody(
@@ -460,7 +483,7 @@ export function createTelegramBubbleFetch(options?: {
       const data = (await res.json()) as { ok?: boolean; result?: unknown; description?: string };
       if (!data.ok) throw new Error(data.description || "editMessageText failed");
 
-      if (armed) armed.bubblesSent = 1;
+      if (armedRef) armedRef.bubblesSent = 1;
       rememberPreview(token, chatId, editMessageId, firstText, meta);
       if (pairs.length <= 1) return { firstResult: data.result, sent: 1 };
 
@@ -471,6 +494,7 @@ export function createTelegramBubbleFetch(options?: {
         startIndex: 1,
         totalCount: pairs.length,
         meta,
+        armedRef,
       });
       return { firstResult: data.result, sent: 1 + rest.sent };
     }
@@ -482,6 +506,7 @@ export function createTelegramBubbleFetch(options?: {
       startIndex: 0,
       totalCount: pairs.length,
       meta,
+      armedRef,
     });
   };
 
@@ -511,18 +536,22 @@ export function createTelegramBubbleFetch(options?: {
     return true;
   };
 
-  const finishTakeover = (expected: string, chatId: number, swallowMode: SwallowMode): void => {
-    if (!armed || armed.text !== expected) return;
+  const finishTakeover = (
+    claimed: ArmedState,
+    chatId: number,
+    swallowMode: SwallowMode,
+  ): void => {
+    if (armed !== claimed) return;
     if (swallowMode !== "none") {
       if (
         (swallowMode === "plain_chunks" &&
-          armed.chunks &&
-          armed.chunkCursor >= armed.chunks.length) ||
-        (swallowMode === "rich_chunks" && !armed.richRemaining)
+          claimed.chunks &&
+          claimed.chunkCursor >= claimed.chunks.length) ||
+        (swallowMode === "rich_chunks" && !claimed.richRemaining)
       ) {
         armed = undefined;
       } else {
-        armed.swallowChatId = chatId;
+        claimed.swallowChatId = chatId;
       }
     } else {
       armed = undefined;
@@ -533,13 +562,14 @@ export function createTelegramBubbleFetch(options?: {
   const runTakeover = async (opts: {
     token: string;
     chatId: number;
-    expected: string;
+    claimed: ArmedState;
     bubbles: string[];
     via: "sendMessage" | "editMessageText";
     swallowMode: SwallowMode;
     editMessageId?: number;
     meta?: TelegramRouteMetadata;
   }): Promise<Response> => {
+    const { claimed } = opts;
     try {
       const { firstResult, sent } = await sendBubbles(
         opts.token,
@@ -548,21 +578,26 @@ export function createTelegramBubbleFetch(options?: {
         opts.via,
         opts.editMessageId,
         opts.meta,
+        claimed,
       );
-      if (sent > 0) finishTakeover(opts.expected, opts.chatId, opts.swallowMode);
+      if (sent > 0) finishTakeover(claimed, opts.chatId, opts.swallowMode);
       return jsonResponse(firstResult);
     } catch (err) {
-      if (armed && armed.bubblesSent > 0) {
-        if (opts.swallowMode !== "none") armed.swallowChatId = opts.chatId;
+      if (claimed.bubblesSent > 0) {
+        if (armed === claimed) {
+          if (opts.swallowMode !== "none") claimed.swallowChatId = opts.chatId;
+          else armed = undefined;
+        }
         return jsonResponse({ message_id: 0, partial: true });
       }
-      if (armed && armed.takeoverChatId === opts.chatId) {
-        armed.takeoverChatId = undefined;
-        armed.takeoverMessageId = undefined;
-        armed.swallowChatId = undefined;
-        armed.swallowMode = "none";
-        armed.chunks = undefined;
-        armed.richRemaining = undefined;
+      if (armed === claimed && claimed.takeoverChatId === opts.chatId) {
+        claimed.takeoverChatId = undefined;
+        claimed.takeoverMessageId = undefined;
+        claimed.swallowChatId = undefined;
+        claimed.swallowMode = "none";
+        claimed.chunks = undefined;
+        claimed.chunkCursor = 0;
+        claimed.richRemaining = undefined;
       }
       throw err;
     }
@@ -632,11 +667,12 @@ export function createTelegramBubbleFetch(options?: {
     if (!st) {
       st = { lastDraft: "", committed: [], closed: false, meta };
       s.draftStream = st;
+    } else if (st.lastDraft && !text.startsWith(st.lastDraft) && !st.lastDraft.startsWith(text)) {
+      st.committed = [];
+      st.firstResult = undefined;
+      st.meta = meta;
     } else {
       st.meta = mergeRouteMetadata(st.meta, meta);
-      if (st.lastDraft && !text.startsWith(st.lastDraft) && !st.lastDraft.startsWith(text)) {
-        st.committed = [];
-      }
     }
 
     st.lastDraft = text;
@@ -654,7 +690,26 @@ export function createTelegramBubbleFetch(options?: {
     const pendingRaw = complete.slice(st.committed.length);
     if (pendingRaw.length > 0) {
       const committedPairsCount = prepareBubblePairs(chatId, st.committed).length;
-      const pendingPairs = prepareBubblePairs(chatId, pendingRaw);
+      const pendingItems = pendingRaw.map((rawBubble) => ({
+        raw: rawBubble,
+        out: maybeStripPeriod(plainForChat(chatId, rawBubble)),
+      }));
+      const pendingPairs = pendingItems.filter((it) => it.out.trim().length > 0);
+      if (pendingPairs.length === 0) {
+        for (const item of pendingItems) st.committed.push(item.raw);
+        return jsonResponse(true);
+      }
+      let nextRawIdx = 0;
+      const flushEmptyPrefix = (): void => {
+        while (
+          nextRawIdx < pendingItems.length &&
+          pendingItems[nextRawIdx]!.out.trim().length === 0
+        ) {
+          st!.committed.push(pendingItems[nextRawIdx]!.raw);
+          nextRawIdx++;
+        }
+      };
+      flushEmptyPrefix();
       try {
         await deliverPreparedPairs({
           token,
@@ -663,8 +718,11 @@ export function createTelegramBubbleFetch(options?: {
           startIndex: committedPairsCount,
           totalCount: committedPairsCount + pendingPairs.length + 1,
           meta: st.meta,
-          onBubbleCommitted(rawBubble) {
+          onBubbleCommitted(rawBubble, result) {
+            if (st!.firstResult === undefined) st!.firstResult = result;
             st!.committed.push(rawBubble);
+            nextRawIdx++;
+            flushEmptyPrefix();
           },
         });
       } catch {
@@ -680,22 +738,26 @@ export function createTelegramBubbleFetch(options?: {
     chatId: number,
     st: DraftStreamState,
     expected: string,
+    claimed: ArmedState,
     meta?: TelegramRouteMetadata,
   ): Promise<Response> => {
     st.closed = true;
+    st.lastDraft = norm(expected);
     const effectiveMeta = mergeRouteMetadata(st.meta, meta);
     const bubbles = toBubbles(expected, { limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
     if (!isPrefixOf(st.committed, bubbles)) {
       st.committed = [];
+      st.firstResult = undefined;
     }
 
     const allPairs = prepareBubblePairs(chatId, bubbles);
     const committedPairsCount = prepareBubblePairs(chatId, st.committed).length;
-    if (armed && committedPairsCount > 0) {
-      armed.bubblesSent += committedPairsCount;
+    if (committedPairsCount > 0) {
+      claimed.bubblesSent += committedPairsCount;
     }
     const restPairs = allPairs.slice(committedPairsCount);
-    let firstResult: unknown = { message_id: 0 };
+    let firstResult: unknown =
+      committedPairsCount > 0 && st.firstResult !== undefined ? st.firstResult : { message_id: 0 };
 
     if (restPairs.length > 0) {
       try {
@@ -706,6 +768,7 @@ export function createTelegramBubbleFetch(options?: {
           startIndex: committedPairsCount,
           totalCount: allPairs.length,
           meta: effectiveMeta,
+          armedRef: claimed,
         });
         if (committedPairsCount === 0) firstResult = res.firstResult;
       } catch {
@@ -714,6 +777,7 @@ export function createTelegramBubbleFetch(options?: {
     }
 
     st.committed = [];
+    st.firstResult = undefined;
     st.meta = undefined;
     return jsonResponse(firstResult);
   };
@@ -725,17 +789,24 @@ export function createTelegramBubbleFetch(options?: {
     const bubbles = toBubbles(expected, { limit: TELEGRAM_LIMIT, splitSingleNewlines: false });
     if (bubbles.length <= 1) return;
 
-    for (const s of sessions.values()) {
+    const activeChat = ackTracker.activeChatId;
+    const candidateSessions =
+      activeChat !== undefined
+        ? ([sessions.get(activeChat)].filter(Boolean) as ChatSession[])
+        : [...sessions.values()];
+
+    for (const s of candidateSessions) {
       const prev = s.preview;
       if (!prev || !previewMatchesFinal(prev.lastText, expected)) continue;
       if (prepareBubblePairs(prev.chatId, bubbles).length <= 1) continue;
       const swallowMode: SwallowMode =
         expected.length > TELEGRAM_LIMIT ? "plain_chunks" : "none";
+      const claimed = armed;
       if (!claimTakeover(prev.chatId, prev.messageId, { swallowMode })) return;
       const job = runTakeover({
         token: prev.token,
         chatId: prev.chatId,
-        expected,
+        claimed,
         bubbles,
         via: "editMessageText",
         swallowMode,
@@ -745,7 +816,7 @@ export function createTelegramBubbleFetch(options?: {
         () => undefined,
         () => undefined,
       );
-      armed.takeover = job;
+      claimed.takeover = job;
       return;
     }
   };
@@ -769,12 +840,13 @@ export function createTelegramBubbleFetch(options?: {
     }
     const swallowMode: SwallowMode =
       expected.length > TELEGRAM_LIMIT ? "plain_chunks" : "none";
+    const claimed = armed;
     if (!claimTakeover(chatId, messageId, { swallowMode })) return;
     const prevMeta = sessions.get(chatId)?.preview?.meta;
     await runTakeover({
       token,
       chatId,
-      expected,
+      claimed,
       bubbles,
       via: "editMessageText",
       swallowMode,
@@ -803,10 +875,16 @@ export function createTelegramBubbleFetch(options?: {
 
   const observeUpdates = async (
     token: string,
+    url: string,
     reqBody: Record<string, unknown> | null,
     res: Response,
   ): Promise<Response> => {
-    if (reqBody && reqBody.offset === -1) return res;
+    if (reqBody && (reqBody.offset === -1 || reqBody.offset === "-1")) return res;
+    if (url.includes("?")) {
+      try {
+        if (new URL(url).searchParams.get("offset") === "-1") return res;
+      } catch {}
+    }
     try {
       const data = (await res.clone().json()) as { ok?: boolean; result?: unknown };
       if (!data.ok || !Array.isArray(data.result)) return res;
@@ -866,494 +944,521 @@ export function createTelegramBubbleFetch(options?: {
     input: RequestInfo | URL,
     init?: RequestInit,
   ): Promise<Response> => {
-    let token = "";
-    let method = "";
-    let body: Record<string, unknown> | null = null;
-    let chatId: number | undefined;
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const match = BOT_API_RE.exec(url);
+    if (!match) {
+      return transportFetch(input, init);
+    }
 
-    try {
-      const url =
-        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      const match = BOT_API_RE.exec(url);
-      if (!match) {
-        return transportFetch(input, init);
-      }
+    const token = match[1]!;
+    const method = match[2]!;
+    const body = parseBody(init);
+    const chatId = body ? asChatId(body.chat_id) : undefined;
+    const meta = extractRouteMetadata(body);
 
-      token = match[1]!;
-      method = match[2]!;
-      body = parseBody(init);
-      chatId = body ? asChatId(body.chat_id) : undefined;
-      const meta = extractRouteMetadata(body);
+    if (
+      chatId !== undefined &&
+      (method === "sendChatAction" ||
+        method === "sendMessage" ||
+        method === "sendMessageDraft" ||
+        method === "sendRichMessage" ||
+        method === "sendRichMessageDraft" ||
+        method === "editMessageText")
+    ) {
+      ackTracker.latchOutboundChat(token, chatId, meta);
+    }
 
+    if (
+      chatId !== undefined &&
+      (method === "sendRichMessage" || method === "sendRichMessageDraft")
+    ) {
+      getSession(chatId, token, { draftId: body?.draft_id, rich: true });
+    }
+
+    if (method === "getUpdates") {
+      const res = await transportFetch(input, init);
+      return await observeUpdates(token, url, body, res);
+    }
+
+    {
+      const visibleText = telegramOutboundText(method, body);
       if (
-        chatId !== undefined &&
-        (method === "sendChatAction" ||
-          method === "sendMessage" ||
-          method === "sendMessageDraft" ||
-          method === "sendRichMessage" ||
-          method === "sendRichMessageDraft" ||
-          method === "editMessageText")
+        suppressedIntermediates.length > 0 &&
+        typeof visibleText === "string" &&
+        visibleText.trim()
       ) {
-        ackTracker.latchOutboundChat(token, chatId, meta);
-      }
-
-      if (
-        chatId !== undefined &&
-        (method === "sendRichMessage" || method === "sendRichMessageDraft")
-      ) {
-        getSession(chatId, token, { draftId: body?.draft_id, rich: true });
-      }
-
-      if (method === "getUpdates") {
-        const res = await transportFetch(input, init);
-        return await observeUpdates(token, body, res);
-      }
-
-      {
-        const visibleText = telegramOutboundText(method, body);
-        if (suppressedIntermediates.length > 0 && typeof visibleText === "string" && visibleText.trim()) {
-          const cand = norm(visibleText);
-          const candPlain = norm(richMarkdownToPlainText(visibleText));
-          const isDraftMethod = method === "sendMessageDraft" || method === "sendRichMessageDraft";
-          if (isDraftMethod) {
-            const hit = suppressedIntermediates.some(
-              (it) =>
-                it.exact === cand ||
-                (Boolean(it.plain) && it.plain === candPlain) ||
-                it.exact.startsWith(cand) ||
-                (Boolean(it.plain) && Boolean(candPlain) && it.plain.startsWith(candPlain)),
-            );
-            if (hit) {
-              if (chatId !== undefined) {
-                const s = sessions.get(chatId);
-                if (s) s.draftStream = undefined;
-              }
-              return jsonResponse(true);
-            }
-          } else if (
-            method === "sendMessage" ||
-            method === "editMessageText" ||
-            method === "sendRichMessage"
-          ) {
-            const idx = suppressedIntermediates.findIndex(
-              (it) =>
-                it.exact === cand ||
-                it.exact === candPlain ||
-                (Boolean(it.plain) && (it.plain === cand || it.plain === candPlain)),
-            );
-            if (idx >= 0) {
-              suppressedIntermediates.splice(idx, 1);
-              if (chatId !== undefined) {
-                const s = sessions.get(chatId);
-                if (s) s.draftStream = undefined;
-              }
-              return jsonResponse({
-                message_id: Date.now() % 1_000_000_000,
-                chat: { id: chatId ?? 0, type: "private" },
-                date: Math.floor(Date.now() / 1000),
-                text: visibleText,
-              });
-            }
-          }
-        }
-        if (
-          chatId !== undefined &&
-          (method === "sendMessage" ||
-            method === "editMessageText" ||
-            method === "sendRichMessage") &&
-          typeof visibleText === "string" &&
-          visibleText.trim()
-        ) {
-          ackTracker.noteVisible(chatId);
-          if (ackTracker.hasInFlightAck) await ackTracker.awaitSettled();
-        }
-      }
-
-      if (!features.bubbles) {
-        if (method === "sendRichMessageDraft" && body) {
-          return forwardRichAsPlain(token, method, body, init, input);
-        }
-        if (method === "sendRichMessage" && body && chatId !== undefined) {
-          return forwardRichAsPlain(token, method, body, init, input);
-        }
-        return transportFetch(input, init);
-      }
-
-      if (
-        (method === "sendMessageDraft" || method === "sendRichMessageDraft") &&
-        body &&
-        chatId !== undefined
-      ) {
-        const draftText =
-          method === "sendRichMessageDraft"
-            ? extractRichMessageText(body.rich_message)
-            : typeof body.text === "string"
-              ? body.text
-              : undefined;
-        if (typeof draftText === "string") {
-          const s = getSession(chatId, token, {
-            draftId: body.draft_id,
-            rich: method === "sendRichMessageDraft",
-            sawDraft: true,
-          });
-          const draftBody: Record<string, unknown> = { ...body, text: draftText };
-          if (method === "sendRichMessageDraft") draftBody.__richDraft = true;
-          const run = s.draftChain
-            .catch(() => {})
-            .then(() => handleDraft(token, chatId!, draftBody, init, input));
-          s.draftChain = run.then(
-            () => undefined,
-            () => undefined,
+        const cand = norm(visibleText);
+        const candPlain = norm(richMarkdownToPlainText(visibleText));
+        const isDraftMethod = method === "sendMessageDraft" || method === "sendRichMessageDraft";
+        if (isDraftMethod) {
+          const hit = suppressedIntermediates.some(
+            (it) =>
+              it.exact === cand ||
+              (Boolean(it.plain) && it.plain === candPlain) ||
+              it.exact.startsWith(cand) ||
+              (Boolean(it.plain) && Boolean(candPlain) && it.plain.startsWith(candPlain)),
           );
-          return await run;
-        }
-      }
-
-      if (method === "sendRichMessage" && body && chatId !== undefined) {
-        const s = getSession(chatId, token, { rich: true });
-        const richRaw = extractRichMessageText(body.rich_message);
-        if (typeof richRaw === "string") {
-          const st = s.draftStream;
-          if (st && st.committed.length > 0 && armed) {
-            await s.draftChain.catch(() => {});
-            const text = norm(richRaw);
-            const expected = norm(armed.text);
-            const isFinal = richMatchesArmed(body.rich_message, richRaw, armed.text);
-            const isLongFirst =
-              !isFinal &&
-              expected.length > TELEGRAM_RICH_LIMIT &&
-              expected.startsWith(text) &&
-              text.length > 0;
-            if ((isFinal || isLongFirst) && armed.takeoverChatId === undefined) {
-              const swallowMode: SwallowMode =
-                expected.length > TELEGRAM_RICH_LIMIT ? "rich_chunks" : "none";
-              if (
-                claimTakeover(chatId, undefined, {
-                  swallowMode,
-                  consumesFirstChunk: isLongFirst,
-                  firstRichChunk: richRaw,
-                })
-              ) {
-                const res = await finishStreamed(token, chatId, st, expected, meta);
-                finishTakeover(expected, chatId, swallowMode);
-                return res;
-              }
+          if (hit) {
+            if (chatId !== undefined) {
+              const s = sessions.get(chatId);
+              if (s) s.draftStream = undefined;
             }
+            return jsonResponse(true);
           }
-
-          if (
-            armed &&
-            armed.swallowMode === "rich_chunks" &&
-            armed.swallowChatId === chatId &&
-            armed.takeoverChatId !== undefined &&
-            armed.richRemaining
-          ) {
-            const chunk = norm(richRaw);
-            if (chunk && armed.richRemaining.startsWith(chunk)) {
-              armed.richRemaining = armed.richRemaining.slice(chunk.length).trimStart();
-              if (!armed.richRemaining) armed = undefined;
-              return jsonResponse({
-                message_id: Date.now() % 1_000_000_000,
-                chat: { id: chatId, type: "private" },
-                date: Math.floor(Date.now() / 1000),
-                rich_message: body.rich_message,
-              });
-            }
-          }
-
-          if (armed && armed.takeoverChatId === undefined) {
-            const text = norm(richRaw);
-            const expected = norm(armed.text);
-            if (expected && richMatchesArmed(body.rich_message, richRaw, armed.text)) {
-              const bubbles = toBubbles(expected, {
-                limit: TELEGRAM_LIMIT,
-                splitSingleNewlines: false,
-              });
-              if (prepareBubblePairs(chatId, bubbles).length <= 1) {
-                armed = undefined;
-                await animateBeforeSingleBubble(token, chatId, expected, meta);
-                return forwardRichAsPlain(token, method, body, init, input);
-              }
-              const swallowMode: SwallowMode =
-                expected.length > TELEGRAM_RICH_LIMIT ? "rich_chunks" : "none";
-              if (!claimTakeover(chatId, undefined, { swallowMode })) {
-                return forwardRichAsPlain(token, method, body, init, input);
-              }
-              return await runTakeover({
-                token,
-                chatId,
-                expected,
-                bubbles,
-                via: "sendMessage",
-                swallowMode,
-                meta,
-              });
-            }
-
-            if (
-              expected &&
-              text &&
-              text !== expected &&
-              expected.startsWith(text) &&
-              expected.length > TELEGRAM_RICH_LIMIT
-            ) {
-              const bubbles = toBubbles(expected, {
-                limit: TELEGRAM_LIMIT,
-                splitSingleNewlines: false,
-              });
-              if (prepareBubblePairs(chatId, bubbles).length <= 1) {
-                armed = undefined;
-                return forwardRichAsPlain(token, method, body, init, input);
-              }
-              if (
-                !claimTakeover(chatId, undefined, {
-                  swallowMode: "rich_chunks",
-                  consumesFirstChunk: true,
-                  firstRichChunk: richRaw,
-                })
-              ) {
-                return forwardRichAsPlain(token, method, body, init, input);
-              }
-              return await runTakeover({
-                token,
-                chatId,
-                expected,
-                bubbles,
-                via: "sendMessage",
-                swallowMode: "rich_chunks",
-                meta,
-              });
-            }
-          }
-        }
-        return forwardRichAsPlain(token, method, body, init, input);
-      }
-
-      if (method === "sendMessage" && body && chatId !== undefined && typeof body.text === "string") {
-        const s = sessions.get(chatId);
-        const st = s?.draftStream;
-        if (s && st && st.committed.length > 0 && armed) {
-          await s.draftChain.catch(() => {});
-          const text = norm(body.text);
-          const expected = norm(armed.text);
-          const isFinal = text === expected;
-          const isLongFirst = !isFinal && isFirstLongChunk(text, expected);
-          if ((isFinal || isLongFirst) && armed.takeoverChatId === undefined) {
-            const swallowMode: SwallowMode =
-              expected.length > TELEGRAM_LIMIT ? "plain_chunks" : "none";
-            if (claimTakeover(chatId, undefined, { swallowMode, consumesFirstChunk: isLongFirst })) {
-              const res = await finishStreamed(token, chatId, st, expected, meta);
-              finishTakeover(expected, chatId, swallowMode);
-              return res;
-            }
-          }
-        }
-      }
-
-      if (
-        method === "sendMessage" &&
-        body &&
-        armed &&
-        armed.swallowMode === "plain_chunks" &&
-        armed.swallowChatId === chatId &&
-        typeof body.text === "string" &&
-        armed.chunks &&
-        armed.chunkCursor < armed.chunks.length &&
-        sameChunk(body.text, armed.chunks[armed.chunkCursor]!)
-      ) {
-        armed.chunkCursor++;
-        if (armed.chunkCursor >= armed.chunks.length) {
-          armed = undefined;
-        }
-        return jsonResponse({
-          message_id: Date.now() % 1_000_000_000,
-          chat: { id: chatId, type: "private" },
-          date: Math.floor(Date.now() / 1000),
-          text: body.text,
-        });
-      }
-
-      if (
-        body &&
-        chatId !== undefined &&
-        typeof body.text === "string" &&
-        (method === "sendMessage" || method === "editMessageText")
-      ) {
-        const text = norm(body.text);
-        const expected = armed ? norm(armed.text) : "";
-
-        if (armed && expected && text === expected && armed.takeoverChatId === undefined) {
-          const bubbles = toBubbles(expected, {
-            limit: TELEGRAM_LIMIT,
-            splitSingleNewlines: false,
-          });
-          if (prepareBubblePairs(chatId, bubbles).length <= 1) {
-            armed = undefined;
-            if (method === "sendMessage") {
-              await animateBeforeSingleBubble(token, chatId, text, meta);
-            }
-            return transportFetch(input, init);
-          }
-
-          const swallowMode: SwallowMode =
-            expected.length > TELEGRAM_LIMIT ? "plain_chunks" : "none";
-
-          if (method === "sendMessage") {
-            if (!claimTakeover(chatId, undefined, { swallowMode })) {
-              return transportFetch(input, init);
-            }
-            return await runTakeover({
-              token,
-              chatId,
-              expected,
-              bubbles,
-              via: "sendMessage",
-              swallowMode,
-              meta,
-            });
-          }
-
-          if (method === "editMessageText" && typeof body.message_id === "number") {
-            if (!claimTakeover(chatId, body.message_id, { swallowMode })) {
-              return transportFetch(input, init);
-            }
-            const prevMeta = sessions.get(chatId)?.preview?.meta;
-            return await runTakeover({
-              token,
-              chatId,
-              expected,
-              bubbles,
-              via: "editMessageText",
-              swallowMode,
-              editMessageId: body.message_id,
-              meta: mergeRouteMetadata(prevMeta, meta),
-            });
-          }
-        }
-
-        if (
-          armed &&
-          expected &&
-          method === "sendMessage" &&
-          isFirstLongChunk(text, expected) &&
-          armed.takeoverChatId === undefined
+        } else if (
+          method === "sendMessage" ||
+          method === "editMessageText" ||
+          method === "sendRichMessage"
         ) {
-          const bubbles = toBubbles(expected, {
-            limit: TELEGRAM_LIMIT,
-            splitSingleNewlines: false,
-          });
-          if (prepareBubblePairs(chatId, bubbles).length <= 1) {
-            armed = undefined;
-            return transportFetch(input, init);
-          }
-          const prev = sessions.get(chatId)?.preview;
-          if (prev && previewMatchesFinal(prev.lastText, expected)) {
-            if (
-              !claimTakeover(chatId, prev.messageId, {
-                swallowMode: "plain_chunks",
-                consumesFirstChunk: true,
-              })
-            ) {
-              return transportFetch(input, init);
+          const idx = suppressedIntermediates.findIndex(
+            (it) =>
+              it.exact === cand ||
+              it.exact === candPlain ||
+              (Boolean(it.plain) && (it.plain === cand || it.plain === candPlain)),
+          );
+          if (idx >= 0) {
+            suppressedIntermediates.splice(idx, 1);
+            if (chatId !== undefined) {
+              const s = sessions.get(chatId);
+              if (s) s.draftStream = undefined;
             }
-            const job = runTakeover({
-              token,
-              chatId,
-              expected,
-              bubbles,
-              via: "editMessageText",
-              swallowMode: "plain_chunks",
-              editMessageId: prev.messageId,
-              meta: mergeRouteMetadata(prev.meta, meta),
-            });
-            armed.takeover = job.then(
-              () => undefined,
-              () => undefined,
-            );
-            await job;
             return jsonResponse({
               message_id: Date.now() % 1_000_000_000,
-              chat: { id: chatId, type: "private" },
+              chat: { id: chatId ?? 0, type: "private" },
               date: Math.floor(Date.now() / 1000),
-              text,
+              text: visibleText,
             });
           }
-          if (
-            !claimTakeover(chatId, undefined, {
-              swallowMode: "plain_chunks",
-              consumesFirstChunk: true,
-            })
-          ) {
-            return transportFetch(input, init);
-          }
-          return await runTakeover({
-            token,
-            chatId,
-            expected,
-            bubbles,
-            via: "sendMessage",
-            swallowMode: "plain_chunks",
-            meta,
-          });
         }
-
-        const res = await transportFetch(input, init);
-        try {
-          const data = (await res.clone().json()) as {
-            ok?: boolean;
-            result?: { message_id?: number };
-          };
-          if (data.ok && data.result) {
-            if (method === "sendMessage" && typeof data.result.message_id === "number") {
-              rememberPreview(token, chatId, data.result.message_id, text, meta);
-              if (armed) {
-                await maybeRewriteAfterPreview(token, chatId, data.result.message_id, text, meta);
-              }
-            } else if (method === "editMessageText" && typeof body.message_id === "number") {
-              rememberPreview(token, chatId, body.message_id, text, meta);
-              if (armed) {
-                await maybeRewriteAfterPreview(token, chatId, body.message_id, text, meta);
-              }
-            }
-          }
-        } catch {
-          // Ignore non-JSON responses on passthrough
-        }
-        return res;
       }
-
       if (
-        method === "deleteMessage" &&
-        body &&
         chatId !== undefined &&
-        typeof body.message_id === "number"
+        (method === "sendMessage" ||
+          method === "editMessageText" ||
+          method === "sendRichMessage") &&
+        typeof visibleText === "string" &&
+        visibleText.trim()
       ) {
-        const res = await transportFetch(input, init);
-        clearPreview(chatId, body.message_id);
-        return res;
+        ackTracker.noteVisible(chatId);
+        if (ackTracker.hasInFlightAck) await ackTracker.awaitSettled();
       }
+    }
 
+    if (!features.bubbles) {
       if (method === "sendRichMessageDraft" && body) {
         return forwardRichAsPlain(token, method, body, init, input);
       }
       if (method === "sendRichMessage" && body && chatId !== undefined) {
         return forwardRichAsPlain(token, method, body, init, input);
       }
-
       return transportFetch(input, init);
-    } catch {
-      if (armed && armed.bubblesSent > 0) {
-        return jsonResponse({ message_id: 0, partial: true });
-      }
-      if (
-        (method === "sendRichMessage" || method === "sendRichMessageDraft") &&
-        body &&
-        chatId !== undefined
-      ) {
-        return await forwardRichAsPlain(token, method, body, init, input);
-      }
-      return await transportFetch(input, init);
     }
+
+    if (
+      (method === "sendMessageDraft" || method === "sendRichMessageDraft") &&
+      body &&
+      chatId !== undefined
+    ) {
+      const draftText =
+        method === "sendRichMessageDraft"
+          ? extractRichMessageText(body.rich_message)
+          : typeof body.text === "string"
+            ? body.text
+            : undefined;
+      if (typeof draftText === "string") {
+        const s = getSession(chatId, token, {
+          draftId: body.draft_id,
+          rich: method === "sendRichMessageDraft",
+          sawDraft: true,
+        });
+        const draftBody: Record<string, unknown> = { ...body, text: draftText };
+        if (method === "sendRichMessageDraft") draftBody.__richDraft = true;
+        const run = s.draftChain
+          .catch(() => {})
+          .then(() => handleDraft(token, chatId, draftBody, init, input));
+        s.draftChain = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        return await run;
+      }
+    }
+
+    if (method === "sendRichMessage" && body && chatId !== undefined) {
+      const s = getSession(chatId, token, { rich: true });
+      const richRaw = extractRichMessageText(body.rich_message);
+      if (typeof richRaw === "string") {
+        if (armed) {
+          let chain = s.draftChain;
+          while (true) {
+            await chain.catch(() => {});
+            if (s.draftChain === chain) break;
+            chain = s.draftChain;
+          }
+        }
+        const st = s.draftStream;
+        if (st && st.committed.length > 0 && armed && armed.takeoverChatId === undefined) {
+          const text = norm(richRaw);
+          const expected = norm(armed.text);
+          const isFinal = richMatchesArmed(body.rich_message, richRaw, armed.text);
+          const isLongFirst =
+            !isFinal &&
+            expected.length > TELEGRAM_RICH_LIMIT &&
+            expected.startsWith(text) &&
+            text.length > 0;
+          if (isFinal || isLongFirst) {
+            const swallowMode: SwallowMode = isLongFirst ? "rich_chunks" : "none";
+            const claimed = armed;
+            if (
+              claimTakeover(chatId, undefined, {
+                swallowMode,
+                consumesFirstChunk: isLongFirst,
+                firstRichChunk: richRaw,
+              })
+            ) {
+              const res = await finishStreamed(token, chatId, st, expected, claimed, meta);
+              finishTakeover(claimed, chatId, swallowMode);
+              return res;
+            }
+          }
+        }
+
+        if (
+          armed &&
+          armed.swallowMode === "rich_chunks" &&
+          armed.swallowChatId === chatId &&
+          armed.takeoverChatId !== undefined &&
+          armed.richRemaining
+        ) {
+          const chunk = norm(richRaw);
+          if (chunk && armed.richRemaining.startsWith(chunk)) {
+            armed.richRemaining = armed.richRemaining.slice(chunk.length).trimStart();
+            if (!armed.richRemaining) armed = undefined;
+            return jsonResponse({
+              message_id: Date.now() % 1_000_000_000,
+              chat: { id: chatId, type: "private" },
+              date: Math.floor(Date.now() / 1000),
+              rich_message: body.rich_message,
+            });
+          }
+        }
+
+        if (armed && armed.takeoverChatId === undefined) {
+          const text = norm(richRaw);
+          const expected = norm(armed.text);
+          if (expected && richMatchesArmed(body.rich_message, richRaw, armed.text)) {
+            const bubbles = toBubbles(expected, {
+              limit: TELEGRAM_LIMIT,
+              splitSingleNewlines: false,
+            });
+            if (prepareBubblePairs(chatId, bubbles).length <= 1) {
+              armed = undefined;
+              await animateBeforeSingleBubble(token, chatId, expected, meta);
+              return forwardRichAsPlain(token, method, body, init, input);
+            }
+            const swallowMode: SwallowMode = "none";
+            const claimed = armed;
+            if (!claimTakeover(chatId, undefined, { swallowMode })) {
+              return forwardRichAsPlain(token, method, body, init, input);
+            }
+            try {
+              return await runTakeover({
+                token,
+                chatId,
+                claimed,
+                bubbles,
+                via: "sendMessage",
+                swallowMode,
+                meta,
+              });
+            } catch {
+              return forwardRichAsPlain(token, method, body, init, input);
+            }
+          }
+
+          if (
+            expected &&
+            text &&
+            text !== expected &&
+            expected.startsWith(text) &&
+            expected.length > TELEGRAM_RICH_LIMIT
+          ) {
+            const bubbles = toBubbles(expected, {
+              limit: TELEGRAM_LIMIT,
+              splitSingleNewlines: false,
+            });
+            if (prepareBubblePairs(chatId, bubbles).length <= 1) {
+              armed = undefined;
+              return forwardRichAsPlain(token, method, body, init, input);
+            }
+            const claimed = armed;
+            if (
+              !claimTakeover(chatId, undefined, {
+                swallowMode: "rich_chunks",
+                consumesFirstChunk: true,
+                firstRichChunk: richRaw,
+              })
+            ) {
+              return forwardRichAsPlain(token, method, body, init, input);
+            }
+            try {
+              return await runTakeover({
+                token,
+                chatId,
+                claimed,
+                bubbles,
+                via: "sendMessage",
+                swallowMode: "rich_chunks",
+                meta,
+              });
+            } catch {
+              return forwardRichAsPlain(token, method, body, init, input);
+            }
+          }
+        }
+      }
+      return forwardRichAsPlain(token, method, body, init, input);
+    }
+
+    if (method === "sendMessage" && body && chatId !== undefined && typeof body.text === "string") {
+      const s = sessions.get(chatId);
+      if (s && armed) {
+        let chain = s.draftChain;
+        while (true) {
+          await chain.catch(() => {});
+          if (s.draftChain === chain) break;
+          chain = s.draftChain;
+        }
+      }
+      const st = s?.draftStream;
+      if (s && st && st.committed.length > 0 && armed && armed.takeoverChatId === undefined) {
+        const text = norm(body.text);
+        const expected = norm(armed.text);
+        const isFinal = text === expected;
+        const isLongFirst = !isFinal && isFirstLongChunk(text, expected);
+        if (isFinal || isLongFirst) {
+          const swallowMode: SwallowMode = isLongFirst ? "plain_chunks" : "none";
+          const claimed = armed;
+          if (claimTakeover(chatId, undefined, { swallowMode, consumesFirstChunk: isLongFirst })) {
+            const res = await finishStreamed(token, chatId, st, expected, claimed, meta);
+            finishTakeover(claimed, chatId, swallowMode);
+            return res;
+          }
+        }
+      }
+    }
+
+    if (
+      method === "sendMessage" &&
+      body &&
+      armed &&
+      armed.swallowMode === "plain_chunks" &&
+      armed.swallowChatId === chatId &&
+      typeof body.text === "string" &&
+      armed.chunks &&
+      armed.chunkCursor < armed.chunks.length &&
+      sameChunk(body.text, armed.chunks[armed.chunkCursor]!)
+    ) {
+      armed.chunkCursor++;
+      if (armed.chunkCursor >= armed.chunks.length) {
+        armed = undefined;
+      }
+      return jsonResponse({
+        message_id: Date.now() % 1_000_000_000,
+        chat: { id: chatId, type: "private" },
+        date: Math.floor(Date.now() / 1000),
+        text: body.text,
+      });
+    }
+
+    if (
+      body &&
+      chatId !== undefined &&
+      typeof body.text === "string" &&
+      (method === "sendMessage" || method === "editMessageText")
+    ) {
+      const text = norm(body.text);
+      const expected = armed ? norm(armed.text) : "";
+
+      if (armed && expected && text === expected && armed.takeoverChatId === undefined) {
+        const bubbles = toBubbles(expected, {
+          limit: TELEGRAM_LIMIT,
+          splitSingleNewlines: false,
+        });
+        if (prepareBubblePairs(chatId, bubbles).length <= 1) {
+          armed = undefined;
+          if (method === "sendMessage") {
+            await animateBeforeSingleBubble(token, chatId, text, meta);
+          }
+          return transportFetch(input, init);
+        }
+
+        const swallowMode: SwallowMode = "none";
+
+        if (method === "sendMessage") {
+          const claimed = armed;
+          if (!claimTakeover(chatId, undefined, { swallowMode })) {
+            return transportFetch(input, init);
+          }
+          try {
+            return await runTakeover({
+              token,
+              chatId,
+              claimed,
+              bubbles,
+              via: "sendMessage",
+              swallowMode,
+              meta,
+            });
+          } catch {
+            return transportFetch(input, init);
+          }
+        }
+
+        if (method === "editMessageText" && typeof body.message_id === "number") {
+          const claimed = armed;
+          if (!claimTakeover(chatId, body.message_id, { swallowMode })) {
+            return transportFetch(input, init);
+          }
+          const prevMeta = sessions.get(chatId)?.preview?.meta;
+          try {
+            return await runTakeover({
+              token,
+              chatId,
+              claimed,
+              bubbles,
+              via: "editMessageText",
+              swallowMode,
+              editMessageId: body.message_id,
+              meta: mergeRouteMetadata(prevMeta, meta),
+            });
+          } catch {
+            return transportFetch(input, init);
+          }
+        }
+      }
+
+      if (
+        armed &&
+        expected &&
+        method === "sendMessage" &&
+        isFirstLongChunk(text, expected) &&
+        armed.takeoverChatId === undefined
+      ) {
+        const bubbles = toBubbles(expected, {
+          limit: TELEGRAM_LIMIT,
+          splitSingleNewlines: false,
+        });
+        if (prepareBubblePairs(chatId, bubbles).length <= 1) {
+          armed = undefined;
+          return transportFetch(input, init);
+        }
+        const prev = sessions.get(chatId)?.preview;
+        if (prev && previewMatchesFinal(prev.lastText, expected)) {
+          const claimed = armed;
+          if (
+            !claimTakeover(chatId, prev.messageId, {
+              swallowMode: "plain_chunks",
+              consumesFirstChunk: true,
+            })
+          ) {
+            return transportFetch(input, init);
+          }
+          const job = runTakeover({
+            token,
+            chatId,
+            claimed,
+            bubbles,
+            via: "editMessageText",
+            swallowMode: "plain_chunks",
+            editMessageId: prev.messageId,
+            meta: mergeRouteMetadata(prev.meta, meta),
+          });
+          claimed.takeover = job.then(
+            () => undefined,
+            () => undefined,
+          );
+          try {
+            await job;
+          } catch {
+            return transportFetch(input, init);
+          }
+          return jsonResponse({
+            message_id: Date.now() % 1_000_000_000,
+            chat: { id: chatId, type: "private" },
+            date: Math.floor(Date.now() / 1000),
+            text,
+          });
+        }
+        const claimed = armed;
+        if (
+          !claimTakeover(chatId, undefined, {
+            swallowMode: "plain_chunks",
+            consumesFirstChunk: true,
+          })
+        ) {
+          return transportFetch(input, init);
+        }
+        try {
+          return await runTakeover({
+            token,
+            chatId,
+            claimed,
+            bubbles,
+            via: "sendMessage",
+            swallowMode: "plain_chunks",
+            meta,
+          });
+        } catch {
+          return transportFetch(input, init);
+        }
+      }
+
+      const res = await transportFetch(input, init);
+      try {
+        const data = (await res.clone().json()) as {
+          ok?: boolean;
+          result?: { message_id?: number };
+        };
+        if (data.ok && data.result) {
+          if (method === "sendMessage" && typeof data.result.message_id === "number") {
+            rememberPreview(token, chatId, data.result.message_id, text, meta);
+            if (armed) {
+              await maybeRewriteAfterPreview(token, chatId, data.result.message_id, text, meta);
+            }
+          } else if (method === "editMessageText" && typeof body.message_id === "number") {
+            rememberPreview(token, chatId, body.message_id, text, meta);
+            if (armed) {
+              await maybeRewriteAfterPreview(token, chatId, body.message_id, text, meta);
+            }
+          }
+        }
+      } catch {
+        // Ignore non-JSON responses on passthrough
+      }
+      return res;
+    }
+
+    if (
+      method === "deleteMessage" &&
+      body &&
+      chatId !== undefined &&
+      typeof body.message_id === "number"
+    ) {
+      const res = await transportFetch(input, init);
+      clearPreview(chatId, body.message_id);
+      return res;
+    }
+
+    if (method === "sendRichMessageDraft" && body) {
+      return forwardRichAsPlain(token, method, body, init, input);
+    }
+    if (method === "sendRichMessage" && body && chatId !== undefined) {
+      return forwardRichAsPlain(token, method, body, init, input);
+    }
+
+    return transportFetch(input, init);
   };
 
   return {
@@ -1378,8 +1483,14 @@ export function createTelegramBubbleFetch(options?: {
       if (!suppressedIntermediates.some((it) => it.exact === exact)) {
         suppressedIntermediates.push({ exact, plain });
       }
-      for (const s of sessions.values()) {
-        s.draftStream = undefined;
+      const activeChat = ackTracker.activeChatId;
+      if (activeChat !== undefined) {
+        const s = sessions.get(activeChat);
+        if (s) s.draftStream = undefined;
+      } else {
+        for (const s of sessions.values()) {
+          s.draftStream = undefined;
+        }
       }
     },
     sendProgressBubble(text: string) {
@@ -1432,8 +1543,15 @@ export function createTelegramBubbleFetch(options?: {
     noteToolStart() {
       ackTracker.noteToolStart();
     },
+    noteToolEnd() {
+      ackTracker.noteToolEnd();
+    },
     endTurn() {
       suppressedIntermediates.length = 0;
+      const activeChat = ackTracker.activeChatId;
+      if (activeChat !== undefined) {
+        clearPreview(activeChat);
+      }
       ackTracker.endTurn();
     },
   };

@@ -301,9 +301,10 @@ export function mergeReadOnlyCursorSnapshot(
   if (!cursorFile || !existsSync(cursorFile)) return;
   try {
     const raw = JSON.parse(readFileSync(cursorFile, "utf8")) as {
+      targets?: Record<string, { afterSeq?: unknown; recentKeys?: unknown }>;
       chats?: Record<string, { afterSeq?: unknown; recentKeys?: unknown }>;
     };
-    const chats = raw?.chats;
+    const chats = raw?.targets ?? raw?.chats;
     if (!chats || typeof chats !== "object") return;
     for (const [target, st] of Object.entries(states)) {
       const cur = chats[target] ?? chats[target.toLowerCase()];

@@ -16,11 +16,24 @@ export interface TelegramSinkOptions {
   extraFields?: Record<string, unknown>;
 }
 
+export function toTelegramChatId(chatId: string | number): number | string {
+  if (typeof chatId === "number") return chatId;
+  let trimmed = chatId.trim();
+  if (/^telegram:/i.test(trimmed)) {
+    trimmed = trimmed.slice("telegram:".length).trim();
+  }
+  if (/^-?\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n) && String(n) === trimmed) return n;
+  }
+  return trimmed;
+}
+
 export function createTelegramMessageSink(
   chatId: string | number,
   options: TelegramSinkOptions,
 ): EnhancedMessageSink {
-  const id = typeof chatId === "number" ? chatId : Number(chatId);
+  const id = toTelegramChatId(chatId);
   const extra = options.extraFields ?? {};
   return {
     async sendMessage(text: string) {
@@ -58,8 +71,15 @@ export function createDirectTelegramPlatform(
             headers: { "content-type": "application/json" },
             body: JSON.stringify(body),
           });
-          const data = (await res.json()) as { ok?: boolean; description?: string };
-          if (!data.ok) throw new Error(data.description || `${method} failed`);
+          let data: { ok?: boolean; description?: string } | undefined;
+          try {
+            data = (await res.json()) as { ok?: boolean; description?: string };
+          } catch {
+            data = undefined;
+          }
+          if (!res.ok || !data?.ok) {
+            throw new Error(data?.description || `${method} failed (HTTP ${res.status})`);
+          }
         },
       });
     },

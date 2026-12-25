@@ -286,7 +286,8 @@ function reqTargetAlias(raw: unknown, label: string): string {
 function parseSuggestPersonaOption(
   raw: unknown,
 ): { mode: "inherit" } | { mode: "explicit"; persona: string | null } {
-  if (raw === undefined || raw === null) return { mode: "inherit" };
+  if (raw === undefined) return { mode: "inherit" };
+  if (raw === null) return { mode: "explicit", persona: null };
   if (typeof raw !== "string") {
     throw new Error("persona must be a string or null");
   }
@@ -335,8 +336,14 @@ function resolveWeChatCredentials(
   rawWechat: Record<string, unknown>,
   baseDir?: string,
 ): { agentUrl: string; token: string } {
-  let agentUrl = typeof rawWechat.agentUrl === "string" ? rawWechat.agentUrl.trim() : "";
-  let token = typeof rawWechat.token === "string" ? rawWechat.token.trim() : "";
+  let agentUrl =
+    typeof rawWechat.agentUrl === "string" && rawWechat.agentUrl.trim()
+      ? rawWechat.agentUrl.trim()
+      : (process.env.WECHAT_AGENT_URL?.trim() ?? "");
+  let token =
+    typeof rawWechat.token === "string" && rawWechat.token.trim()
+      ? rawWechat.token.trim()
+      : (process.env.WECHAT_AGENT_TOKEN?.trim() ?? "");
 
   if (typeof rawWechat.tokenFile === "string" && rawWechat.tokenFile.trim()) {
     const tokenPath = resolveMaybeRelative(rawWechat.tokenFile, baseDir);
@@ -396,7 +403,10 @@ function resolveLlmSettings(
       ? rawLlm.provider.trim()
       : undefined;
   let baseUrl = typeof rawLlm.baseUrl === "string" ? rawLlm.baseUrl.trim() : "";
-  let apiKey = typeof rawLlm.apiKey === "string" ? rawLlm.apiKey.trim() : "";
+  let apiKey =
+    typeof rawLlm.apiKey === "string" && rawLlm.apiKey.trim()
+      ? rawLlm.apiKey.trim()
+      : (process.env.PI_WECHAT_SUGGEST_LLM_API_KEY?.trim() ?? "");
   let model = typeof rawLlm.model === "string" ? rawLlm.model.trim() : "";
   let settingsThinkingLevel: ReasoningEffort | undefined;
 
@@ -527,7 +537,9 @@ export function parseWeChatSuggestConfig(
       ? resolveMaybeRelative(raw.agentDir, opts.baseDir)
       : typeof rawStyle.agentDir === "string" && rawStyle.agentDir.trim()
         ? resolveMaybeRelative(rawStyle.agentDir, opts.baseDir)
-        : resolve(opts.baseDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
+        : resolve(
+            opts.baseDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"),
+          );
 
   const wechatCreds = resolveWeChatCredentials(raw.wechat, opts.baseDir ?? resolvedAgentDir);
   const sinkTarget = reqTargetAlias(raw.wechat.sinkTarget, "wechat.sinkTarget");
@@ -677,7 +689,7 @@ export function parseWeChatSuggestConfig(
       sources,
       sinkTarget,
       fetchImages: optBool(raw.wechat.fetchImages, true),
-      maxImageBytes: clampInt(raw.wechat.maxImageBytes, 4 * 1024 * 1024, 65_536, 20 * 1024 * 1024),
+      maxImageBytes: clampInt(raw.wechat.maxImageBytes, 12 * 1024 * 1024, 65_536, 20 * 1024 * 1024),
       maxImagesPerBurst: clampInt(raw.wechat.maxImagesPerBurst, 3, 1, 5),
       imageFetchRetries: clampInt(raw.wechat.imageFetchRetries, 2, 0, 4),
       imageFetchRetryDelayMs: clampInt(raw.wechat.imageFetchRetryDelayMs, 900, 50, 10_000),

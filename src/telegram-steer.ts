@@ -1,3 +1,5 @@
+import { asChatId } from "./telegram/chunks.ts";
+
 export const TELEGRAM_PREFIX = "[telegram]";
 
 export function formatTelegramSteerPrompt(rawText: string): string {
@@ -67,12 +69,13 @@ export function findMidTurnSteerCandidates(
     if (!u || typeof u !== "object") continue;
     const m = u.message as Record<string, any> | undefined;
     if (!m || !m.chat || m.chat.type !== "private" || m.from?.is_bot) continue;
-    const chatId = typeof m.chat.id === "number" ? m.chat.id : Number(m.chat.id);
-    if (!Number.isFinite(chatId) || chatId !== activeChatId) continue;
+    const chatId = asChatId(m.chat.id);
+    if (chatId === undefined || chatId !== activeChatId) continue;
     if (telegramMessageHasMedia(m)) continue;
     const text = String(m.text ?? m.caption ?? "").trim();
     if (!text) continue;
-    if (text.toLowerCase() === "stop" || text.startsWith("/")) continue;
+    const lower = text.toLowerCase();
+    if (lower === "stop" || text.startsWith("/")) continue;
     const updateId = typeof u.update_id === "number" ? u.update_id : undefined;
     const messageId = typeof m.message_id === "number" ? m.message_id : undefined;
     out.push({ updateIndex: i, chatId, text, updateId, messageId });

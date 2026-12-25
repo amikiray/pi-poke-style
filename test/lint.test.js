@@ -260,6 +260,61 @@ describe("lintReply", () => {
     }
   });
 
+  it("flags balanced consultant hedge lectures, 3+ item enumerations, and closing intake questions", () => {
+    const consultantReply =
+      "大方向是，纯手工岗位、重复执行和外包坑位缩得最狠，但这一行没消失。现在更缺自动化、测开、性能、安全和平台工程这类能写代码的人。你是在看机会，还是身边又有人被裁了？";
+    const codes = lintReply(consultantReply, {
+      userText: "最近是不是这个岗位缩水不少",
+    }).map((i) => i.code);
+    assert.ok(codes.includes("balanced_hedge_lecture"));
+    assert.ok(codes.includes("consultant_enumeration"));
+    assert.ok(codes.includes("consultant_intake_question"));
+
+    assert.ok(
+      lintReply("能写自动化、懂业务或者能兼开发的还稳些", {
+        userText: "最近是不是这个岗位缩水不少",
+      }).some((i) => i.code === "consultant_enumeration"),
+    );
+
+    assert.ok(
+      lintReply("指标要先剔除基数、工作日与涨价因素", {
+        userText: "一、流动性指标、利差与库存框架长文笔记",
+      }).some((i) => i.code === "consultant_enumeration"),
+    );
+
+    assert.ok(
+      !lintReply("自动化、测开、性能和安全这几类岗位还在招", {
+        userText: "现在还在招的岗位有哪些",
+      }).some((i) => i.code === "consultant_enumeration"),
+    );
+
+    assert.ok(
+      !lintReply("楼下搞碗馄饨、拌面垫一口", {
+        userText: "中午吃啥",
+      }).some((i) => i.code === "consultant_enumeration"),
+    );
+
+    assert.ok(
+      !lintReply("刚修了鉴权、缓存和超时三处回归", {
+        userText: "Review bug和回归，然后优雅的修复",
+      }).some((i) => i.code === "consultant_enumeration"),
+    );
+
+    assert.ok(
+      lintReply("指标要先剔除基数、工作日与涨价因素", {
+        userText: "长文笔记里提到日志排查与库存指标框架",
+        singleBubbleSuggest: true,
+      }).some((i) => i.code === "consultant_enumeration"),
+    );
+
+    assert.equal(
+      lintReply("最先没的就是测试吧", {
+        userText: "最近是不是这个岗位缩水不少",
+      }).length,
+      0,
+    );
+  });
+
   it("formatLintFeedback lists codes", () => {
     const text = formatLintFeedback([{ code: "bot_let_me_know", message: "客服收尾" }]);
     assert.match(text, /bot_let_me_know/);

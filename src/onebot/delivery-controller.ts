@@ -5,6 +5,7 @@ import {
   PLAIN_PUSH_CAPABILITIES,
   type EnhancedMessageSink,
 } from "../delivery-core.ts";
+import { toOneBotNumericOrStringId } from "../platforms/onebot.ts";
 import type {
   OneBotFeatureConfig,
   PlatformTransportController,
@@ -128,6 +129,8 @@ interface SocketSession {
   closed: boolean;
   pendingActions: Map<string, PendingInternalAction>;
   loginEchoes: Set<string>;
+  outboundChain: Promise<void>;
+  hasDeferredOutbound: boolean;
 }
 
 interface ArmedOneBotState {
@@ -138,10 +141,15 @@ interface ArmedOneBotState {
   remainingNorm?: string;
   usePlainMd?: boolean;
   takeoverDone?: Promise<void>;
+  takeoverFailed?: boolean;
+  takeoverInFlight?: boolean;
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+  return new Promise((r) => {
+    const t = setTimeout(r, ms);
+    t.unref?.();
+  });
 }
 
 function parseWsOriginAndPath(rawUrl: string): { originKey: string; pathname: string } {
@@ -259,7 +267,10 @@ export function createOneBotBubbleController(options?: {
   let syntheticMsgSeq = 900_000_000;
   const sockets = new Set<SocketSession>();
   const selfIdsByOrigin = new Map<string, string>();
-  const httpBasesByOrigin = new Map<string, { baseUrl: string; authHeader?: string }>();
+  const httpBasesByOrigin = new Map<
+    string,
+    { baseUrl: string; authHeader?: string; accessTokenQuery?: string }
+  >();
   const steeredAt = new Map<string, number>();
 
   const consumeSuppressedIntermediate = (bodyText: string): boolean => {
@@ -351,7 +362,7 @@ export function createOneBotBubbleController(options?: {
       const echo = nextInternalEcho(kind);
       const timer = setTimeout(() => {
         session.pendingActions.delete(echo);
-        resolve(oneBotOkResponse({ message_id: nextSyntheticMsgId() }));
+        resolve({ status: "failed", retcode: -1, msg: "OneBot action timeout", data: null });
       }, actionTimeoutMs);
       timer.unref?.();
 
@@ -381,12 +392,8 @@ export function createOneBotBubbleController(options?: {
     const action = route.chatType === "group" ? "send_group_msg" : "send_private_msg";
     const idValue =
       route.chatType === "group"
-        ? Number.isFinite(Number(route.groupId))
-          ? Number(route.groupId)
-          : route.groupId
-        : Number.isFinite(Number(route.userId))
-          ? Number(route.userId)
-          : route.userId;
+        ? toOneBotNumericOrStringId(route.groupId)
+        : toOneBotNumericOrStringId(route.userId);
     const params: Record<string, unknown> =
       route.chatType === "group"
         ? { group_id: idValue, message: text }
@@ -404,12 +411,14 @@ export function createOneBotBubbleController(options?: {
     if (httpTarget) {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (httpTarget.authHeader) headers.authorization = httpTarget.authHeader;
-      await currentFetchPassthrough(`${httpTarget.baseUrl}/${action}`, {
+      const suffix = httpTarget.accessTokenQuery ? `?${httpTarget.accessTokenQuery}` : "";
+      const res = await currentFetchPassthrough(`${httpTarget.baseUrl}/${action}${suffix}`, {
         method: "POST",
         headers,
         body: JSON.stringify(params),
         signal: AbortSignal.timeout(actionTimeoutMs),
       });
+      void res.body?.cancel?.();
     }
   };
 
@@ -423,7 +432,7 @@ export function createOneBotBubbleController(options?: {
 
   const ackTracker = new OneBotAckTracker({
     sendAckMessage: sendAckOverTransport,
-    sleepFn,
+    ...(options?.sleepFn ? { sleepFn: options.sleepFn } : {}),
     ackDelayMs: options?.ackDelayMs ?? 10_000,
     ackWaitCapMs: options?.ackWaitCapMs ?? 8_000,
     nowFn,
@@ -432,42 +441,49 @@ export function createOneBotBubbleController(options?: {
     isAckEnabled: () => isInstalled() && features.slowAck,
   });
 
-  const claimTakeover = (convKey: string, plan: MatchedArmedPlan): boolean => {
-    if (!armed || armed.takeoverConvKey !== undefined) return false;
+  const claimTakeover = (convKey: string, plan: MatchedArmedPlan): ArmedOneBotState | undefined => {
+    if (!armed || armed.takeoverConvKey !== undefined) return undefined;
     armed.takeoverConvKey = convKey;
     armed.usePlainMd = plan.usePlainMd;
+    armed.takeoverInFlight = true;
+    armed.takeoverFailed = false;
     if (plan.isLongFirst) {
       armed.swallowConvKey = convKey;
       armed.remainingNorm = plan.fullNorm.slice(plan.chunkNorm.length).trimStart();
     }
-    return true;
+    return armed;
   };
 
-  const finishTakeover = (expectedRaw: string, isLongFirst: boolean): void => {
-    if (!armed || armed.text !== expectedRaw) return;
-    if (!isLongFirst || !armed.remainingNorm) {
+  const finishTakeover = (claimed: ArmedOneBotState, isLongFirst: boolean): void => {
+    claimed.takeoverInFlight = false;
+    if (armed !== claimed) return;
+    if (!isLongFirst || !claimed.remainingNorm) {
       armed = undefined;
     }
   };
 
   const runWsTakeover = async (opts: {
     session: SocketSession;
+    claimed: ArmedOneBotState;
     action: string;
     baseParams: Record<string, unknown>;
     parsed: ParsedOutboundOneBotMessage;
     bubbles: string[];
-    expectedRaw: string;
     isLongFirst: boolean;
     originalEcho: unknown;
   }): Promise<void> => {
+    const { claimed } = opts;
     let firstData: unknown;
     let firstFailedFrame: Record<string, unknown> | undefined;
     let cursor = 0;
+    let sentCount = 0;
 
     const sink: EnhancedMessageSink = {
       async sendMessage(bubbleText: string) {
+        if (!isInstalled() || opts.session.closed) return false;
         const index = cursor++;
         if (ackTracker.hasInFlightAck) await ackTracker.awaitSettled();
+        if (!isInstalled() || opts.session.closed) return false;
         ackTracker.noteVisible(
           conversationKey(extractActionRoute(opts.action, opts.baseParams) ?? { chatType: "private" }),
         );
@@ -485,7 +501,8 @@ export function createOneBotBubbleController(options?: {
         if (index === 0) {
           firstData = frame.data ?? { message_id: nextSyntheticMsgId() };
         }
-        if (armed) armed.bubblesSent++;
+        sentCount++;
+        claimed.bubblesSent++;
       },
     };
 
@@ -495,7 +512,7 @@ export function createOneBotBubbleController(options?: {
         pauseMs: BUBBLE_PAUSE_MS,
         sleepFn,
       });
-      finishTakeover(opts.expectedRaw, opts.isLongFirst);
+      finishTakeover(claimed, opts.isLongFirst);
       if (opts.originalEcho !== undefined && !opts.session.closed) {
         opts.session.bridge.dispatchInbound(
           JSON.stringify(
@@ -504,10 +521,14 @@ export function createOneBotBubbleController(options?: {
         );
       }
     } catch {
-      if (armed && armed.bubblesSent === 0) {
-        armed.takeoverConvKey = undefined;
-        armed.swallowConvKey = undefined;
-        armed.remainingNorm = undefined;
+      claimed.takeoverInFlight = false;
+      if (sentCount === 0) {
+        claimed.takeoverFailed = true;
+        if (armed === claimed) {
+          claimed.takeoverConvKey = undefined;
+          claimed.swallowConvKey = undefined;
+          claimed.remainingNorm = undefined;
+        }
         if (opts.originalEcho !== undefined && !opts.session.closed) {
           const errFrame = firstFailedFrame
             ? { ...firstFailedFrame, echo: opts.originalEcho }
@@ -515,6 +536,9 @@ export function createOneBotBubbleController(options?: {
           opts.session.bridge.dispatchInbound(JSON.stringify(errFrame));
         }
         return;
+      }
+      if (armed === claimed && (!opts.isLongFirst || !claimed.remainingNorm)) {
+        armed = undefined;
       }
       if (opts.originalEcho !== undefined && !opts.session.closed) {
         opts.session.bridge.dispatchInbound(
@@ -537,6 +561,8 @@ export function createOneBotBubbleController(options?: {
       closed: false,
       pendingActions: new Map(),
       loginEchoes: new Set(),
+      outboundChain: Promise.resolve(),
+      hasDeferredOutbound: false,
     };
     sockets.add(session);
 
@@ -553,6 +579,7 @@ export function createOneBotBubbleController(options?: {
 
     return {
       onServerFrame(rawData: unknown): FrameVerdict {
+        if (session.closed) return "pass";
         const textData =
           typeof rawData === "string"
             ? rawData
@@ -636,6 +663,7 @@ export function createOneBotBubbleController(options?: {
       },
 
       onClientFrame(rawData: string): FrameVerdict {
+        if (session.closed) return "pass";
         const frame = parseJsonObject(rawData);
         if (!frame || typeof frame.action !== "string") return "pass";
 
@@ -692,16 +720,20 @@ export function createOneBotBubbleController(options?: {
             ? norm(richMarkdownToPlainText(parsed.bodyText))
             : norm(parsed.bodyText);
           if (candidateChunk && armed.remainingNorm.startsWith(candidateChunk)) {
-            armed.remainingNorm = armed.remainingNorm.slice(candidateChunk.length).trimStart();
-            const pendingDone = armed.takeoverDone;
-            if (!armed.remainingNorm) armed = undefined;
+            const claimed = armed;
+            claimed.remainingNorm = (claimed.remainingNorm ?? "").slice(candidateChunk.length).trimStart();
+            const pendingDone = claimed.takeoverDone;
+            if (!claimed.remainingNorm && !claimed.takeoverInFlight) {
+              armed = undefined;
+            }
             if (frame.echo !== undefined) {
               const echo = frame.echo;
               void (pendingDone ?? Promise.resolve()).finally(() => {
                 if (!session.closed) {
-                  session.bridge.dispatchInbound(
-                    JSON.stringify(oneBotOkResponse({ message_id: nextSyntheticMsgId() }, echo)),
-                  );
+                  const resp = claimed.takeoverFailed
+                    ? { status: "failed", retcode: -1, data: null, echo }
+                    : oneBotOkResponse({ message_id: nextSyntheticMsgId() }, echo);
+                  session.bridge.dispatchInbound(JSON.stringify(resp));
                 }
               });
             }
@@ -721,19 +753,22 @@ export function createOneBotBubbleController(options?: {
             const bubbles = prepareBubbles(expectedRaw, plan.usePlainMd);
             if (bubbles.length <= 1) {
               armed = undefined;
-            } else if (claimTakeover(convKey, plan)) {
-              const job = runWsTakeover({
-                session,
-                action,
-                baseParams: params,
-                parsed,
-                bubbles,
-                expectedRaw,
-                isLongFirst: plan.isLongFirst,
-                originalEcho: frame.echo,
-              });
-              if (armed) armed.takeoverDone = job;
-              return "consume";
+            } else {
+              const claimed = claimTakeover(convKey, plan);
+              if (claimed) {
+                const job = runWsTakeover({
+                  session,
+                  claimed,
+                  action,
+                  baseParams: params,
+                  parsed,
+                  bubbles,
+                  isLongFirst: plan.isLongFirst,
+                  originalEcho: frame.echo,
+                });
+                claimed.takeoverDone = job;
+                return "consume";
+              }
             }
           }
         }
@@ -748,9 +783,23 @@ export function createOneBotBubbleController(options?: {
             ? rawData
             : JSON.stringify({ ...frame, params: { ...params, message: nextMessage } });
 
-        if (ackTracker.hasInFlightAck) {
-          void ackTracker.awaitSettled().finally(() => {
-            if (!session.closed) session.bridge.sendRaw(outPayload);
+        if (ackTracker.hasInFlightAck || session.hasDeferredOutbound) {
+          session.hasDeferredOutbound = true;
+          const nextChain = session.outboundChain
+            .catch(() => {})
+            .then(() => (ackTracker.hasInFlightAck ? ackTracker.awaitSettled() : undefined))
+            .then(() => {
+              if (!session.closed) {
+                try {
+                  session.bridge.sendRaw(outPayload);
+                } catch {}
+              }
+            });
+          session.outboundChain = nextChain;
+          void nextChain.finally(() => {
+            if (session.outboundChain === nextChain) {
+              session.hasDeferredOutbound = false;
+            }
           });
           return "consume";
         }
@@ -792,7 +841,18 @@ export function createOneBotBubbleController(options?: {
     const wsOrigin = httpToWsOrigin(match[1]!);
     const headersObj = new Headers(init.headers);
     const authHeader = headersObj.get("authorization") ?? undefined;
-    httpBasesByOrigin.set(wsOrigin, { baseUrl: httpBase, authHeader });
+    let accessTokenQuery: string | undefined;
+    if (url.includes("?")) {
+      try {
+        const tok = new URL(url).searchParams.get("access_token");
+        if (tok) accessTokenQuery = `access_token=${encodeURIComponent(tok)}`;
+      } catch {}
+    }
+    httpBasesByOrigin.set(wsOrigin, {
+      baseUrl: httpBase,
+      ...(authHeader ? { authHeader } : {}),
+      ...(accessTokenQuery ? { accessTokenQuery } : {}),
+    });
 
     const convKey = conversationKey(route);
     ackTracker.latchOutbound(wsOrigin, route);
@@ -823,8 +883,21 @@ export function createOneBotBubbleController(options?: {
         ? norm(richMarkdownToPlainText(parsed.bodyText))
         : norm(parsed.bodyText);
       if (candidateChunk && armed.remainingNorm.startsWith(candidateChunk)) {
-        armed.remainingNorm = armed.remainingNorm.slice(candidateChunk.length).trimStart();
-        if (!armed.remainingNorm) armed = undefined;
+        const claimed = armed;
+        claimed.remainingNorm = (claimed.remainingNorm ?? "").slice(candidateChunk.length).trimStart();
+        const pendingDone = claimed.takeoverDone;
+        if (!claimed.remainingNorm && !claimed.takeoverInFlight) {
+          armed = undefined;
+        }
+        if (pendingDone) {
+          await pendingDone.catch(() => {});
+        }
+        if (claimed.takeoverFailed) {
+          return new Response(JSON.stringify({ status: "failed", retcode: -1, data: null }), {
+            status: 502,
+            headers: { "content-type": "application/json" },
+          });
+        }
         return jsonOk({ message_id: nextSyntheticMsgId() });
       }
     }
@@ -836,48 +909,87 @@ export function createOneBotBubbleController(options?: {
         const bubbles = prepareBubbles(expectedRaw, plan.usePlainMd);
         if (bubbles.length <= 1) {
           armed = undefined;
-        } else if (claimTakeover(convKey, plan)) {
-          let firstData: unknown;
-          let cursor = 0;
-          const sink: EnhancedMessageSink = {
-            async sendMessage(bubbleText: string) {
-              const idx = cursor++;
-              const payload = buildOutboundBubblePayload(parsed, bubbleText, idx);
-              const res = await currentFetchPassthrough(input, {
-                ...init,
-                body: JSON.stringify({ ...params, message: payload }),
-              });
-              const data = (await res.json()) as {
-                status?: string;
-                retcode?: number;
-                data?: unknown;
-              };
-              if (data.status === "failed" || (typeof data.retcode === "number" && data.retcode !== 0 && data.retcode !== 1)) {
-                throw new Error("OneBot HTTP send failed");
-              }
-              if (idx === 0) firstData = data.data ?? { message_id: nextSyntheticMsgId() };
-              if (armed) armed.bubblesSent++;
-            },
-          };
+        } else {
+          const claimed = claimTakeover(convKey, plan);
+          if (claimed) {
+            let firstData: unknown;
+            let cursor = 0;
+            let sentCount = 0;
+            const sink: EnhancedMessageSink = {
+              async sendMessage(bubbleText: string) {
+                if (!isInstalled()) return false;
+                const idx = cursor++;
+                const payload = buildOutboundBubblePayload(parsed, bubbleText, idx);
+                const res = await currentFetchPassthrough(input, {
+                  ...init,
+                  body: JSON.stringify({ ...params, message: payload }),
+                });
+                let data:
+                  | {
+                      status?: string;
+                      retcode?: number;
+                      data?: unknown;
+                    }
+                  | undefined;
+                try {
+                  data = (await res.json()) as {
+                    status?: string;
+                    retcode?: number;
+                    data?: unknown;
+                  };
+                } catch {
+                  data = undefined;
+                }
+                if (
+                  !res.ok ||
+                  !data ||
+                  data.status === "failed" ||
+                  (typeof data.retcode === "number" && data.retcode !== 0 && data.retcode !== 1)
+                ) {
+                  throw new Error(`OneBot HTTP send failed (HTTP ${res.status})`);
+                }
+                if (idx === 0) firstData = data.data ?? { message_id: nextSyntheticMsgId() };
+                sentCount++;
+                claimed.bubblesSent++;
+              },
+            };
 
-          try {
-            await deliverBubbles(sink, bubbles, {
-              capabilities: PLAIN_PUSH_CAPABILITIES,
-              pauseMs: BUBBLE_PAUSE_MS,
-              sleepFn,
+            let resolveDone!: () => void;
+            claimed.takeoverDone = new Promise<void>((r) => {
+              resolveDone = r;
             });
-            finishTakeover(expectedRaw, plan.isLongFirst);
-            return jsonOk(firstData ?? { message_id: nextSyntheticMsgId() });
-          } catch (err) {
-            if (armed && armed.bubblesSent > 0) {
+            try {
+              await deliverBubbles(sink, bubbles, {
+                capabilities: PLAIN_PUSH_CAPABILITIES,
+                pauseMs: BUBBLE_PAUSE_MS,
+                sleepFn,
+              });
+              if (sentCount === 0 && !isInstalled()) {
+                claimed.takeoverInFlight = false;
+                claimed.takeoverFailed = true;
+                if (armed === claimed) armed = undefined;
+                return currentFetchPassthrough(input, init);
+              }
+              finishTakeover(claimed, plan.isLongFirst);
               return jsonOk(firstData ?? { message_id: nextSyntheticMsgId() });
+            } catch (err) {
+              claimed.takeoverInFlight = false;
+              if (sentCount > 0) {
+                if (armed === claimed && (!plan.isLongFirst || !claimed.remainingNorm)) {
+                  armed = undefined;
+                }
+                return jsonOk(firstData ?? { message_id: nextSyntheticMsgId() });
+              }
+              claimed.takeoverFailed = true;
+              if (armed === claimed) {
+                claimed.takeoverConvKey = undefined;
+                claimed.swallowConvKey = undefined;
+                claimed.remainingNorm = undefined;
+              }
+              throw err;
+            } finally {
+              resolveDone();
             }
-            if (armed) {
-              armed.takeoverConvKey = undefined;
-              armed.swallowConvKey = undefined;
-              armed.remainingNorm = undefined;
-            }
-            throw err;
           }
         }
       }
@@ -949,8 +1061,12 @@ export function createOneBotBubbleController(options?: {
       armed = undefined;
       for (const s of sockets) {
         s.closed = true;
-        for (const [, p] of s.pendingActions) clearTimeout(p.timer);
+        for (const [, p] of s.pendingActions) {
+          clearTimeout(p.timer);
+          p.resolve({ status: "failed", retcode: -1, data: null });
+        }
         s.pendingActions.clear();
+        s.loginEchoes.clear();
       }
       sockets.clear();
       selfIdsByOrigin.clear();
@@ -989,6 +1105,10 @@ export function createOneBotBubbleController(options?: {
 
     noteToolStart() {
       ackTracker.noteToolStart();
+    },
+
+    noteToolEnd() {
+      ackTracker.noteToolEnd();
     },
 
     endTurn() {

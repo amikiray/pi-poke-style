@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { cleanSanitizedOutboundText } from "./bubbles.ts";
 import {
+  applyPokeConfigPatch,
   canPlatformBeActiveInAnyScope,
   clonePokeConfig,
   configPath,
@@ -8,7 +9,6 @@ import {
   diffChangedPersonaScopes,
   hasRuntimeTransportConfigChanged,
   loadConfigSync,
-  normalizeLoadedConfig,
   resolveAgentDir,
   resolveEffectivePokeConfig,
   saveConfigUnlocked,
@@ -20,7 +20,7 @@ import {
   type PokeScopeOverride,
 } from "./config.ts";
 import { enrichPersonaWithConfigModel } from "./control.ts";
-import { describeToolProgressBubble } from "./delivery-core.ts";
+import { describeToolProgressBubble, isSilentLocalQueryTool } from "./delivery-core.ts";
 import { terminalBubbleTransform } from "./display.ts";
 import { lintReply, type LintIssue } from "./lint.ts";
 import {
@@ -61,6 +61,7 @@ import {
   getExternalMemoryProvider,
   registerStyleModule,
   resetStyleScopesAcrossModules,
+  type ExternalMemoryInspectResult,
   type StyleRuntimeModule,
 } from "./registry.ts";
 import {
@@ -256,9 +257,13 @@ function extractFlagOption(
     const lower = tok.toLowerCase();
     let matched = false;
     for (const flag of flagNames) {
-      if (lower === flag && i + 1 < tokens.length) {
-        extracted = tokens[++i];
-        matched = true;
+      if (lower === flag) {
+        const nextTok = tokens[i + 1];
+        if (nextTok && !nextTok.startsWith("-")) {
+          extracted = nextTok;
+          i++;
+          matched = true;
+        }
         break;
       }
       if (lower.startsWith(`${flag}=`)) {
@@ -424,6 +429,7 @@ export interface PokeExtensionOptions {
   ackDelayMs?: number;
   agentDir?: string;
   disableTransportInstall?: boolean;
+  suggestMode?: boolean;
   resolveDefaultPersona?: (opts: {
     scopeKey: string;
     config: PokeConfig;
@@ -452,8 +458,11 @@ export default function pokeStyleExtension(
   let activeTurnConfig: EffectivePokeConfig | undefined;
   let currentStepText = "";
   let stepHadModelText = false;
+  let stepIntermediateHandled = false;
   let lastProgressPhrase = "";
   let lastProgressAt = 0;
+  const activeAckToolIds = new Set<string>();
+  let anonAckSeq = 0;
   let pendingRuntimeRefresh = false;
   let sessionTimeZone: string | undefined;
   let unregisterTgUpdateHandler: (() => void) | undefined;
@@ -685,12 +694,14 @@ export default function pokeStyleExtension(
 
   const refreshRuntime = (): void => {
     if (extOptions?.disableTransportInstall) return;
-    if (config.enabled && config.terminalBubbles) {
-      pi.registerMarkdownTransformer(terminalBubbleTransform, {
-        messageTypes: ["assistant"],
-      });
-    } else {
-      pi.registerMarkdownTransformer((md) => md, { messageTypes: ["assistant"] });
+    if (typeof pi.registerMarkdownTransformer === "function") {
+      if (config.enabled && config.terminalBubbles) {
+        pi.registerMarkdownTransformer(terminalBubbleTransform, {
+          messageTypes: ["assistant"],
+        });
+      } else {
+        pi.registerMarkdownTransformer((md) => md, { messageTypes: ["assistant"] });
+      }
     }
     syncTelegramTransport();
     syncOneBotTransport();
@@ -700,6 +711,8 @@ export default function pokeStyleExtension(
   const endAllTurns = (): void => {
     activeBusyPlatform = undefined;
     activeTurnConfig = undefined;
+    activeAckToolIds.clear();
+    stepIntermediateHandled = false;
     for (const id of PLATFORM_IDS) controllers[id].endTurn();
     if (pendingRuntimeRefresh) {
       pendingRuntimeRefresh = false;
@@ -720,14 +733,23 @@ export default function pokeStyleExtension(
       lastSeenRevision = loaded.revision;
       configLoaded = true;
 
-      if (hadPrior) {
+      if (!hadPrior) {
+        if (activeBusyPlatform !== undefined) {
+          pendingRuntimeRefresh = true;
+        } else {
+          refreshRuntime();
+        }
+      } else {
         const changedPersonaScopes = diffChangedPersonaScopes(prev, config);
         if (changedPersonaScopes.length > 0) {
           resetStyleScopesAcrossModules(changedPersonaScopes, resolvedAgentDir());
         }
         if (hasRuntimeTransportConfigChanged(prev, config)) {
-          if (activeBusyPlatform !== undefined) pendingRuntimeRefresh = true;
-          else refreshRuntime();
+          if (activeBusyPlatform !== undefined) {
+            pendingRuntimeRefresh = true;
+          } else {
+            refreshRuntime();
+          }
         }
       }
       setStatus(lastCtx, formatCurrentStatus(config));
@@ -801,7 +823,10 @@ export default function pokeStyleExtension(
         resolvedPersonaId: resolvedP?.id ?? null,
         lastScopeKey: lastConvKey,
         ...(lastConfigParseError ? { parseError: lastConfigParseError } : {}),
-        model: modelRouter.getActiveState(asModelCtx(lastCtx)),
+        model: {
+          ...modelRouter.getActiveState(asModelCtx(lastCtx)),
+          available: modelRouter.getAvailableModels(asModelCtx(lastCtx)),
+        },
       };
     },
     async patchConfig(patch: Record<string, unknown>, opts?: { scope?: string }) {
@@ -809,66 +834,13 @@ export default function pokeStyleExtension(
       await withFileWriteLock(configPath(extOptions?.agentDir), async () => {
         refreshConfigFromDisk();
         const prev = clonePokeConfig(config);
+        const nextConfig = applyPokeConfigPatch(prev, patch, targetScope, {
+          clearEmptyScope: true,
+        });
 
-        if (targetScope && targetScope.toLowerCase() !== "global") {
-          if (
-            (targetScope.toLowerCase() === "all" || targetScope === "*") &&
-            Object.keys(patch).length === 0
-          ) {
-            delete config.scopes;
-          } else {
-            const nextScopes = { ...(config.scopes ?? {}) };
-            if (Object.keys(patch).length === 0) {
-              delete nextScopes[targetScope];
-            } else {
-              const merged: Record<string, unknown> = {
-                ...(nextScopes[targetScope] ?? {}),
-                ...patch,
-              };
-              for (const [k, v] of Object.entries(merged)) {
-                if (v === undefined) delete merged[k];
-              }
-              if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
-              else nextScopes[targetScope] = merged as PokeScopeOverride;
-            }
-            config = normalizeLoadedConfig({
-              ...config,
-              scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
-            });
-          }
-        } else {
-          const nextTg =
-            patch.telegram && typeof patch.telegram === "object"
-              ? { ...config.telegram, ...(patch.telegram as Partial<PlatformFeatureConfig>) }
-              : config.telegram;
-          const nextOb =
-            patch.onebot && typeof patch.onebot === "object"
-              ? { ...config.onebot, ...(patch.onebot as Partial<OneBotFeatureConfig>) }
-              : config.onebot;
-          const nextWx =
-            patch.wechat && typeof patch.wechat === "object"
-              ? { ...config.wechat, ...(patch.wechat as Partial<PlatformFeatureConfig>) }
-              : config.wechat;
-          const nextWeb =
-            patch.web && typeof patch.web === "object"
-              ? { ...config.web, ...(patch.web as Partial<PlatformFeatureConfig>) }
-              : config.web;
-          const nextPersonaModels =
-            "personaModels" in patch
-              ? mergePersonaModelsField(config.personaModels, patch.personaModels)
-              : config.personaModels;
-          config = normalizeLoadedConfig({
-            ...config,
-            ...patch,
-            telegram: nextTg,
-            onebot: nextOb,
-            wechat: nextWx,
-            web: nextWeb,
-            personaModels: nextPersonaModels,
-          });
-        }
-
-        lastSeenRevision = await saveConfigUnlocked(config, extOptions?.agentDir);
+        const nextRevision = await saveConfigUnlocked(nextConfig, extOptions?.agentDir);
+        config = nextConfig;
+        lastSeenRevision = nextRevision;
         lastConfigParseError = undefined;
         configLoaded = true;
 
@@ -877,9 +849,12 @@ export default function pokeStyleExtension(
           resetStyleScopesAcrossModules(changedScopes, resolvedAgentDir());
         }
         if (hasRuntimeTransportConfigChanged(prev, config)) {
-          activeTurnConfig = undefined;
-          pendingRuntimeRefresh = false;
-          refreshRuntime();
+          if (activeBusyPlatform !== undefined) {
+            pendingRuntimeRefresh = true;
+          } else {
+            pendingRuntimeRefresh = false;
+            refreshRuntime();
+          }
         }
         setStatus(lastCtx, formatCurrentStatus(config));
       });
@@ -964,12 +939,18 @@ export default function pokeStyleExtension(
             details: { ok: false },
           };
         }
-        const target: MemoryTarget = params.target === "user" ? "user" : "memory";
+        const explicitTarget: MemoryTarget | undefined =
+          params.target === "user"
+            ? "user"
+            : params.target === "memory"
+              ? "memory"
+              : undefined;
+        const target: MemoryTarget = explicitTarget ?? "memory";
         const action = params.action === "remove" ? "remove" : "save";
         const extMem = getExternalMemoryProvider(resolvedAgentDir());
         if (extMem) {
           const delegated = await extMem.rememberFact({
-            target,
+            ...(action === "remove" && !explicitTarget ? {} : { target }),
             action,
             fact,
             prompt: lastRawPrompt,
@@ -1085,8 +1066,7 @@ export default function pokeStyleExtension(
   };
 
   if (!extOptions?.disableTransportInstall) {
-    onebotCtrl.install();
-    wechatCtrl.install();
+    refreshConfigFromDisk();
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -1108,6 +1088,7 @@ export default function pokeStyleExtension(
     lastTurnPlatform = undefined;
     activeBusyPlatform = undefined;
     activeTurnConfig = undefined;
+    activeAckToolIds.clear();
     pendingRuntimeRefresh = false;
     sessionTimeZone = undefined;
     if (!shadowMode) {
@@ -1125,6 +1106,7 @@ export default function pokeStyleExtension(
     lastModelWarning = undefined;
     activeBusyPlatform = undefined;
     activeTurnConfig = undefined;
+    activeAckToolIds.clear();
     pendingRuntimeRefresh = false;
     convStates.clear();
     unregisterObEventHandler?.();
@@ -1191,7 +1173,9 @@ export default function pokeStyleExtension(
         const usersLabel = ob.allowedUsers.length > 0 ? ob.allowedUsers.length : "all";
         const groupsLabel = ob.allowedGroups.length > 0 ? ob.allowedGroups.length : "all";
         const extMem = getExternalMemoryProvider(resolvedAgentDir());
-        const mem = extMem ? extMem.inspectMemory({ prompt: lastRawPrompt }) : inspectWorkspaceMemory(extOptions?.agentDir);
+        const mem: ExternalMemoryInspectResult = extMem
+          ? extMem.inspectMemory({ prompt: lastRawPrompt })
+          : inspectWorkspaceMemory(extOptions?.agentDir);
         const pendingLint = convStates.get(lastConvKey)?.previousIssues.length ?? 0;
         const mState = modelRouter.getActiveState(asModelCtx(ctx));
         const modelLabel = mState.activeModel
@@ -1279,10 +1263,24 @@ export default function pokeStyleExtension(
           "--scope",
           "-s",
         ]);
-        const parsed = modeArg ? parseProgressModeToken(modeArg) : !config.telegram.progressBubbles;
+        const isScopedProgress = Boolean(scopeOpt && scopeOpt.toLowerCase() !== "global");
+        const effProgressCfg = isScopedProgress
+          ? resolveEffectivePokeConfig(config, scopeOpt)
+          : config;
+        const scopeLower = (scopeOpt ?? "").toLowerCase();
+        const currentProgressVal = isScopedProgress
+          ? scopeLower.startsWith("onebot:")
+            ? effProgressCfg.onebot.progressBubbles
+            : scopeLower.startsWith("wechat:")
+              ? effProgressCfg.wechat.progressBubbles
+              : scopeLower.startsWith("web:")
+                ? effProgressCfg.web.progressBubbles
+                : effProgressCfg.telegram.progressBubbles
+          : config.telegram.progressBubbles;
+        const parsed = modeArg ? parseProgressModeToken(modeArg) : !currentProgressVal;
         if (parsed !== undefined) {
           const isAckExplicit = modeArg.toLowerCase() === "ack";
-          if (scopeOpt && scopeOpt.toLowerCase() !== "global") {
+          if (isScopedProgress && scopeOpt) {
             await moduleEntry.patchConfig(
               {
                 progressBubbles: parsed,
@@ -1321,135 +1319,62 @@ export default function pokeStyleExtension(
         }
       }
 
-      if (cmd === "telegram") {
+      if (cmd === "telegram" || cmd === "wechat" || cmd === "wx" || cmd === "web") {
+        const platformKey: "telegram" | "wechat" | "web" =
+          cmd === "wx" ? "wechat" : cmd;
         const subParts = rest ? rest.toLowerCase().split(/\s+/) : [];
         const feature = subParts[0] ?? "";
         const val = subParts[1] ?? "";
         if (feature === "on" || feature === "off") {
           const on = feature === "on";
-          if (!on) {
-            if (activeBusyPlatform === "telegram") activeBusyPlatform = undefined;
-            telegramCtrl.endTurn();
-            telegramCtrl.disarm();
+          if (!on && platformKey !== "web") {
+            if (activeBusyPlatform === platformKey) activeBusyPlatform = undefined;
+            controllers[platformKey].endTurn();
+            controllers[platformKey].disarm();
           }
-          await moduleEntry.patchConfig({
-            telegram: {
-              bubbles: on,
-              steer: on,
-              slowAck: on,
-              ...(on ? {} : { progressBubbles: false }),
-              normalizePunctuation: on,
-            },
-          });
-          ctx.ui.notify(`telegram features ${on ? "on" : "off"}`, "info");
+          const platformPatch =
+            platformKey === "wechat"
+              ? {
+                  ...(on ? {} : { bubbles: false, slowAck: false, progressBubbles: false }),
+                  steer: on,
+                  normalizePunctuation: on,
+                }
+              : {
+                  bubbles: on,
+                  steer: on,
+                  slowAck: on,
+                  ...(on ? {} : { progressBubbles: false }),
+                  normalizePunctuation: on,
+                };
+          await moduleEntry.patchConfig({ [platformKey]: platformPatch });
+          ctx.ui.notify(`${platformKey} features ${on ? "on" : "off"}`, "info");
           return;
         }
-        const keyMap: Record<string, keyof PlatformFeatureConfig> = {
-          bubbles: "bubbles",
-          steer: "steer",
-          ack: "slowAck",
-          progress: "progressBubbles",
-          punct: "normalizePunctuation",
-        };
-        const targetKey = keyMap[feature];
-        const parsedVal =
-          targetKey === "progressBubbles"
-            ? val
-              ? parseProgressModeToken(val)
-              : !config.telegram.progressBubbles
-            : !val
-              ? !config.telegram[targetKey!]
-              : parseBoolToken(val);
-        if (targetKey && parsedVal !== undefined) {
-          if (targetKey === "bubbles" && !parsedVal) telegramCtrl.disarm();
-          await moduleEntry.patchConfig({ telegram: { [targetKey]: parsedVal } });
-          ctx.ui.notify(`telegram.${feature} ${parsedVal ? "on" : "off"}`, "info");
-          return;
-        }
-      }
-
-      if (cmd === "wechat" || cmd === "wx") {
-        const subParts = rest ? rest.toLowerCase().split(/\s+/) : [];
-        const feature = subParts[0] ?? "";
-        const val = subParts[1] ?? "";
-        if (feature === "on" || feature === "off") {
-          const on = feature === "on";
-          if (!on) {
-            if (activeBusyPlatform === "wechat") activeBusyPlatform = undefined;
-            wechatCtrl.endTurn();
-            wechatCtrl.disarm();
+        const keyMap = new Map<string, keyof PlatformFeatureConfig>([
+          ["bubbles", "bubbles"],
+          ["steer", "steer"],
+          ["ack", "slowAck"],
+          ["progress", "progressBubbles"],
+          ["punct", "normalizePunctuation"],
+        ]);
+        const targetKey = keyMap.get(feature);
+        if (targetKey) {
+          const parsedVal =
+            targetKey === "progressBubbles"
+              ? val
+                ? parseProgressModeToken(val)
+                : !config[platformKey].progressBubbles
+              : !val
+                ? !config[platformKey][targetKey]
+                : parseBoolToken(val);
+          if (parsedVal !== undefined) {
+            if (platformKey === "telegram" && targetKey === "bubbles" && !parsedVal) {
+              telegramCtrl.disarm();
+            }
+            await moduleEntry.patchConfig({ [platformKey]: { [targetKey]: parsedVal } });
+            ctx.ui.notify(`${platformKey}.${feature} ${parsedVal ? "on" : "off"}`, "info");
+            return;
           }
-          await moduleEntry.patchConfig({
-            wechat: {
-              ...(on ? {} : { bubbles: false, slowAck: false, progressBubbles: false }),
-              steer: on,
-              normalizePunctuation: on,
-            },
-          });
-          ctx.ui.notify(`wechat features ${on ? "on" : "off"}`, "info");
-          return;
-        }
-        const keyMap: Record<string, keyof PlatformFeatureConfig> = {
-          bubbles: "bubbles",
-          steer: "steer",
-          ack: "slowAck",
-          progress: "progressBubbles",
-          punct: "normalizePunctuation",
-        };
-        const targetKey = keyMap[feature];
-        const parsedVal =
-          targetKey === "progressBubbles"
-            ? val
-              ? parseProgressModeToken(val)
-              : !config.wechat.progressBubbles
-            : !val
-              ? !config.wechat[targetKey!]
-              : parseBoolToken(val);
-        if (targetKey && parsedVal !== undefined) {
-          await moduleEntry.patchConfig({ wechat: { [targetKey]: parsedVal } });
-          ctx.ui.notify(`wechat.${feature} ${parsedVal ? "on" : "off"}`, "info");
-          return;
-        }
-      }
-
-      if (cmd === "web") {
-        const subParts = rest ? rest.toLowerCase().split(/\s+/) : [];
-        const feature = subParts[0] ?? "";
-        const val = subParts[1] ?? "";
-        if (feature === "on" || feature === "off") {
-          const on = feature === "on";
-          await moduleEntry.patchConfig({
-            web: {
-              bubbles: on,
-              steer: on,
-              slowAck: on,
-              ...(on ? {} : { progressBubbles: false }),
-              normalizePunctuation: on,
-            },
-          });
-          ctx.ui.notify(`web features ${on ? "on" : "off"}`, "info");
-          return;
-        }
-        const keyMap: Record<string, keyof PlatformFeatureConfig> = {
-          bubbles: "bubbles",
-          steer: "steer",
-          ack: "slowAck",
-          progress: "progressBubbles",
-          punct: "normalizePunctuation",
-        };
-        const targetKey = keyMap[feature];
-        const parsedVal =
-          targetKey === "progressBubbles"
-            ? val
-              ? parseProgressModeToken(val)
-              : !config.web.progressBubbles
-            : !val
-              ? !config.web[targetKey!]
-              : parseBoolToken(val);
-        if (targetKey && parsedVal !== undefined) {
-          await moduleEntry.patchConfig({ web: { [targetKey]: parsedVal } });
-          ctx.ui.notify(`web.${feature} ${parsedVal ? "on" : "off"}`, "info");
-          return;
         }
       }
 
@@ -1497,34 +1422,36 @@ export default function pokeStyleExtension(
           }
         }
 
-        const keyMap: Record<
+        const keyMap = new Map<
           string,
           keyof Pick<
             OneBotFeatureConfig,
             "bubbles" | "steer" | "slowAck" | "progressBubbles" | "normalizePunctuation" | "groupRequireAt"
           >
-        > = {
-          bubbles: "bubbles",
-          steer: "steer",
-          ack: "slowAck",
-          progress: "progressBubbles",
-          punct: "normalizePunctuation",
-          at: "groupRequireAt",
-        };
-        const targetKey = keyMap[feature];
-        const parsedVal =
-          targetKey === "progressBubbles"
-            ? val
-              ? parseProgressModeToken(val)
-              : !config.onebot.progressBubbles
-            : !val
-              ? !config.onebot[targetKey!]
-              : parseBoolToken(val);
-        if (targetKey && parsedVal !== undefined) {
-          if (targetKey === "bubbles" && !parsedVal) onebotCtrl.disarm();
-          await moduleEntry.patchConfig({ onebot: { [targetKey]: parsedVal } });
-          ctx.ui.notify(`onebot.${feature} ${parsedVal ? "on" : "off"}`, "info");
-          return;
+        >([
+          ["bubbles", "bubbles"],
+          ["steer", "steer"],
+          ["ack", "slowAck"],
+          ["progress", "progressBubbles"],
+          ["punct", "normalizePunctuation"],
+          ["at", "groupRequireAt"],
+        ]);
+        const targetKey = keyMap.get(feature);
+        if (targetKey) {
+          const parsedVal =
+            targetKey === "progressBubbles"
+              ? val
+                ? parseProgressModeToken(val)
+                : !config.onebot.progressBubbles
+              : !val
+                ? !config.onebot[targetKey]
+                : parseBoolToken(val);
+          if (parsedVal !== undefined) {
+            if (targetKey === "bubbles" && !parsedVal) onebotCtrl.disarm();
+            await moduleEntry.patchConfig({ onebot: { [targetKey]: parsedVal } });
+            ctx.ui.notify(`onebot.${feature} ${parsedVal ? "on" : "off"}`, "info");
+            return;
+          }
         }
       }
 
@@ -1812,7 +1739,7 @@ export default function pokeStyleExtension(
         const extMem = getExternalMemoryProvider(resolvedAgentDir());
 
         if (sub === "show" || sub === "list") {
-          const info = extMem
+          const info: ExternalMemoryInspectResult = extMem
             ? extMem.inspectMemory({ prompt: lastRawPrompt })
             : inspectWorkspaceMemory(extOptions?.agentDir);
           const personaNote =
@@ -1889,33 +1816,49 @@ export default function pokeStyleExtension(
         }
 
         if ((sub === "del" || sub === "rm" || sub === "remove") && subRest) {
-          if (extMem) {
-            let delTarget: "memory" | "user" | "persona" = "memory";
-            let delPersonaId: string | undefined;
-            let delQuery = subRest;
-            if (delQuery.startsWith("--user ")) {
-              delTarget = "user";
-              delQuery = delQuery.slice("--user ".length).trim();
-            } else if (delQuery.startsWith("--persona=")) {
-              const sp = delQuery.indexOf(" ");
-              if (sp > "--persona=".length) {
-                delTarget = "persona";
-                delPersonaId = delQuery.slice("--persona=".length, sp).trim();
-                delQuery = delQuery.slice(sp + 1).trim();
-              }
-            } else if (delQuery.startsWith("--persona ")) {
+          let delTarget: "memory" | "user" | "persona" | "all" = extMem ? "memory" : "all";
+          let delPersonaId: string | undefined;
+          let delQuery = subRest;
+          if (/^--user(?:\s|$)/i.test(delQuery)) {
+            delTarget = "user";
+            delQuery = delQuery.replace(/^--user\s*/i, "").trim();
+          } else if (/^--persona=/i.test(delQuery)) {
+            const sp = delQuery.indexOf(" ");
+            if (sp > "--persona=".length) {
               delTarget = "persona";
-              const after = delQuery.slice("--persona ".length).trim();
-              const sp = after.indexOf(" ");
-              if (sp > 0 && normalizePersonaId(after.slice(0, sp))) {
-                delPersonaId = after.slice(0, sp).trim();
+              delPersonaId = delQuery.slice("--persona=".length, sp).trim();
+              delQuery = delQuery.slice(sp + 1).trim();
+            } else {
+              delTarget = "persona";
+              delPersonaId = delQuery.slice("--persona=".length).trim();
+              delQuery = "";
+            }
+          } else if (/^--persona(?:\s|$)/i.test(delQuery)) {
+            delTarget = "persona";
+            const after = delQuery.replace(/^--persona\s*/i, "").trim();
+            const sp = after.indexOf(" ");
+            if (sp > 0) {
+              const maybeId = after.slice(0, sp).trim();
+              if (resolvePersona(maybeId, { agentDir: extOptions?.agentDir })) {
+                delPersonaId = normalizePersonaId(maybeId);
                 delQuery = after.slice(sp + 1).trim();
               } else {
                 delQuery = after;
               }
+            } else {
+              delQuery = after;
             }
+          }
+          if (!delQuery) {
+            ctx.ui.notify(
+              "usage: /poke memory del [--user|--persona[=<id>]] <query>",
+              "warning",
+            );
+            return;
+          }
+          if (extMem) {
             const res = await extMem.rememberFact({
-              target: delTarget,
+              target: delTarget === "all" ? "memory" : delTarget,
               personaId: delPersonaId,
               action: "remove",
               fact: delQuery,
@@ -1925,8 +1868,16 @@ export default function pokeStyleExtension(
             ctx.ui.notify(res.message, res.ok ? "info" : "warning");
             return;
           }
+          if (delTarget === "persona") {
+            ctx.ui.notify(
+              "persona-scoped memory slices require pi-scoped-memory",
+              "warning",
+            );
+            return;
+          }
           const removed = removeWorkspaceMemoryFact({
-            query: subRest,
+            query: delQuery,
+            target: delTarget,
             agentDir: extOptions?.agentDir,
           });
           ctx.ui.notify(`removed ${removed} memory item(s)`, "info");
@@ -1934,7 +1885,8 @@ export default function pokeStyleExtension(
         }
 
         if (sub === "clear") {
-          if (subRest === "persona") {
+          const clearArg = subRest.toLowerCase();
+          if (clearArg === "persona") {
             if (!extMem) {
               ctx.ui.notify(
                 "persona-scoped memory slices require pi-scoped-memory",
@@ -1949,8 +1901,20 @@ export default function pokeStyleExtension(
             ctx.ui.notify(`cleared persona scoped memory (${res.removed} item(s))`, "info");
             return;
           }
-          const target =
-            subRest === "user" || subRest === "memory" ? subRest : "all";
+          if (
+            clearArg !== "" &&
+            clearArg !== "all" &&
+            clearArg !== "user" &&
+            clearArg !== "memory"
+          ) {
+            ctx.ui.notify(
+              `unknown memory clear target "${subRest}". Expected: user | memory | persona | all`,
+              "warning",
+            );
+            return;
+          }
+          const target: "user" | "memory" | "all" =
+            clearArg === "user" || clearArg === "memory" ? clearArg : "all";
           if (extMem) {
             const res = await extMem.clearMemory({ target, prompt: lastRawPrompt });
             ctx.ui.notify(`cleared ${target} scoped memory (${res.removed} item(s))`, "info");
@@ -1988,9 +1952,31 @@ export default function pokeStyleExtension(
     activeTurnConfig = turnConfig;
     currentStepText = "";
     stepHadModelText = false;
+    stepIntermediateHandled = false;
     lastProgressPhrase = "";
     lastProgressAt = 0;
+    activeAckToolIds.clear();
     disarmAll();
+    if (pendingRuntimeRefresh) {
+      pendingRuntimeRefresh = false;
+      refreshRuntime();
+    }
+
+    // Always compute firewall/platform identity before any early return so stale prior-turn state
+    // can never leak into remember_chat_fact or message_end when poke-style is disabled or headless.
+    const obRoute = parseOneBotEnvelopeRoute(prompt);
+    const wxRoute = parseWeChatEnvelopeRoute(prompt);
+    const webRoute = parseWebEnvelopeRoute(prompt);
+    lastTurnGroupId =
+      obRoute?.chatType === "group" || obRoute?.groupId
+        ? obRoute.groupId || "public"
+        : wxRoute && (wxRoute.chatType === "group" || !wxRoute.isOwner)
+          ? wxRoute.alias || "wechat-restricted"
+          : webRoute?.isGroup
+            ? webRoute.groupId || webRoute.guestId || webRoute.threadId || "public"
+            : undefined;
+    lastUserFeatures = featuresFromPrompt(prompt);
+    lastTurnPlatform = detectChatPlatform(prompt);
 
     const options = event.systemPromptOptions;
     if (!options) return;
@@ -2005,27 +1991,16 @@ export default function pokeStyleExtension(
         for (const id of PLATFORM_IDS) controllers[id].beginOtherTurn();
       }
       if (options.sections) delete options.sections[POKE_SECTION];
-      if (options.forceSystemPrompt && options.forceSystemPrompt.includes(POKE_OPEN)) {
-        return { systemPrompt: stripPokeSection(options.forceSystemPrompt) };
+      if (options.forceSystemPrompt !== undefined) {
+        const basePrompt = event.systemPrompt ?? options.forceSystemPrompt;
+        if (basePrompt.includes(POKE_OPEN)) {
+          return { systemPrompt: stripPokeSection(basePrompt) };
+        }
       }
       return;
     }
 
-    const obRoute = parseOneBotEnvelopeRoute(prompt);
-    const wxRoute = parseWeChatEnvelopeRoute(prompt);
-    const webRoute = parseWebEnvelopeRoute(prompt);
-    lastTurnGroupId =
-      obRoute?.chatType === "group" || obRoute?.groupId
-        ? obRoute.groupId || "public"
-        : wxRoute && (wxRoute.chatType === "group" || !wxRoute.isOwner)
-          ? wxRoute.alias || "wechat-restricted"
-          : webRoute?.isGroup
-            ? webRoute.groupId || webRoute.guestId || webRoute.threadId || "public"
-            : undefined;
     const convState = getConversationState(convStates, lastConvKey);
-
-    lastUserFeatures = featuresFromPrompt(prompt);
-    lastTurnPlatform = detectChatPlatform(prompt);
 
     if (!shadowMode) {
       telegramCtrl.configure(turnConfig.telegram);
@@ -2082,6 +2057,7 @@ export default function pokeStyleExtension(
       includeMemory: !hasExternalMemory,
       includeUserMemory: !lastTurnGroupId,
       memoryDir: hasExternalMemory ? undefined : extOptions?.agentDir,
+      compactWeChatSuggest: Boolean(extOptions?.suggestMode),
     });
 
     if (!shadowMode && lastUserFeatures?.text) {
@@ -2107,6 +2083,7 @@ export default function pokeStyleExtension(
     if (!msg?.role || msg.role === "assistant") {
       currentStepText = "";
       stepHadModelText = false;
+      stepIntermediateHandled = false;
     }
   });
 
@@ -2135,7 +2112,8 @@ export default function pokeStyleExtension(
     }
     if (subType === "toolcall_start") {
       const trimmed = currentStepText.trim();
-      if (!trimmed || !lastTurnPlatform) return;
+      if (!trimmed || !lastTurnPlatform || stepIntermediateHandled) return;
+      stepIntermediateHandled = true;
       const pFlags = snap[lastTurnPlatform];
       const ctrl = controllers[lastTurnPlatform];
       if (pFlags.progressBubbles) {
@@ -2157,13 +2135,15 @@ export default function pokeStyleExtension(
     if (shadowMode) return;
     const snap = currentTurnOrGlobalConfig();
     if (!snap.enabled || !lastTurnPlatform) return;
+    const ev = (event ?? {}) as { toolCallId?: unknown; toolName?: unknown; args?: unknown };
+    const toolName = String(ev.toolName ?? "");
+    if (isSilentLocalQueryTool(toolName)) return;
     const pFlags = snap[lastTurnPlatform];
     if (pFlags.progressBubbles) {
       if (!stepHadModelText) {
-        const ev = (event ?? {}) as { toolName?: unknown; args?: unknown };
         const now = Date.now();
         const phrase = describeToolProgressBubble(
-          String(ev.toolName ?? ""),
+          toolName,
           ev.args,
           lastUserFeatures?.text ?? "",
           {
@@ -2181,18 +2161,45 @@ export default function pokeStyleExtension(
       return;
     }
     if (!pFlags.slowAck) return;
+    const toolCallId =
+      typeof ev.toolCallId === "string" && ev.toolCallId
+        ? ev.toolCallId
+        : `__anon_${++anonAckSeq}`;
+    activeAckToolIds.add(toolCallId);
     controllers[lastTurnPlatform].noteToolStart();
+  });
+
+  pi.on("tool_execution_end", async (event) => {
+    if (shadowMode) return;
+    const snap = currentTurnOrGlobalConfig();
+    if (!snap.enabled || !lastTurnPlatform) return;
+    const ev = (event ?? {}) as { toolCallId?: unknown; toolName?: unknown };
+    const toolCallId = typeof ev.toolCallId === "string" ? ev.toolCallId : "";
+    if (toolCallId) {
+      if (!activeAckToolIds.delete(toolCallId)) return;
+      controllers[lastTurnPlatform].noteToolEnd();
+      return;
+    }
+    if (isSilentLocalQueryTool(String(ev.toolName ?? ""))) return;
+    let anonKey: string | undefined;
+    for (const id of activeAckToolIds) {
+      if (id.startsWith("__anon_")) {
+        anonKey = id;
+        break;
+      }
+    }
+    if (!anonKey) return;
+    activeAckToolIds.delete(anonKey);
+    controllers[lastTurnPlatform].noteToolEnd();
   });
 
   pi.on("agent_end", async () => {
     activeBusyPlatform = undefined;
     activeTurnConfig = undefined;
+    activeAckToolIds.clear();
     currentStepText = "";
     stepHadModelText = false;
-    if (pendingRuntimeRefresh) {
-      pendingRuntimeRefresh = false;
-      refreshRuntime();
-    }
+    stepIntermediateHandled = false;
   });
 
   pi.on("agent_settled", async () => {
@@ -2221,7 +2228,8 @@ export default function pokeStyleExtension(
     if (!rawText.trim()) return;
 
     if (message.stopReason === "toolUse") {
-      if (lastTurnPlatform) {
+      if (lastTurnPlatform && !stepIntermediateHandled) {
+        stepIntermediateHandled = true;
         const pFlags = snap[lastTurnPlatform];
         const ctrl = controllers[lastTurnPlatform];
         if (pFlags.progressBubbles) {

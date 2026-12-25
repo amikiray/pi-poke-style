@@ -1,4 +1,5 @@
 import { TELEGRAM_LIMIT } from "../bubbles.ts";
+import { sliceUtf16Safe, splitUtf16Safe } from "../markdown-spans.ts";
 
 export function norm(text: string): string {
   return text.replace(/\r\n/g, "\n").trim();
@@ -18,7 +19,10 @@ export function previewMatchesFinal(previewText: string, finalText: string): boo
   const f = norm(finalText);
   if (!p || !f) return false;
   if (p === f) return true;
-  if (f.length > TELEGRAM_LIMIT && p === f.slice(0, TELEGRAM_LIMIT)) return true;
+  if (f.length > TELEGRAM_LIMIT) {
+    if (p === f.slice(0, TELEGRAM_LIMIT)) return true;
+    if (p === sliceUtf16Safe(f, 0, TELEGRAM_LIMIT).chunk) return true;
+  }
   return false;
 }
 
@@ -54,8 +58,8 @@ export function telegramChunks(text: string): string[] {
         lineCurrent = line;
         continue;
       }
-      for (let i = 0; i < line.length; i += TELEGRAM_LIMIT) {
-        lineChunks.push(line.slice(i, i + TELEGRAM_LIMIT));
+      for (const piece of splitUtf16Safe(line, TELEGRAM_LIMIT)) {
+        lineChunks.push(piece);
       }
     }
     if (lineCurrent.length > 0) lineChunks.push(lineCurrent);

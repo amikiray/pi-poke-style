@@ -1,4 +1,4 @@
-import { pickAckPhrase } from "../delivery-core.ts";
+import { awaitWithTimeout, pickAckPhrase } from "../delivery-core.ts";
 import { parseOneBotEnvelopeRoute, stripOneBotEnvelope } from "../envelope.ts";
 import type { OneBotFeatureConfig } from "../platforms/types.ts";
 import { norm } from "../telegram/chunks.ts";
@@ -26,6 +26,7 @@ interface OneBotAckTurn {
   arrivedAt: number;
   userText: string;
   toolStarted: boolean;
+  activeTools: number;
   visible: boolean;
   ackSent: boolean;
   ended: boolean;
@@ -48,7 +49,7 @@ export interface OneBotAckTrackerOptions {
     route: OneBotConversationRoute,
     text: string,
   ) => Promise<void>;
-  sleepFn: (ms: number) => Promise<void>;
+  sleepFn?: (ms: number) => Promise<void>;
   ackDelayMs: number;
   ackWaitCapMs: number;
   nowFn: () => number;
@@ -139,7 +140,11 @@ export class OneBotAckTracker {
     const cleanedHint = promptHint !== undefined ? norm(stripOneBotEnvelope(promptHint)) : "";
 
     let msg: IncomingOneBotMsg | undefined;
-    let matchedByHint = false;
+    let matchedExact = false;
+
+    const hasExplicitRoute = Boolean(
+      routeHint?.groupId || routeHint?.userId || routeHint?.chatType,
+    );
 
     const routeMatches = (item: IncomingOneBotMsg): boolean => {
       if (!routeHint) return true;
@@ -156,32 +161,56 @@ export class OneBotAckTracker {
           break;
         }
       }
-      if (!msg && this.incoming.length > 0) msg = this.incoming[this.incoming.length - 1];
-      this.incoming.length = 0;
+      if (!msg && !hasExplicitRoute && this.incoming.length > 0) {
+        msg = this.incoming[this.incoming.length - 1];
+      }
+      if (msg) {
+        for (let i = this.incoming.length - 1; i >= 0; i--) {
+          if (this.incoming[i]!.conversationKey === msg.conversationKey) {
+            this.incoming.splice(i, 1);
+          }
+        }
+      } else if (!hasExplicitRoute) {
+        this.incoming.length = 0;
+      }
       this.historyMerged = false;
     } else if (promptHint !== undefined) {
       if (cleanedHint) {
-        const idx = this.incoming.findIndex(
-          (item) =>
-            routeMatches(item) &&
-            item.text &&
-            (norm(item.text) === cleanedHint || cleanedHint.includes(norm(item.text))),
+        const exactIdx = this.incoming.findIndex(
+          (item) => routeMatches(item) && item.text && norm(item.text) === cleanedHint,
         );
-        if (idx >= 0) {
-          msg = this.incoming[idx];
-          this.incoming.splice(0, idx + 1);
-          matchedByHint = true;
+        if (exactIdx >= 0) {
+          msg = this.incoming[exactIdx];
+          this.incoming.splice(exactIdx, 1);
+          matchedExact = true;
+        } else {
+          let bestIdx = -1;
+          let bestLen = 0;
+          for (let i = 0; i < this.incoming.length; i++) {
+            const item = this.incoming[i]!;
+            if (!routeMatches(item)) continue;
+            const itemNorm = norm(item.text);
+            if (itemNorm.length < 4) continue;
+            if (cleanedHint.includes(itemNorm) && itemNorm.length > bestLen) {
+              bestLen = itemNorm.length;
+              bestIdx = i;
+            }
+          }
+          if (bestIdx >= 0) {
+            msg = this.incoming[bestIdx];
+            this.incoming.splice(bestIdx, 1);
+          }
         }
       }
       if (!msg && (routeHint?.groupId || routeHint?.userId)) {
         const idx = this.incoming.findIndex((item) => routeMatches(item));
         if (idx >= 0) {
           msg = this.incoming[idx];
-          this.incoming.splice(0, idx + 1);
-          matchedByHint = true;
+          this.incoming.splice(idx, 1);
+          matchedExact = true;
         }
       }
-      if (!msg) {
+      if (!msg && !hasExplicitRoute) {
         msg = this.incoming.shift();
       }
     } else {
@@ -203,6 +232,7 @@ export class OneBotAckTracker {
         arrivedAt: now,
         userText: cleanedHint,
         toolStarted: false,
+        activeTools: 0,
         visible: false,
         ackSent: false,
         ended: false,
@@ -221,10 +251,11 @@ export class OneBotAckTracker {
       arrivedAt: msg.at,
       userText: msg.text,
       toolStarted: false,
+      activeTools: 0,
       visible: false,
       ackSent: false,
       ended: false,
-      speculative: !matchedByHint,
+      speculative: !matchedExact,
     };
   }
 
@@ -260,9 +291,19 @@ export class OneBotAckTracker {
 
   noteToolStart(): void {
     const t = this.ackTurn;
-    if (!t || t.toolStarted) return;
+    if (!t) return;
     t.toolStarted = true;
+    t.activeTools++;
     this.scheduleAck(t);
+  }
+
+  noteToolEnd(): void {
+    const t = this.ackTurn;
+    if (!t) return;
+    t.activeTools = Math.max(0, t.activeTools - 1);
+    if (t.activeTools === 0) {
+      this.clearTimer(t);
+    }
   }
 
   sendProgressBubble(rawText: string): void {
@@ -308,10 +349,7 @@ export class OneBotAckTracker {
 
   async awaitSettled(): Promise<void> {
     if (!this.ackSending) return;
-    await Promise.race([
-      this.ackSending.catch(() => {}),
-      this.opts.sleepFn(this.opts.ackWaitCapMs),
-    ]);
+    await awaitWithTimeout(this.ackSending, this.opts.ackWaitCapMs, this.opts.sleepFn);
   }
 
   endTurn(): void {
@@ -345,6 +383,7 @@ export class OneBotAckTracker {
       !t.ackSent &&
       !t.visible &&
       t.toolStarted &&
+      t.activeTools > 0 &&
       !t.awaitingChat &&
       !t.noInboundObserved &&
       !!t.conversationKey
@@ -355,7 +394,9 @@ export class OneBotAckTracker {
     if (t.timer || !this.ackStillWanted(t)) return;
     const wait = Math.max(0, t.arrivedAt + this.opts.ackDelayMs - this.opts.nowFn());
     t.timer = setTimeout(() => {
-      const p = this.sendAck(t);
+      t.timer = undefined;
+      const prev = this.ackSending ?? Promise.resolve();
+      const p = prev.catch(() => {}).then(() => this.sendAck(t));
       this.ackSending = p;
       void p.finally(() => {
         if (this.ackSending === p) this.ackSending = undefined;
@@ -365,7 +406,6 @@ export class OneBotAckTracker {
   }
 
   private async sendAck(t: OneBotAckTurn): Promise<void> {
-    t.timer = undefined;
     if (!this.ackStillWanted(t)) return;
     if (this.opts.nowFn() - t.arrivedAt < this.opts.ackDelayMs) {
       this.scheduleAck(t);

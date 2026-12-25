@@ -15,7 +15,10 @@ export interface OneBotSinkOptions {
 }
 
 export function parseOneBotConversationId(conversationId: string): OneBotConversationRoute {
-  const trimmed = conversationId.trim();
+  let trimmed = conversationId.trim();
+  if (/^onebot:/i.test(trimmed)) {
+    trimmed = trimmed.slice("onebot:".length).trim();
+  }
   const groupMatch = /^group:(.+)$/i.exec(trimmed);
   if (groupMatch) {
     return { chatType: "group", groupId: groupMatch[1]!.trim() };
@@ -27,10 +30,12 @@ export function parseOneBotConversationId(conversationId: string): OneBotConvers
   return { chatType: "private", userId: trimmed };
 }
 
-function toOneBotNumericOrStringId(id: string | undefined): number | string {
+export function toOneBotNumericOrStringId(id: string | undefined): number | string {
   if (!id) return "";
-  const n = Number(id);
-  return Number.isSafeInteger(n) && String(n) === id ? n : id;
+  const trimmed = id.trim();
+  if (!trimmed) return "";
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && String(n) === trimmed ? n : trimmed;
 }
 
 export function createOneBotMessageSink(
@@ -80,14 +85,33 @@ export function createDirectOneBotPlatform(
             headers,
             body: JSON.stringify(params),
           });
-          const data = (await res.json()) as {
-            status?: string;
-            retcode?: number;
-            msg?: string;
-            wording?: string;
-          };
-          if (data.status === "failed" || (typeof data.retcode === "number" && data.retcode !== 0 && data.retcode !== 1)) {
-            throw new Error(data.wording || data.msg || `${action} failed`);
+          let data:
+            | {
+                status?: string;
+                retcode?: number;
+                msg?: string;
+                wording?: string;
+              }
+            | undefined;
+          try {
+            data = (await res.json()) as {
+              status?: string;
+              retcode?: number;
+              msg?: string;
+              wording?: string;
+            };
+          } catch {
+            data = undefined;
+          }
+          if (
+            !res.ok ||
+            !data ||
+            data.status === "failed" ||
+            (typeof data.retcode === "number" && data.retcode !== 0 && data.retcode !== 1)
+          ) {
+            throw new Error(
+              data?.wording || data?.msg || `${action} failed (HTTP ${res.status})`,
+            );
           }
         },
       });

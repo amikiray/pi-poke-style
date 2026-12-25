@@ -16,7 +16,7 @@ export interface OneBotConversationRoute {
   groupId?: string;
 }
 
-const CQ_TAG_RE = /\[CQ:([a-zA-Z0-9_.-]+)((?:,[^,\]]+=[^\]]*)*)\]/g;
+const CQ_TAG_RE = /\[CQ:([a-zA-Z0-9_.-]+)((?:,[^,\]]+=[^\]]*)?)\]/g;
 const LEADING_PREFIX_CQ_RE = /^(?:\s*\[CQ:(?:reply|at),[^\]]*\])+/i;
 
 export function conversationKey(route: OneBotConversationRoute): string {
@@ -280,7 +280,9 @@ export function buildOutboundBubblePayload(
   }
 
   const encoded =
-    !parsed.autoEscape && parsed.bridgeEscapedCq ? escapeCqText(bubbleText) : bubbleText;
+    !parsed.autoEscape && (parsed.bridgeEscapedCq || parsed.splittable)
+      ? escapeCqText(bubbleText)
+      : bubbleText;
   if (index === 0 && parsed.firstBubblePrefixCq) {
     return `${parsed.firstBubblePrefixCq}${parsed.firstBubbleJoinSpace}${encoded}`;
   }
@@ -306,9 +308,9 @@ function normalizeCqStringText(
 
   const cqTokens: string[] = [];
   let n = 0;
-  while (input.includes(`\uE100${n}:`) || input.includes(`:${n}\uE101`)) n++;
-  const pre = `\uE100${n}:`;
-  const suf = `:${n}\uE101`;
+  while (input.includes(`\uE100${n}_`) || input.includes(`_${n}\uE101`)) n++;
+  const pre = `\uE100${n}_`;
+  const suf = `_${n}\uE101`;
 
   CQ_TAG_RE.lastIndex = 0;
   const masked = input.replace(CQ_TAG_RE, (m) => {
@@ -386,23 +388,28 @@ export function normalizeOneBotPayloadText(
   return changed ? out : message;
 }
 
+function asPositiveEntityId(value: unknown): string | undefined {
+  const id = asEntityId(value);
+  return id && id !== "0" ? id : undefined;
+}
+
 export function extractActionRoute(
   action: string,
   params: Record<string, unknown> | null | undefined,
 ): OneBotConversationRoute | undefined {
   if (!params) return undefined;
   if (action === "send_private_msg") {
-    const userId = asEntityId(params.user_id);
+    const userId = asPositiveEntityId(params.user_id);
     return userId ? { chatType: "private", userId } : undefined;
   }
   if (action === "send_group_msg") {
-    const groupId = asEntityId(params.group_id);
+    const groupId = asPositiveEntityId(params.group_id);
     return groupId ? { chatType: "group", groupId } : undefined;
   }
   if (action === "send_msg") {
     const explicitType = params.message_type;
-    const groupId = asEntityId(params.group_id);
-    const userId = asEntityId(params.user_id);
+    const groupId = asPositiveEntityId(params.group_id);
+    const userId = asPositiveEntityId(params.user_id);
     if (explicitType === "group" || (explicitType !== "private" && groupId)) {
       return groupId ? { chatType: "group", groupId } : undefined;
     }

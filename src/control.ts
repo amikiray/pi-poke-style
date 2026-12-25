@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
+  applyPokeConfigPatch,
+  atomicWriteFile,
   clonePokeConfig,
   loadConfigSync,
   mutateConfigAtomically,
-  normalizeLoadedConfig,
   readStrictJsonObjectOrAbsent,
   resolveAgentDir,
   resolveEffectivePokeConfig,
@@ -104,15 +104,7 @@ function findLiveModuleForAgentDir(
 }
 
 async function atomicWriteJson(path: string, data: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    await writeFile(tmpPath, JSON.stringify(data, null, "\t") + "\n", "utf8");
-    await rename(tmpPath, path);
-  } catch (err) {
-    await unlink(tmpPath).catch(() => {});
-    throw err;
-  }
+  await atomicWriteFile(path, JSON.stringify(data, null, "\t") + "\n");
 }
 
 function readExternalModuleJsonSync(
@@ -148,10 +140,14 @@ function coerceClampedIntField(
   min: number,
   max: number,
 ): number {
-  if (typeof raw === "boolean" || raw === null || raw === "") {
+  if (typeof raw !== "number" && typeof raw !== "string") {
     throw new Error(`Expected integer (${min}..${max}) for "${key}", got ${JSON.stringify(raw)}.`);
   }
-  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (typeof raw === "string" && !trimmed) {
+    throw new Error(`Expected integer (${min}..${max}) for "${key}", got ${JSON.stringify(raw)}.`);
+  }
+  const n = typeof raw === "number" ? raw : Number(trimmed);
   if (!Number.isFinite(n)) {
     throw new Error(`Expected integer (${min}..${max}) for "${key}", got ${JSON.stringify(raw)}.`);
   }
@@ -253,10 +249,12 @@ function normalizeOfflineExternalModuleConfig(
     : 2;
 
   const out: Record<string, unknown> = {
+    ...raw,
     enabled,
     autoPrefetch,
     maxInject,
   };
+  delete out.scopes;
 
   if (moduleId === "memewiki") {
     out.spiceEnabled = typeof raw.spiceEnabled === "boolean" ? raw.spiceEnabled : false;
@@ -378,7 +376,8 @@ export function getControlSnapshot(opts?: {
   agentDir?: string;
 }): ControlSnapshot {
   const resolvedDir = resolveAgentDir(opts?.agentDir);
-  const scopeKey = opts?.scope?.trim() || "local:default";
+  const rawScope = opts?.scope?.trim();
+  const scopeKey = !rawScope || rawScope.toLowerCase() === "global" ? "local:default" : rawScope;
   const livePoke = findLiveModuleForAgentDir("poke", resolvedDir);
   const pokeState = livePoke?.getState(scopeKey);
 
@@ -567,6 +566,10 @@ export async function patchPokeConfig(
     }
   }
 
+  if (isScoped && Object.keys(patch).length === 0) {
+    return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
+  }
+
   const livePoke = findLiveModuleForAgentDir("poke", resolvedDir);
   if (livePoke) {
     await livePoke.patchConfig(
@@ -577,51 +580,19 @@ export async function patchPokeConfig(
   }
 
   const { result: resetScopeTarget } = await mutateConfigAtomically(resolvedDir, (current) => {
-    if (isScoped && targetScope) {
-      const scPatch = patch as PokeScopeOverride;
-      const nextScopes = { ...(current.scopes ?? {}) };
-      const prevPersona = nextScopes[targetScope]?.persona;
-      const merged: Record<string, unknown> = {
-        ...(nextScopes[targetScope] ?? {}),
-        ...scPatch,
-      };
-      for (const [k, v] of Object.entries(merged)) {
-        if (v === undefined) delete merged[k];
-      }
-      if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
-      else nextScopes[targetScope] = merged as PokeScopeOverride;
-      const next = normalizeLoadedConfig({
-        ...current,
-        scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
-      });
-      return {
-        next,
-        result: prevPersona !== next.scopes?.[targetScope]?.persona ? targetScope : undefined,
-      };
-    }
-
-    const gPatch = patch as PokeConfigPatch;
-    const prevPersona = current.persona;
-    const nextPersonaModels = mergePersonaModelsPatch(
-      current.personaModels,
-      gPatch.personaModels,
+    const prevPersona =
+      isScoped && targetScope ? current.scopes?.[targetScope]?.persona : current.persona;
+    const next = applyPokeConfigPatch(
+      current,
+      patch as Record<string, unknown>,
+      isScoped ? targetScope : undefined,
+      { clearEmptyScope: false },
     );
-    const next = normalizeLoadedConfig({
-      ...current,
-      ...(gPatch.enabled !== undefined ? { enabled: gPatch.enabled } : {}),
-      ...(gPatch.persona !== undefined ? { persona: gPatch.persona } : {}),
-      ...(gPatch.terminalBubbles !== undefined
-        ? { terminalBubbles: gPatch.terminalBubbles }
-        : {}),
-      telegram: gPatch.telegram ? { ...current.telegram, ...gPatch.telegram } : current.telegram,
-      onebot: gPatch.onebot ? { ...current.onebot, ...gPatch.onebot } : current.onebot,
-      wechat: gPatch.wechat ? { ...current.wechat, ...gPatch.wechat } : current.wechat,
-      web: gPatch.web ? { ...current.web, ...gPatch.web } : current.web,
-      personaModels: nextPersonaModels,
-    });
+    const nextPersona =
+      isScoped && targetScope ? next.scopes?.[targetScope]?.persona : next.persona;
     return {
       next,
-      result: prevPersona !== next.persona ? "*" : undefined,
+      result: prevPersona !== nextPersona ? (isScoped && targetScope ? targetScope : "*") : undefined,
     };
   });
 
@@ -693,7 +664,7 @@ export async function deletePersona(
     const stillExists = resolvePersona(normId, { agentDir: resolvedDir });
     if (!stillExists) {
       await mutateConfigAtomically(resolvedDir, (config) => {
-        if (config.persona === normId) {
+        if (config.persona && normalizePersonaId(config.persona) === normId) {
           config.persona = null;
         }
         if (config.personaModels && normId in config.personaModels) {
@@ -704,7 +675,7 @@ export async function deletePersona(
         }
         if (config.scopes) {
           for (const [k, ov] of Object.entries(config.scopes)) {
-            if (ov.persona === normId) {
+            if (ov.persona && normalizePersonaId(ov.persona) === normId) {
               delete ov.persona;
               if (Object.keys(ov).length === 0) delete config.scopes[k];
             }
@@ -715,8 +686,8 @@ export async function deletePersona(
         }
         return { next: config, result: true };
       });
-      resetStyleScopesAcrossModules("*", resolvedDir);
     }
+    resetStyleScopesAcrossModules("*", resolvedDir);
   }
   return {
     ...res,
@@ -777,7 +748,14 @@ export async function switchModel(
   const targetScope = opts?.scope?.trim();
   const targetPersona = opts?.persona?.trim();
   const trimmedSpec = typeof spec === "string" ? spec.trim() : null;
-  const available = listHostModels(resolvedDir);
+  const livePoke = findLiveModuleForAgentDir("poke", resolvedDir);
+  const liveAvailable = (
+    (livePoke?.getState()?.model as { available?: RuntimeModelLike[] } | undefined)?.available
+  );
+  const available: RuntimeModelLike[] =
+    Array.isArray(liveAvailable) && liveAvailable.length > 0
+      ? liveAvailable
+      : listHostModels(resolvedDir);
 
   if (targetPersona) {
     const existing = resolvePersona(targetPersona, { agentDir: resolvedDir });
@@ -791,20 +769,22 @@ export async function switchModel(
 
     if (existing.source === "builtin") {
       if (isClear) {
-        return patchPokeConfig(
+        await patchPokeConfig(
           { personaModels: { [existing.id]: null } },
-          { scope: targetScope, agentDir: resolvedDir },
+          { agentDir: resolvedDir },
         );
+        return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
       }
       const validated = resolveValidatedCanonicalSpec(
         trimmedSpec,
         available,
         opts?.allowUnlisted,
       );
-      return patchPokeConfig(
+      await patchPokeConfig(
         { personaModels: { [existing.id]: validated.canonicalSpec } },
-        { scope: targetScope, agentDir: resolvedDir },
+        { agentDir: resolvedDir },
       );
+      return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
     }
 
     if (isClear) {
@@ -820,10 +800,11 @@ export async function switchModel(
         },
         { agentDir: resolvedDir },
       );
-      return patchPokeConfig(
+      await patchPokeConfig(
         { personaModels: { [existing.id]: null } },
-        { scope: targetScope, agentDir: resolvedDir },
+        { agentDir: resolvedDir },
       );
+      return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
     }
 
     const validated = resolveValidatedCanonicalSpec(
@@ -843,10 +824,11 @@ export async function switchModel(
       },
       { agentDir: resolvedDir },
     );
-    return patchPokeConfig(
+    await patchPokeConfig(
       { personaModels: { [existing.id]: null } },
-      { scope: targetScope, agentDir: resolvedDir },
+      { agentDir: resolvedDir },
     );
+    return getControlSnapshot({ scope: targetScope, agentDir: resolvedDir });
   }
 
   if (targetScope && targetScope.toLowerCase() !== "global") {
@@ -878,7 +860,6 @@ export async function switchModel(
     throw new Error("Global model switch requires a model spec (e.g. \"provider/model[:thinking]\").");
   }
 
-  const livePoke = findLiveModuleForAgentDir("poke", resolvedDir);
   if (livePoke?.switchHostModel) {
     const res = await livePoke.switchHostModel(trimmedSpec, {
       persistDefault: opts?.persistDefault,

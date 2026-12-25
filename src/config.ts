@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type {
   ChatPlatformId,
   OneBotFeatureConfig,
@@ -244,6 +244,35 @@ function normalizePlatformFlags(
   };
 }
 
+export async function atomicWriteFile(
+  filePath: string,
+  content: string,
+  opts?: { mode?: number },
+): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await writeFile(
+      tmpPath,
+      content,
+      opts?.mode !== undefined ? { encoding: "utf8", mode: opts.mode } : "utf8",
+    );
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+function normalizeConfigPersonaValue(raw: string): string | null {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "none" || lower === "off" || lower === "default" || lower === "null") {
+    return null;
+  }
+  return lower.replace(/\.md$/i, "");
+}
+
 function normalizePersonaModelsMap(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const out: Record<string, string> = {};
@@ -266,7 +295,7 @@ function normalizeScopeOverride(raw: unknown): PokeScopeOverride | null {
     const trimmed = obj.persona.trim();
     const lower = trimmed.toLowerCase();
     if (lower !== "clear" && lower !== "inherit") {
-      out.persona = !trimmed || lower === "none" || lower === "off" || lower === "default" ? null : trimmed;
+      out.persona = normalizeConfigPersonaValue(trimmed);
     }
   }
   if (obj.model === null) out.model = null;
@@ -302,7 +331,7 @@ function normalizeScopesMap(raw: unknown): Record<string, PokeScopeOverride> | u
 }
 
 export function resolveAgentDir(agentDir?: string): string {
-  return agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  return resolve(agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"));
 }
 
 export function configPath(agentDir?: string): string {
@@ -323,7 +352,7 @@ export function normalizeLoadedConfig(raw: Record<string, unknown> | null | unde
     raw.persona === null
       ? null
       : typeof raw.persona === "string"
-        ? raw.persona
+        ? normalizeConfigPersonaValue(raw.persona)
         : DEFAULTS.persona;
   const terminalBubbles =
     typeof raw.terminalBubbles === "boolean" ? raw.terminalBubbles : DEFAULTS.terminalBubbles;
@@ -489,25 +518,30 @@ export function canPlatformBeActiveInAnyScope(
   const baseFeatures = config[platform];
   if (config.enabled && anyFeatureOn(baseFeatures)) return true;
   if (!config.scopes) return false;
-  for (const [key, ov] of Object.entries(config.scopes)) {
+
+  const probeKeys = new Set<string>([`${platform}:__probe__`]);
+  const platformPrefix = `${platform}:`;
+  for (const key of Object.keys(config.scopes)) {
     const lower = key.toLowerCase();
-    if (
-      !lower.startsWith("*") &&
-      !lower.startsWith(`${platform}:`) &&
-      !`${platform}:`.startsWith(lower.replace(/\*$/, ""))
-    ) {
+    if (lower.endsWith("*")) {
+      const prefix = lower.slice(0, -1);
+      if (prefix === "" || platformPrefix.startsWith(prefix)) {
+        probeKeys.add(`${platform}:__probe__`);
+      } else if (prefix.startsWith(platformPrefix)) {
+        probeKeys.add(`${prefix}__probe__`);
+      }
       continue;
     }
-    const scopeEnabled = ov.enabled ?? config.enabled;
-    if (!scopeEnabled) continue;
-    const merged: PlatformFeatureConfig = {
-      bubbles: ov.bubbles ?? baseFeatures.bubbles,
-      steer: ov.steer ?? baseFeatures.steer,
-      slowAck: ov.slowAck ?? baseFeatures.slowAck,
-      progressBubbles: ov.progressBubbles ?? baseFeatures.progressBubbles,
-      normalizePunctuation: ov.normalizePunctuation ?? baseFeatures.normalizePunctuation,
-    };
-    if (anyFeatureOn(merged)) return true;
+    if (lower.startsWith(platformPrefix)) {
+      probeKeys.add(key);
+    }
+  }
+
+  for (const probeKey of probeKeys) {
+    const eff = resolveEffectivePokeConfig(config, probeKey);
+    if (eff.enabled && anyFeatureOn(eff[platform])) {
+      return true;
+    }
   }
   return false;
 }
@@ -528,6 +562,26 @@ export function diffChangedPersonaScopes(prev: PokeConfig, next: PokeConfig): st
   return changed;
 }
 
+function extractTransportScopeProjection(
+  scopes: Record<string, PokeScopeOverride> | undefined,
+): Record<string, Omit<PokeScopeOverride, "persona" | "model">> | null {
+  if (!scopes) return null;
+  const out: Record<string, Omit<PokeScopeOverride, "persona" | "model">> = {};
+  for (const key of Object.keys(scopes).sort()) {
+    const ov = scopes[key];
+    if (!ov) continue;
+    const proj: Omit<PokeScopeOverride, "persona" | "model"> = {};
+    if (ov.enabled !== undefined) proj.enabled = ov.enabled;
+    if (ov.bubbles !== undefined) proj.bubbles = ov.bubbles;
+    if (ov.steer !== undefined) proj.steer = ov.steer;
+    if (ov.slowAck !== undefined) proj.slowAck = ov.slowAck;
+    if (ov.progressBubbles !== undefined) proj.progressBubbles = ov.progressBubbles;
+    if (ov.normalizePunctuation !== undefined) proj.normalizePunctuation = ov.normalizePunctuation;
+    if (Object.keys(proj).length > 0) out[key] = proj;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export function hasRuntimeTransportConfigChanged(prev: PokeConfig, next: PokeConfig): boolean {
   return (
     prev.enabled !== next.enabled ||
@@ -536,8 +590,104 @@ export function hasRuntimeTransportConfigChanged(prev: PokeConfig, next: PokeCon
     JSON.stringify(prev.onebot) !== JSON.stringify(next.onebot) ||
     JSON.stringify(prev.wechat) !== JSON.stringify(next.wechat) ||
     JSON.stringify(prev.web) !== JSON.stringify(next.web) ||
-    JSON.stringify(prev.scopes ?? null) !== JSON.stringify(next.scopes ?? null)
+    JSON.stringify(extractTransportScopeProjection(prev.scopes)) !==
+      JSON.stringify(extractTransportScopeProjection(next.scopes))
   );
+}
+
+export function mergePersonaModelsPatch(
+  existing: Record<string, string> | undefined,
+  rawPatch: unknown,
+): Record<string, string> | undefined {
+  if (rawPatch === null) return undefined;
+  if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
+    return existing ? { ...existing } : undefined;
+  }
+  const next: Record<string, string> = { ...(existing ?? {}) };
+  for (const [rawId, val] of Object.entries(rawPatch as Record<string, unknown>)) {
+    const id = rawId.trim().toLowerCase().replace(/\.md$/i, "");
+    if (!id) continue;
+    if (val === null || val === undefined || (typeof val === "string" && !val.trim())) {
+      delete next[id];
+    } else if (typeof val === "string") {
+      next[id] = val.trim();
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+export function applyPokeConfigPatch(
+  current: PokeConfig,
+  patch: Record<string, unknown>,
+  rawScope?: string,
+  opts?: { clearEmptyScope?: boolean },
+): PokeConfig {
+  const targetScope = rawScope?.trim();
+  const isScoped = Boolean(targetScope && targetScope.toLowerCase() !== "global");
+
+  if (isScoped && targetScope) {
+    const keys = Object.keys(patch);
+    const nextScopes = { ...(current.scopes ?? {}) };
+    if (keys.length === 0) {
+      if (opts?.clearEmptyScope) {
+        if (targetScope.toLowerCase() === "all" || targetScope === "*") {
+          return normalizeLoadedConfig({
+            ...current,
+            scopes: undefined,
+          });
+        }
+        delete nextScopes[targetScope];
+      }
+    } else {
+      const merged: Record<string, unknown> = {
+        ...(nextScopes[targetScope] ?? {}),
+        ...patch,
+      };
+      for (const [k, v] of Object.entries(merged)) {
+        if (v === undefined) delete merged[k];
+      }
+      if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
+      else nextScopes[targetScope] = merged as PokeScopeOverride;
+    }
+    return normalizeLoadedConfig({
+      ...current,
+      scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
+    });
+  }
+
+  const nextTg =
+    patch.telegram && typeof patch.telegram === "object" && !Array.isArray(patch.telegram)
+      ? { ...current.telegram, ...(patch.telegram as Partial<PlatformFeatureConfig>) }
+      : current.telegram;
+  const nextOb =
+    patch.onebot && typeof patch.onebot === "object" && !Array.isArray(patch.onebot)
+      ? { ...current.onebot, ...(patch.onebot as Partial<OneBotFeatureConfig>) }
+      : current.onebot;
+  const nextWx =
+    patch.wechat && typeof patch.wechat === "object" && !Array.isArray(patch.wechat)
+      ? { ...current.wechat, ...(patch.wechat as Partial<PlatformFeatureConfig>) }
+      : current.wechat;
+  const nextWeb =
+    patch.web && typeof patch.web === "object" && !Array.isArray(patch.web)
+      ? { ...current.web, ...(patch.web as Partial<PlatformFeatureConfig>) }
+      : current.web;
+  const nextPersonaModels =
+    "personaModels" in patch && patch.personaModels !== undefined
+      ? mergePersonaModelsPatch(current.personaModels, patch.personaModels)
+      : current.personaModels;
+
+  return normalizeLoadedConfig({
+    ...current,
+    ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+    ...(patch.persona !== undefined ? { persona: patch.persona } : {}),
+    ...(patch.terminalBubbles !== undefined ? { terminalBubbles: patch.terminalBubbles } : {}),
+    ...(patch.scopes !== undefined ? { scopes: patch.scopes } : {}),
+    telegram: nextTg,
+    onebot: nextOb,
+    wechat: nextWx,
+    web: nextWeb,
+    personaModels: nextPersonaModels,
+  });
 }
 
 export function loadConfigSync(
@@ -636,6 +786,8 @@ export function loadConfigSync(
     const errMsg = err instanceof Error ? err.message : String(err);
     if (hit) {
       configCache.set(path, {
+        ino: st.ino,
+        ctimeMs: st.ctimeMs,
         mtimeMs: st.mtimeMs,
         size: st.size,
         revision: hit.revision,
@@ -654,6 +806,8 @@ export function loadConfigSync(
     const safeClosed: PokeConfig = { ...cloneDefaults(), enabled: false };
     const revision = ++revisionSeq;
     configCache.set(path, {
+      ino: st.ino,
+      ctimeMs: st.ctimeMs,
       mtimeMs: st.mtimeMs,
       size: st.size,
       revision,
@@ -744,29 +898,22 @@ export async function saveConfigUnlocked(
       ? { scopes: normalized.scopes }
       : {}),
   };
-  const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  await atomicWriteFile(path, JSON.stringify(clean, null, "\t") + "\n");
+  const revision = ++revisionSeq;
   try {
-    await writeFile(tmpPath, JSON.stringify(clean, null, "\t") + "\n", "utf8");
-    await rename(tmpPath, path);
-    const revision = ++revisionSeq;
-    try {
-      const st = statSync(path);
-      configCache.set(path, {
-        ino: Number(st.ino),
-        ctimeMs: st.ctimeMs,
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-        revision,
-        config: clean,
-      });
-    } catch {
-      configCache.delete(path);
-    }
-    return revision;
-  } catch (err) {
-    await unlink(tmpPath).catch(() => {});
-    throw err;
+    const st = statSync(path);
+    configCache.set(path, {
+      ino: Number(st.ino),
+      ctimeMs: st.ctimeMs,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      revision,
+      config: clean,
+    });
+  } catch {
+    configCache.delete(path);
   }
+  return revision;
 }
 
 export async function saveConfig(config: PokeConfig, agentDir?: string): Promise<number> {

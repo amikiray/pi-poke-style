@@ -23,18 +23,35 @@ export interface SafeWebSocketProxy {
 }
 
 interface TaggedWebSocketCtor {
-  __pokeUnwrapInactive?: () => WebSocketCtor | undefined;
+  // Returns `undefined` when still live (stop unwrapping), `null` when inactive with no
+  // underlying global `WebSocket`, or the next underlying `WebSocketCtor`.
+  __pokeUnwrapInactive?: () => WebSocketCtor | null | undefined;
   __pokeHasTarget?: (candidate: unknown) => boolean;
 }
 
-function unwrapInactiveWsChain(ctor: WebSocketCtor | undefined): WebSocketCtor | undefined {
-  let cur = ctor;
-  while (cur && typeof (cur as unknown as TaggedWebSocketCtor).__pokeUnwrapInactive === "function") {
-    const next = (cur as unknown as TaggedWebSocketCtor).__pokeUnwrapInactive!();
-    if (!next) break;
+function getOwnWsUnwrap(ctor: WebSocketCtor | undefined): (() => WebSocketCtor | null | undefined) | undefined {
+  if (!ctor || !Object.hasOwn(ctor, "__pokeUnwrapInactive")) return undefined;
+  const candidate = (ctor as unknown as TaggedWebSocketCtor).__pokeUnwrapInactive;
+  return typeof candidate === "function" ? candidate : undefined;
+}
+
+function hasOwnWsTarget(ctor: WebSocketCtor | undefined, target: unknown): boolean {
+  if (!ctor || !Object.hasOwn(ctor, "__pokeHasTarget")) return false;
+  const candidate = (ctor as unknown as TaggedWebSocketCtor).__pokeHasTarget;
+  return typeof candidate === "function" ? candidate(target) : false;
+}
+
+function unwrapInactiveWsChain(ctor: WebSocketCtor | undefined): WebSocketCtor | null {
+  let cur: WebSocketCtor | undefined = ctor;
+  while (cur) {
+    const unwrap = getOwnWsUnwrap(cur);
+    if (!unwrap) return cur;
+    const next = unwrap();
+    if (next === undefined) return cur;
+    if (next === null) return null;
     cur = next;
   }
-  return cur;
+  return null;
 }
 
 function makeCloseEvent(code: number, reason: string, wasClean: boolean): Event {
@@ -44,15 +61,39 @@ function makeCloseEvent(code: number, reason: string, wasClean: boolean): Event 
   return Object.assign(new Event("close"), { code, reason, wasClean });
 }
 
+function makeErrorEvent(ev: Event): Event {
+  const errEv = ev as Event & { message?: unknown; error?: unknown };
+  const message = typeof errEv.message === "string" ? errEv.message : "";
+  const error = "error" in errEv ? errEv.error : undefined;
+  if (typeof ErrorEvent === "function" && (message || error !== undefined)) {
+    try {
+      return new ErrorEvent("error", { message, error });
+    } catch {}
+  }
+  const fallback = new Event("error");
+  if (message || error !== undefined) {
+    try {
+      Object.assign(fallback, { ...(message ? { message } : {}), ...(error !== undefined ? { error } : {}) });
+    } catch {}
+  }
+  return fallback;
+}
+
 export function createSafeWebSocketProxy(
   createSession: (bridge: WebSocketSocketBridge) => WebSocketSessionHooks,
   customBase?: WebSocketCtor,
 ): SafeWebSocketProxy {
   let active = false;
+  let hadPreviousGlobal = false;
   let previousGlobal: WebSocketCtor | undefined;
   let proxyCtor: (WebSocketCtor & TaggedWebSocketCtor) | undefined;
 
-  const buildProxyCtor = (): WebSocketCtor & TaggedWebSocketCtor => {
+  const buildProxyCtor = (
+    capturedPrev: WebSocketCtor | undefined,
+  ): WebSocketCtor & TaggedWebSocketCtor => {
+    let selfCtor: (WebSocketCtor & TaggedWebSocketCtor) | undefined;
+    const isLive = (): boolean => active && proxyCtor === selfCtor;
+
     class ProxiedWebSocket extends EventTarget {
       static readonly CONNECTING = 0;
       static readonly OPEN = 1;
@@ -66,6 +107,7 @@ export function createSafeWebSocketProxy(
 
       #raw: WebSocket;
       #hooks: WebSocketSessionHooks | undefined;
+      #closedNotified = false;
       #propHandlers = new Map<
         string,
         { fn: ((ev: any) => unknown) | null; listener: EventListener }
@@ -73,38 +115,56 @@ export function createSafeWebSocketProxy(
 
       constructor(url: string | URL, protocols?: string | string[]) {
         super();
-        const Base = customBase ?? previousGlobal ?? globalThis.WebSocket;
+        const liveAtConstruct = isLive();
+        const Base = customBase ?? capturedPrev;
+        if (typeof Base !== "function") {
+          throw new TypeError("No underlying WebSocket implementation available");
+        }
         const raw =
           protocols !== undefined ? new Base(url, protocols) : new Base(url);
         this.#raw = raw;
 
-        const bridge: WebSocketSocketBridge = {
-          url: String(url),
-          sendRaw: (data: string) => {
-            raw.send(data);
-          },
-          dispatchInbound: (data: string) => {
-            this.dispatchEvent(
-              new MessageEvent("message", {
-                data,
-                origin: raw.url || String(url),
-              }),
-            );
-          },
-          getReadyState: () => raw.readyState,
-        };
-
-        this.#hooks = createSession(bridge);
+        if (liveAtConstruct) {
+          const bridge: WebSocketSocketBridge = {
+            url: String(url),
+            sendRaw: (data: string) => {
+              raw.send(data);
+            },
+            dispatchInbound: (data: string) => {
+              this.dispatchEvent(
+                new MessageEvent("message", {
+                  data,
+                  origin: raw.url || String(url),
+                }),
+              );
+            },
+            getReadyState: () => raw.readyState,
+          };
+          try {
+            this.#hooks = createSession(bridge);
+          } catch {
+            this.#hooks = undefined;
+          }
+        }
 
         raw.addEventListener("open", () => {
-          if (active) this.#hooks?.onOpen?.();
+          if (isLive() && this.#hooks) {
+            try {
+              this.#hooks.onOpen?.();
+            } catch {}
+          }
           this.dispatchEvent(new Event("open"));
         });
 
         raw.addEventListener("message", (ev: Event) => {
           const msg = ev as MessageEvent;
-          if (active && this.#hooks) {
-            const verdict = this.#hooks.onServerFrame(msg.data);
+          if (isLive() && this.#hooks) {
+            let verdict: FrameVerdict = "pass";
+            try {
+              verdict = this.#hooks.onServerFrame(msg.data);
+            } catch {
+              verdict = "pass";
+            }
             if (verdict === "consume") return;
           }
           this.dispatchEvent(
@@ -116,8 +176,8 @@ export function createSafeWebSocketProxy(
           );
         });
 
-        raw.addEventListener("error", () => {
-          this.dispatchEvent(new Event("error"));
+        raw.addEventListener("error", (ev: Event) => {
+          this.dispatchEvent(makeErrorEvent(ev));
         });
 
         raw.addEventListener("close", (ev: Event) => {
@@ -125,7 +185,12 @@ export function createSafeWebSocketProxy(
           const code = typeof ce.code === "number" ? ce.code : 1000;
           const reason = typeof ce.reason === "string" ? ce.reason : "";
           const wasClean = typeof ce.wasClean === "boolean" ? ce.wasClean : true;
-          if (active) this.#hooks?.onClose?.(code, reason);
+          if (this.#hooks && !this.#closedNotified) {
+            this.#closedNotified = true;
+            try {
+              this.#hooks.onClose?.(code, reason);
+            } catch {}
+          }
           this.dispatchEvent(makeCloseEvent(code, reason, wasClean));
         });
       }
@@ -209,8 +274,13 @@ export function createSafeWebSocketProxy(
       }
 
       send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
-        if (active && this.#hooks && typeof data === "string") {
-          const verdict = this.#hooks.onClientFrame(data);
+        if (isLive() && this.#hooks && typeof data === "string") {
+          let verdict: FrameVerdict = "pass";
+          try {
+            verdict = this.#hooks.onClientFrame(data);
+          } catch {
+            verdict = "pass";
+          }
           if (verdict === "consume") return;
         }
         this.#raw.send(data as never);
@@ -222,19 +292,21 @@ export function createSafeWebSocketProxy(
     }
 
     const ctor = ProxiedWebSocket as unknown as WebSocketCtor & TaggedWebSocketCtor;
+    selfCtor = ctor;
     ctor.__pokeUnwrapInactive = () => {
-      if (active) return undefined;
-      const next = unwrapInactiveWsChain(previousGlobal);
-      previousGlobal = undefined;
-      proxyCtor = undefined;
-      return next;
+      if (isLive()) return undefined;
+      if (proxyCtor === ctor) {
+        previousGlobal = undefined;
+        hadPreviousGlobal = false;
+        proxyCtor = undefined;
+      }
+      return typeof capturedPrev === "function" ? unwrapInactiveWsChain(capturedPrev) : null;
     };
     ctor.__pokeHasTarget = (candidate: unknown) => {
       if (candidate === ctor) return true;
-      const prev = previousGlobal as unknown as TaggedWebSocketCtor | undefined;
-      if (!prev) return false;
-      if (prev === candidate) return true;
-      return typeof prev.__pokeHasTarget === "function" ? prev.__pokeHasTarget(candidate) : false;
+      if (!capturedPrev) return false;
+      if (capturedPrev === candidate) return true;
+      return hasOwnWsTarget(capturedPrev, candidate);
     };
     return ctor;
   };
@@ -242,39 +314,33 @@ export function createSafeWebSocketProxy(
   return {
     install() {
       if (typeof globalThis.WebSocket !== "function" && !customBase) return;
-      if (active && proxyCtor) {
-        const current = globalThis.WebSocket as unknown as TaggedWebSocketCtor | undefined;
-        if (
-          current === proxyCtor ||
-          (typeof current?.__pokeHasTarget === "function" && current.__pokeHasTarget(proxyCtor))
-        ) {
+      if (proxyCtor) {
+        const current = globalThis.WebSocket;
+        if (current === proxyCtor || hasOwnWsTarget(current, proxyCtor)) {
+          active = true;
           return;
         }
       }
       active = true;
-      if (proxyCtor && previousGlobal !== undefined) {
-        const current = globalThis.WebSocket as unknown as TaggedWebSocketCtor | undefined;
-        if (
-          current === proxyCtor ||
-          (typeof current?.__pokeHasTarget === "function" && current.__pokeHasTarget(proxyCtor))
-        ) {
-          return;
-        }
-      }
-      previousGlobal = globalThis.WebSocket;
-      proxyCtor = buildProxyCtor();
-      if (typeof globalThis.WebSocket === "function" || customBase) {
-        globalThis.WebSocket = proxyCtor;
-      }
+      const capturedPrev = globalThis.WebSocket;
+      previousGlobal = capturedPrev;
+      hadPreviousGlobal = typeof capturedPrev === "function";
+      proxyCtor = buildProxyCtor(capturedPrev);
+      globalThis.WebSocket = proxyCtor;
     },
 
     uninstall() {
       if (!active) return;
       active = false;
-      if (proxyCtor && globalThis.WebSocket === proxyCtor && previousGlobal) {
-        const restored = unwrapInactiveWsChain(previousGlobal) ?? previousGlobal;
-        globalThis.WebSocket = restored;
+      if (proxyCtor && globalThis.WebSocket === proxyCtor) {
+        const restored = hadPreviousGlobal ? unwrapInactiveWsChain(previousGlobal) : null;
+        if (restored) {
+          globalThis.WebSocket = restored;
+        } else {
+          delete (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
+        }
         previousGlobal = undefined;
+        hadPreviousGlobal = false;
         proxyCtor = undefined;
       }
     },

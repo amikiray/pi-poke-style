@@ -106,13 +106,24 @@ const HTML_ENTITIES: Record<string, string> = {
   nbsp: " ",
 };
 
+const HTML_ENTITY_RE = /&(#39|amp|lt|gt|quot|apos|nbsp|#(\d+)|#x([0-9a-fA-F]+));/g;
+
+function decodeSafeCodePoint(cp: number, raw: string): string {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return raw;
+  }
+  return String.fromCodePoint(cp);
+}
+
 export function richHtmlToPlainText(html: string): string {
   return (html ?? "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/?[a-zA-Z][^>]*>/g, "")
-    .replace(/&(#39|amp|lt|gt|quot|apos|nbsp);/g, (_m, e: string) => HTML_ENTITIES[e] ?? _m)
-    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(Number(dec)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => String.fromCodePoint(parseInt(hex, 16)));
+    .replace(HTML_ENTITY_RE, (raw, name: string, dec?: string, hex?: string) => {
+      if (dec !== undefined) return decodeSafeCodePoint(Number(dec), raw);
+      if (hex !== undefined) return decodeSafeCodePoint(parseInt(hex, 16), raw);
+      return HTML_ENTITIES[name] ?? raw;
+    });
 }
 
 export interface RichPlain {

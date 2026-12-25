@@ -15,7 +15,49 @@ const TRAILER_BLOCK_RE =
 const GROUP_OR_GUEST_TRAILER_RE = /\n\n\[(?:group|guest)(?:[:|][^\]]*)?\](?=[\s\n]|$)/i;
 const REPLY_TRAILER_RE = /^(?:\n\n)?\[reply(?:\]|[:|])/i;
 const TIME_BLOCK_RE =
-  /(?:^|\n\n)\[time\]\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2})(?::\d{2})?\s+([A-Za-z0-9_./+-]+)[ \t]*(?=\n\n|$)/i;
+  /(?:^|\n\n)\[time\]\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s+([A-Za-z0-9_./+:-]+)[ \t]*(?=\n\n|\n?$)/gi;
+
+function splitEnvelopeAttrs(rawAttr: string): string[] {
+  const out: string[] = [];
+  for (const raw of rawAttr.split(/[|;,]/)) {
+    const seg = raw.trim();
+    if (!seg) continue;
+    // Keep from-thread:... and key=value tokens intact so embedded colons never leak bare tokens.
+    if (/^from-thread:/i.test(seg) || /^[a-zA-Z_]+=.+$/.test(seg)) {
+      out.push(seg);
+      continue;
+    }
+    for (const sub of seg.split(":")) {
+      const t = sub.trim();
+      if (t) out.push(t);
+    }
+  }
+  return out;
+}
+
+function isValidIsoCalendarDate(dateStr: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const utc = new Date(Date.UTC(y, mo - 1, d));
+  return (
+    utc.getUTCFullYear() === y &&
+    utc.getUTCMonth() === mo - 1 &&
+    utc.getUTCDate() === d
+  );
+}
+
+function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const CQ_NON_TEXT_RE = /\[CQ:(?:at|reply|face|image|record|video|file|poke|forward|json|xml)(?:,[^\]]*)?\]/gi;
 
@@ -56,12 +98,8 @@ function sanitizeScopeToken(raw: string): string {
 }
 
 export function detectChatPlatform(prompt: string | undefined): ChatPlatformId | undefined {
-  if (!prompt) return undefined;
-  const trimmed = prompt.trimStart();
-  if (TELEGRAM_HEADER_RE.test(trimmed)) return "telegram";
-  if (ONEBOT_HEADER_RE.test(trimmed)) return "onebot";
-  if (WECHAT_HEADER_RE.test(trimmed)) return "wechat";
-  return undefined;
+  const env = detectEnvelopePlatform(prompt);
+  return env && env !== "web" ? env : undefined;
 }
 
 export function detectEnvelopePlatform(prompt: string | undefined): EnvelopePlatformId | undefined {
@@ -103,25 +141,35 @@ export function parseOneBotEnvelopeRoute(
   const hint: OneBotEnvelopeRouteHint = { tag };
   if (!rawAttr) return hint;
 
-  for (const part of rawAttr.split(/[|:;,]/)) {
-    const token = part.trim();
-    if (!token) continue;
+  for (const token of splitEnvelopeAttrs(rawAttr)) {
+    if (!token || /^from-thread:/i.test(token)) continue;
     const kv = /^([a-zA-Z_]+)=(.+)$/.exec(token);
     if (kv) {
       const k = kv[1]!.toLowerCase();
       const v = kv[2]!.trim();
-      if ((k === "type" || k === "chat" || k === "scene") && (v === "private" || v === "group")) {
-        hint.chatType = v;
+      const vLower = v.toLowerCase();
+      if (
+        (k === "type" || k === "chat" || k === "scene") &&
+        (vLower === "private" || vLower === "group")
+      ) {
+        if (vLower === "group" || (!hint.groupId && hint.chatType !== "group")) {
+          hint.chatType = vLower;
+        }
       } else if (k === "group" || k === "group_id" || k === "gid") {
         hint.groupId = v;
-        hint.chatType ??= "group";
+        hint.chatType = "group";
       } else if (k === "user" || k === "user_id" || k === "uid" || k === "qq" || k === "sender") {
         hint.userId = v;
       }
       continue;
     }
-    if (token === "private" || token === "group") {
-      hint.chatType = token;
+    const tokenLower = token.toLowerCase();
+    if (tokenLower === "group") {
+      hint.chatType = "group";
+    } else if (tokenLower === "private") {
+      if (!hint.groupId && hint.chatType !== "group") {
+        hint.chatType = "private";
+      }
     } else if (/^\d{4,}$/.test(token)) {
       if (hint.chatType === "group" && !hint.groupId) hint.groupId = token;
       else if (!hint.userId) hint.userId = token;
@@ -144,15 +192,13 @@ export function parseWeChatEnvelopeRoute(
   if (!headerMatch) return undefined;
 
   const rawAttr = headerMatch[1] ?? "";
-  let chatType: "private" | "group" = GROUP_OR_GUEST_TRAILER_RE.test(trimmed)
-    ? "group"
-    : "private";
+  let explicitChatType: "private" | "group" | undefined;
+  let sawGroup = false;
   let alias: string | undefined;
   let sender: string | undefined;
   let explicitOwner: boolean | undefined;
 
-  for (const part of rawAttr.split(/[|:;,]/)) {
-    const token = part.trim();
+  for (const token of splitEnvelopeAttrs(rawAttr)) {
     if (!token || /^from-thread:/i.test(token)) continue;
     const kv = /^([a-zA-Z_]+)=(.+)$/.exec(token);
     if (kv) {
@@ -160,14 +206,23 @@ export function parseWeChatEnvelopeRoute(
       const v = sanitizeScopeToken(kv[2]!);
       if (!v) continue;
       if (k === "group" || k === "room" || k === "gid") {
-        chatType = "group";
+        explicitChatType = "group";
+        sawGroup = true;
         if (v !== "true" && v !== "1") alias = v;
       } else if (k === "chat" || k === "target" || k === "alias" || k === "user" || k === "id") {
-        if (v === "group") chatType = "group";
-        else alias = v;
+        if (v === "group") {
+          explicitChatType = "group";
+          sawGroup = true;
+        } else {
+          alias = v;
+        }
       } else if (k === "type" || k === "kind" || k === "scene" || k === "mode") {
-        if (v === "group" || v === "public") chatType = "group";
-        else if (v === "private") chatType = "private";
+        if (v === "group" || v === "public") {
+          explicitChatType = "group";
+          sawGroup = true;
+        } else if (v === "private" && !sawGroup) {
+          explicitChatType = "private";
+        }
       } else if (k === "sender" || k === "from") {
         sender = v;
       } else if (k === "owner") {
@@ -179,9 +234,10 @@ export function parseWeChatEnvelopeRoute(
     const low = sanitizeScopeToken(token);
     if (!low) continue;
     if (low === "group" || low === "public") {
-      chatType = "group";
+      explicitChatType = "group";
+      sawGroup = true;
     } else if (low === "private") {
-      chatType = "private";
+      if (!sawGroup) explicitChatType = "private";
     } else if (low === "owner") {
       explicitOwner = true;
     } else if (low === "guest") {
@@ -191,6 +247,13 @@ export function parseWeChatEnvelopeRoute(
     }
   }
 
+  const chatType: "private" | "group" =
+    explicitChatType ??
+    (explicitOwner === true
+      ? "private"
+      : GROUP_OR_GUEST_TRAILER_RE.test(trimmed)
+        ? "group"
+        : "private");
   const isOwner = chatType === "private" && explicitOwner === true;
   return {
     chatType,
@@ -224,10 +287,10 @@ export function parseWebEnvelopeRoute(
   let threadId: string | undefined;
   let groupId: string | undefined;
   let guestId: string | undefined;
-  let isGroup = GROUP_OR_GUEST_TRAILER_RE.test(trimmed);
+  let isGroupFromHeader = false;
+  let explicitPrivate = false;
 
-  for (const part of rawAttr.split(/[|:;,]/)) {
-    const token = part.trim();
+  for (const token of splitEnvelopeAttrs(rawAttr)) {
     if (!token || /^from-thread:/i.test(token)) continue;
     const kv = /^([a-zA-Z_]+)=(.+)$/.exec(token);
     if (kv) {
@@ -235,20 +298,22 @@ export function parseWebEnvelopeRoute(
       const v = sanitizeScopeToken(kv[2]!);
       if (!v) continue;
       if (k === "thread" || k === "id" || k === "session" || k === "chat") {
-        if (v === "group" || v === "public") isGroup = true;
+        if (v === "group" || v === "public") isGroupFromHeader = true;
         else threadId = v;
       } else if (k === "group" || k === "room" || k === "channel") {
-        isGroup = true;
+        isGroupFromHeader = true;
         if (v !== "true" && v !== "1") groupId = v;
       } else if (k === "guest" || k === "visitor") {
-        isGroup = true;
+        isGroupFromHeader = true;
         if (v !== "true" && v !== "1") guestId = v;
         else guestId ??= "anonymous";
       } else if (k === "type" || k === "mode" || k === "scene") {
-        if (v === "group" || v === "public") isGroup = true;
+        if (v === "group" || v === "public") isGroupFromHeader = true;
         else if (v === "guest") {
-          isGroup = true;
+          isGroupFromHeader = true;
           guestId ??= "anonymous";
+        } else if (v === "private" || v === "owner") {
+          explicitPrivate = true;
         }
       }
       continue;
@@ -257,14 +322,19 @@ export function parseWebEnvelopeRoute(
     const low = sanitizeScopeToken(token);
     if (!low) continue;
     if (low === "group" || low === "public") {
-      isGroup = true;
+      isGroupFromHeader = true;
     } else if (low === "guest") {
-      isGroup = true;
+      isGroupFromHeader = true;
       guestId ??= "anonymous";
-    } else if (low !== "private" && low !== "owner") {
-      if (!threadId) threadId = low;
+    } else if (low === "private" || low === "owner") {
+      explicitPrivate = true;
+    } else if (!threadId) {
+      threadId = low;
     }
   }
+
+  const isGroup =
+    isGroupFromHeader || (!explicitPrivate && GROUP_OR_GUEST_TRAILER_RE.test(trimmed));
 
   return {
     ...(threadId ? { threadId } : {}),
@@ -401,16 +471,41 @@ export function stripWebEnvelope(prompt: string | undefined): string {
 
 export function extractPromptTime(prompt: string | undefined): ParsedPromptTime | undefined {
   if (!prompt || !detectEnvelopePlatform(prompt)) return undefined;
-  const normalized = prompt.replace(/\r\n/g, "\n");
-  const m = TIME_BLOCK_RE.exec(normalized);
-  if (!m) return undefined;
-  const hour = Number(m[2]);
-  const minute = Number(m[3]);
-  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return undefined;
-  return {
-    date: m[1]!,
-    hour,
-    minute,
-    timeZone: m[4]!,
-  };
+  let normalized = prompt.replace(/\r\n/g, "\n");
+  FOLDED_CURRENT_RE.lastIndex = 0;
+  let lastFoldedEnd = -1;
+  let fm: RegExpExecArray | null;
+  while ((fm = FOLDED_CURRENT_RE.exec(normalized)) !== null) {
+    lastFoldedEnd = fm.index + fm[0].length;
+  }
+  if (lastFoldedEnd >= 0) {
+    normalized = normalized.slice(lastFoldedEnd);
+  }
+  TIME_BLOCK_RE.lastIndex = 0;
+  let lastValid: ParsedPromptTime | undefined;
+  let m: RegExpExecArray | null;
+  while ((m = TIME_BLOCK_RE.exec(normalized)) !== null) {
+    const date = m[1]!;
+    const hour = Number(m[2]);
+    const minute = Number(m[3]);
+    const second = m[4] !== undefined ? Number(m[4]) : 0;
+    const timeZone = m[5]!;
+    if (
+      !Number.isInteger(hour) ||
+      !Number.isInteger(minute) ||
+      !Number.isInteger(second) ||
+      hour < 0 ||
+      hour > 23 ||
+      minute < 0 ||
+      minute > 59 ||
+      second < 0 ||
+      second > 59 ||
+      !isValidIsoCalendarDate(date) ||
+      !isValidTimeZone(timeZone)
+    ) {
+      continue;
+    }
+    lastValid = { date, hour, minute, timeZone };
+  }
+  return lastValid;
 }

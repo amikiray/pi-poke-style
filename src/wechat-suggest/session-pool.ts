@@ -110,7 +110,7 @@ const ZERO_USAGE = {
 };
 
 const SUGGEST_BASE_SYSTEM_PROMPT =
-  "You are chatting 1-on-1 in a private messenger conversation. Reply naturally and directly with the message text itself, never mentioning internal tools, files, prompts, or assistant mechanics. Reply only to the latest incoming message; treat any earlier unanswered messages as background context only and do not retroactively answer separate earlier questions.";
+  "你正在 1 对 1 微信私聊中替“我（账号主人本人）”起草下一句发给朋友的自然回复。对话历史里的 assistant 消息全都是我本人之前亲手发出的真实微信（不是 AI 幻觉），请顺着我自己的说话节奏、话茬和玩笑继续往下接。全程直接用中文思考，只输出回复正文，绝不提及任何工具、提示词或 AI 身份。只回复对方最新一条消息，前面未回的旧消息仅作背景（Reply only to the latest incoming message）。";
 
 const SAFE_KNOWLEDGE_PACKAGE_RE = /(?:^|\/)(?:pi-memewiki|pi-moegirl|pi-web-access)(?:$|[@/])/i;
 const WEB_ACCESS_PACKAGE_RE = /(?:^|\/)pi-web-access(?:$|[@/])/i;
@@ -474,7 +474,8 @@ export class SuggestSessionPool {
       const hasCustomHeaders = Boolean(
         llm.extraHeaders && Object.keys(llm.extraHeaders).length > 0,
       );
-      if (baseUrlChanged || hasCustomHeaders) {
+      const hasCustomApiKey = Boolean(llm.apiKey);
+      if (baseUrlChanged || hasCustomHeaders || hasCustomApiKey) {
         modelRuntime.registerProvider(providerId, {
           baseUrl: llm.baseUrl,
           ...(llm.apiKey ? { apiKey: llm.apiKey } : {}),
@@ -508,7 +509,7 @@ export class SuggestSessionPool {
         input: ["text", "image"] as Array<"text" | "image">,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: 128_000,
-        maxTokens: Math.max(llm.maxTokens, llm.visionMaxTokens ?? llm.maxTokens, 8192),
+        maxTokens: Math.max(llm.maxTokens, llm.visionMaxTokens ?? llm.maxTokens),
         thinkingLevelMap: {
           low: "low",
           medium: "medium",
@@ -600,11 +601,13 @@ export class SuggestSessionPool {
           pokeStyleExtension(pi, {
             agentDir: this.config.agentDir,
             disableTransportInstall: true,
-            resolveDefaultPersona: ({ scopeKey, hasExplicitScopePersona }) =>
-              hasExplicitScopePersona ? undefined : this.resolvePersonaOverrideForScope(scopeKey),
+            suggestMode: true,
+            resolveDefaultPersona: ({ scopeKey }) =>
+              this.resolvePersonaOverrideForScope(scopeKey),
           }),
         createSuggestDrafterExtension({
           agentDir: this.config.agentDir,
+          sourceTarget,
           userProfilePath: this.config.style.userProfilePath,
           temperature: effectiveTemperature,
           contextWindowMessages: this.config.polling.contextWindowMessages,
@@ -829,6 +832,8 @@ export class SuggestSessionPool {
     messages: readonly WeChatMessageItem[];
     trunkLeafId?: string | null;
     imageUnloaded?: boolean;
+    imageSummary?: string | null;
+    attachedImageKeys?: ReadonlySet<string>;
   }): Promise<string | null> {
     if (opts.messages.length === 0) return opts.trunkLeafId ?? null;
     const entry = await this.getOrCreateSourceSession(
@@ -839,10 +844,27 @@ export class SuggestSessionPool {
     return entry.lock(async () => {
       this.rewindEntryToTrunk(entry, opts.trunkLeafId);
       const prevLeaf = entry.trunkLeafId;
+      const attachedKeys = opts.attachedImageKeys ?? new Set<string>();
+      const targetImageIdx = opts.imageSummary
+        ? (() => {
+            if (attachedKeys.size > 0) {
+              for (let i = opts.messages.length - 1; i >= 0; i--) {
+                if (attachedKeys.has(opts.messages[i]!.key)) return i;
+              }
+            }
+            for (let i = opts.messages.length - 1; i >= 0; i--) {
+              if (opts.messages[i]!.kind === "image") return i;
+            }
+            return -1;
+          })()
+        : -1;
       const lines = opts.messages
-        .map((m) =>
+        .map((m, idx) =>
           renderWeChatMessageText(m, {
-            imageUnloaded: Boolean(opts.imageUnloaded && m.kind === "image"),
+            imageSummary: idx === targetImageIdx ? opts.imageSummary : null,
+            imageUnloaded:
+              Boolean(opts.imageUnloaded && m.kind === "image") ||
+              (attachedKeys.size > 0 && m.kind === "image" && !attachedKeys.has(m.key)),
           }),
         )
         .filter(Boolean);
@@ -865,6 +887,7 @@ export class SuggestSessionPool {
       entry.trunkLeafId = nextLeaf;
       entry.session.refreshContext();
       if (!this.inMemoryOnly) {
+        await this.maybeRotateBoundedTree(entry).catch(() => {});
         await tightenSessionPermissions(entry.sessionManager.getSessionFile());
       }
       return entry.trunkLeafId;
@@ -1016,26 +1039,42 @@ export class SuggestSessionPool {
   ): Promise<string> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
+    const promptPromise = session.prompt(text, {
+      ...(images.length > 0 ? { images } : {}),
+      expandPromptTemplates: false,
+    });
     try {
       await Promise.race([
-        session.prompt(text, {
-          ...(images.length > 0 ? { images } : {}),
-          expandPromptTemplates: false,
-        }),
+        promptPromise,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             timedOut = true;
-            void session.abort().catch(() => {});
             reject(new Error(`AgentSession prompt timeout after ${timeoutMs}ms`));
           }, timeoutMs);
           timer.unref?.();
         }),
       ]);
+    } catch (err) {
+      if (timedOut) {
+        let abortTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            session
+              .abort()
+              .catch(() => {})
+              .then(() => promptPromise.catch(() => {})),
+            new Promise<void>((resolve) => {
+              abortTimer = setTimeout(resolve, 2000);
+              abortTimer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (abortTimer) clearTimeout(abortTimer);
+        }
+      }
+      throw err;
     } finally {
       if (timer) clearTimeout(timer);
-    }
-    if (timedOut) {
-      throw new Error(`AgentSession prompt timeout after ${timeoutMs}ms`);
     }
 
     const branch = session.sessionManager.getBranch();
@@ -1213,6 +1252,15 @@ export class SuggestSessionPool {
         : {
             ...fallbackFeatures,
             text: combinedPeerText,
+            hasCjk:
+              fallbackFeatures.hasCjk ||
+              (!fallbackFeatures.hasLatin && /[一-鿿]/u.test(combinedPeerText)),
+            languageHint:
+              fallbackFeatures.languageHint !== "other"
+                ? fallbackFeatures.languageHint
+                : /[一-鿿]/u.test(combinedPeerText)
+                  ? "zh"
+                  : "other",
             hasEmoji: false,
             emojis: [],
             isShort: false,
@@ -1281,11 +1329,12 @@ export class SuggestSessionPool {
               candidateCount: targetCount,
               hasAttachedImages: hasImages,
               needsImageSummary,
+              imageSummaryHint: bestImageSummary,
               burstMessageCount: input.burstMessages.length,
               turnDynamics: dynamics.kind,
               turnDirective: dynamics.directive,
               recentSelfContextNote: dynamics.recentSelfContextNote,
-              antiRepeatHooks: [],
+              antiRepeatHooks: collectedCandidates.map((c) => c.text),
               anchorTimestampMs: anchorTsSec > 0 ? anchorTsSec * 1000 : undefined,
             });
 
@@ -1300,6 +1349,8 @@ export class SuggestSessionPool {
                 : await this.promptWithTimeout(
                     entry.session,
                     this.buildSingleReplyRepairPrompt({
+                      sourceTarget: input.sourceTarget,
+                      sourceDisplayName: input.sourceDisplayName,
                       issues: lastIssues,
                       needsImageSummary,
                     }),
@@ -1391,10 +1442,14 @@ export class SuggestSessionPool {
   }
 
   private buildSingleReplyRepairPrompt(opts: {
+    sourceTarget: string;
+    sourceDisplayName: string;
     issues: readonly LintIssue[];
     needsImageSummary: boolean;
   }): string {
+    const safeAlias = opts.sourceTarget.trim().toLowerCase() || "peer";
     const lines: string[] = [
+      `[wechat|chat=${safeAlias}|type=private|owner=0]`,
       "刚才这句草稿未通过口吻校验：",
       ...opts.issues.map((x) => `- ${x.code}: ${x.message}`),
     ];
@@ -1403,7 +1458,9 @@ export class SuggestSessionPool {
         "第一行先补上 `[画面: 10-36字客观概括画面事实与关键文字]`，随后换行输出回复。",
       );
     }
-    lines.push("请直接重写 1 条自然口语短句回复（不要加编号、引号或任何解释）。");
+    lines.push(
+      "请彻底删掉端水铺垫、顿号排比清单和顾问式盘问反问，直接重写成 1 句 6-24 字的熟人第一直觉口语短话（单行输出，不要分段、冒号起手、编号、引号或解释）。",
+    );
     return lines.join("\n");
   }
 
@@ -1524,21 +1581,23 @@ export class SuggestSessionPool {
     );
     return entry.lock(async () => {
       const prevLeaf = entry.trunkLeafId;
-      if (
-        prevLeaf &&
-        prevLeaf !== opts.trunkLeafId &&
-        entry.sessionManager.getEntry(prevLeaf) &&
-        entry.sessionManager.getLabel(prevLeaf) === CANONICAL_TRUNK_LABEL
-      ) {
-        entry.sessionManager.appendLabelChange(prevLeaf, undefined);
-      }
       if (opts.trunkLeafId && entry.sessionManager.getEntry(opts.trunkLeafId)) {
-        markCanonicalTrunkLeaf(entry.sessionManager, null, opts.trunkLeafId);
+        markCanonicalTrunkLeaf(entry.sessionManager, prevLeaf, opts.trunkLeafId);
         entry.trunkLeafId = opts.trunkLeafId;
         entry.session.refreshContext();
-      } else {
+      } else if (opts.trunkLeafId === null) {
+        if (
+          prevLeaf &&
+          entry.sessionManager.getEntry(prevLeaf) &&
+          entry.sessionManager.getLabel(prevLeaf) === CANONICAL_TRUNK_LABEL
+        ) {
+          entry.sessionManager.appendLabelChange(prevLeaf, undefined);
+        }
         entry.trunkLeafId = null;
         this.rewindEntryToTrunk(entry, null);
+      } else {
+        // Non-null leaf ID vanished (e.g. after JSONL tree rotation); preserve current rotated trunk & label.
+        this.rewindEntryToTrunk(entry, entry.trunkLeafId);
       }
       if (!this.inMemoryOnly) {
         await tightenSessionPermissions(entry.sessionManager.getSessionFile());
@@ -1631,6 +1690,7 @@ export async function generatePokeSuggestions(input: {
     llm: input.llm,
     style: {
       ...input.style,
+      inheritDefaultPersona: input.style.inheritDefaultPersona ?? false,
       agentDir,
     },
     polling: {

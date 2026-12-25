@@ -1,9 +1,9 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { withFileWriteLock } from "./config.ts";
+import { atomicWriteFile, isEnoentError, withFileWriteLock } from "./config.ts";
 import { isThinkingLevel, parseModelSpec, type ThinkingLevel } from "./models.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -89,7 +89,9 @@ export function builtinPersonasDir(): string {
 }
 
 export function userPersonasDir(agentDir?: string): string {
-  const base = agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  const base = resolve(
+    agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"),
+  );
   return join(base, "poke-personas");
 }
 
@@ -112,8 +114,9 @@ export function invalidatePersonaCache(filePath?: string): void {
     fileCache.clear();
     return;
   }
-  fileCache.delete(`user:${filePath}`);
-  fileCache.delete(`builtin:${filePath}`);
+  const keyPath = resolve(filePath);
+  fileCache.delete(`user:${keyPath}`);
+  fileCache.delete(`builtin:${keyPath}`);
 }
 
 function unquoteFrontmatterScalar(rawVal: string): string {
@@ -154,6 +157,16 @@ function normalizeModelAndThinking(
   return explicitThinking ? { thinking: explicitThinking } : {};
 }
 
+function findFrontmatterClose(text: string): { headerEnd: number; bodyStart: number } | null {
+  if (!/^---[ \t]*\n/.test(text)) return null;
+  const openNl = text.indexOf("\n");
+  const closeRe = /\n---[ \t]*(?:\n|$)/g;
+  closeRe.lastIndex = openNl;
+  const m = closeRe.exec(text);
+  if (!m) return null;
+  return { headerEnd: m.index, bodyStart: m.index + m[0].length };
+}
+
 export function parsePersonaMarkdown(
   raw: string,
   fallbackId: string,
@@ -162,19 +175,18 @@ export function parsePersonaMarkdown(
   const meta: Record<string, string> = {};
   let body = text.trim();
 
-  if (text.startsWith("---\n")) {
-    const end = text.indexOf("\n---", 4);
-    if (end >= 0) {
-      const header = text.slice(4, end);
-      for (const line of header.split("\n")) {
-        const m = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
-        if (!m) continue;
-        const key = m[1]!.trim();
-        const val = unquoteFrontmatterScalar(m[2]!);
-        if (val) meta[key] = val;
-      }
-      body = text.slice(end + 4).replace(/^\n+/, "").trim();
+  const fm = findFrontmatterClose(text);
+  if (fm) {
+    const openNl = text.indexOf("\n");
+    const header = text.slice(openNl + 1, fm.headerEnd);
+    for (const line of header.split("\n")) {
+      const m = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+      if (!m) continue;
+      const key = m[1]!.trim();
+      const val = unquoteFrontmatterScalar(m[2]!);
+      if (val) meta[key] = val;
     }
+    body = text.slice(fm.bodyStart).replace(/^\n+/, "").trim();
   }
 
   const candidateMetaId = meta.id || meta.name;
@@ -254,12 +266,13 @@ export function validatePersonaMarkdown(
   const warnings: string[] = [];
   const text = raw.replace(/\r\n/g, "\n");
 
-  if (text.startsWith("---\n")) {
-    const end = text.indexOf("\n---", 4);
-    if (end < 0) {
+  if (/^---[ \t]*\n/.test(text)) {
+    const fm = findFrontmatterClose(text);
+    if (!fm) {
       errors.push("Unclosed YAML frontmatter block (missing closing `---`).");
     } else {
-      const header = text.slice(4, end);
+      const openNl = text.indexOf("\n");
+      const header = text.slice(openNl + 1, fm.headerEnd);
       for (const rawLine of header.split("\n")) {
         const trimmed = rawLine.trim();
         if (!trimmed) continue;
@@ -336,10 +349,11 @@ export function validatePersonaMarkdown(
 }
 
 function loadPersonaFileCached(filePath: string, source: "builtin" | "user"): Persona | null {
+  const keyPath = resolve(filePath);
+  const cacheKey = `${source}:${keyPath}`;
   try {
     const st = statSync(filePath);
     const ino = Number(st.ino);
-    const cacheKey = `${source}:${filePath}`;
     const hit = fileCache.get(cacheKey);
     if (
       hit &&
@@ -366,7 +380,7 @@ function loadPersonaFileCached(filePath: string, source: "builtin" | "user"): Pe
     });
     return persona;
   } catch {
-    fileCache.delete(`${source}:${filePath}`);
+    fileCache.delete(cacheKey);
     return null;
   }
 }
@@ -408,8 +422,33 @@ export function resolvePersona(
 ): Persona | null {
   if (isPersonaDisabled(idOrName)) return null;
   const target = normalizePersonaId(idOrName!);
-  const all = listPersonas(opts);
-  return all.find((p) => p.id === target) ?? null;
+  if (!isValidPersonaId(target)) return null;
+
+  const userDir = opts.userDir ?? userPersonasDir(opts.agentDir);
+  const directUser = join(userDir, `${target}.md`);
+  if (existsSync(directUser)) {
+    const loaded = loadPersonaFileCached(directUser, "user");
+    if (loaded && loaded.id === target) return loaded;
+  }
+
+  // Check if any custom-named user file declares id === target before falling back to builtin.
+  if (existsSync(userDir)) {
+    for (const p of readPersonasFromDir(userDir, "user")) {
+      if (p.id === target) return p;
+    }
+  }
+
+  const builtinDir = opts.builtinDir ?? builtinPersonasDir();
+  const directBuiltin = join(builtinDir, `${target}.md`);
+  if (existsSync(directBuiltin)) {
+    const loaded = loadPersonaFileCached(directBuiltin, "builtin");
+    if (loaded && loaded.id === target) return loaded;
+  }
+
+  for (const p of readPersonasFromDir(builtinDir, "builtin")) {
+    if (p.id === target) return p;
+  }
+  return null;
 }
 
 export async function upsertUserPersona(
@@ -421,16 +460,33 @@ export async function upsertUserPersona(
   const dir = opts.userDir ?? userPersonasDir(opts.agentDir);
   const targetPath = join(dir, `${id}.md`);
   return withFileWriteLock(targetPath, async () => {
-    await mkdir(dir, { recursive: true });
-    const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-    try {
-      await writeFile(tmpPath, content, "utf8");
-      await rename(tmpPath, targetPath);
-      invalidatePersonaCache(targetPath);
-    } catch (err) {
-      await unlink(tmpPath).catch(() => {});
-      throw err;
+    await atomicWriteFile(targetPath, content);
+    invalidatePersonaCache(targetPath);
+
+    // Clean up any duplicate custom-named user files declaring the same persona id.
+    // Compare (dev, ino) so case-insensitive filesystems (APFS/NTFS) never unlink the file we just wrote.
+    if (existsSync(dir)) {
+      let targetStat: ReturnType<typeof statSync> | undefined;
+      try {
+        targetStat = statSync(targetPath);
+      } catch {}
+      for (const p of readPersonasFromDir(dir, "user")) {
+        if (p.id !== id || resolve(p.filePath) === resolve(targetPath)) continue;
+        if (targetStat) {
+          try {
+            const st = statSync(p.filePath);
+            if (st.dev === targetStat.dev && st.ino === targetStat.ino) continue;
+          } catch {
+            continue;
+          }
+        }
+        await unlink(p.filePath).catch((err: unknown) => {
+          if (!isEnoentError(err)) throw err;
+        });
+        invalidatePersonaCache(p.filePath);
+      }
     }
+
     const loaded = loadPersonaFileCached(targetPath, "user");
     if (!loaded) {
       throw new Error(`Failed to load saved persona "${id}"`);
@@ -452,20 +508,33 @@ export async function deleteUserPersona(
   const directPath = join(userDir, `${id}.md`);
 
   return withFileWriteLock(directPath, async () => {
-    let matchedUserFile: string | undefined = existsSync(directPath) ? directPath : undefined;
-    if (!matchedUserFile && existsSync(userDir)) {
+    const matchedFiles = new Set<string>();
+    if (existsSync(directPath)) {
+      const directLoaded = loadPersonaFileCached(directPath, "user");
+      if (!directLoaded || directLoaded.id === id) {
+        matchedFiles.add(resolve(directPath));
+      }
+    }
+    if (existsSync(userDir)) {
       for (const p of readPersonasFromDir(userDir, "user")) {
         if (p.id === id) {
-          matchedUserFile = p.filePath;
-          break;
+          matchedFiles.add(resolve(p.filePath));
         }
       }
     }
 
-    if (matchedUserFile) {
-      await unlink(matchedUserFile);
-      invalidatePersonaCache(matchedUserFile);
-      return { deleted: true };
+    if (matchedFiles.size > 0) {
+      let deletedAny = false;
+      for (const fp of matchedFiles) {
+        try {
+          await unlink(fp);
+          deletedAny = true;
+        } catch (err) {
+          if (!isEnoentError(err)) throw err;
+        }
+        invalidatePersonaCache(fp);
+      }
+      if (deletedAny) return { deleted: true };
     }
 
     const builtinMatch = readPersonasFromDir(builtinDir, "builtin").some((p) => p.id === id);

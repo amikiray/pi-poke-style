@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
+  atomicWriteFile,
   readStrictJsonObjectOrAbsent,
   resolveAgentDir,
   withFileWriteLock,
@@ -146,11 +146,16 @@ export function resolveModelFromAvailable<TModel extends RuntimeModelLike>(
     };
   }
 
+  const normalizedFallback =
+    fallbackThinking && isThinkingLevel(fallbackThinking.toLowerCase())
+      ? (fallbackThinking.toLowerCase() as ThinkingLevel)
+      : undefined;
   const parsed = parseModelSpec(trimmed, fallbackThinking);
   const queryLower = parsed.modelQuery.toLowerCase();
 
   const uniqueOrAmbiguous = (
     matches: TModel[],
+    thinking: ThinkingLevel | undefined,
   ): ModelMatchOutcome<TModel> | null => {
     if (matches.length === 1) {
       const hit = matches[0]!;
@@ -158,7 +163,7 @@ export function resolveModelFromAvailable<TModel extends RuntimeModelLike>(
         status: "matched",
         model: hit,
         canonicalId: canonicalModelId(hit),
-        ...(parsed.thinking ? { thinking: parsed.thinking } : {}),
+        ...(thinking ? { thinking } : {}),
       };
     }
     if (matches.length > 1) {
@@ -172,17 +177,20 @@ export function resolveModelFromAvailable<TModel extends RuntimeModelLike>(
   };
 
   const fullLower = trimmed.toLowerCase();
+  // Literal match against a model whose actual id ends in `:<level>` must not attach a bogus thinking suffix.
   const literalFullHit = uniqueOrAmbiguous(
     availableModels.filter(
       (m) =>
         canonicalModelId(m).toLowerCase() === fullLower ||
         m.id.toLowerCase() === fullLower,
     ),
+    normalizedFallback,
   );
   if (literalFullHit) return literalFullHit;
 
   const exactCanonical = uniqueOrAmbiguous(
     availableModels.filter((m) => canonicalModelId(m).toLowerCase() === queryLower),
+    parsed.thinking,
   );
   if (exactCanonical) return exactCanonical;
 
@@ -195,6 +203,7 @@ export function resolveModelFromAvailable<TModel extends RuntimeModelLike>(
         availableModels.filter(
           (m) => m.provider.toLowerCase() === prov && m.id.toLowerCase() === restId,
         ),
+        parsed.thinking,
       );
       if (splitHit) return splitHit;
     }
@@ -202,6 +211,7 @@ export function resolveModelFromAvailable<TModel extends RuntimeModelLike>(
 
   const exactId = uniqueOrAmbiguous(
     availableModels.filter((m) => m.id.toLowerCase() === queryLower),
+    parsed.thinking,
   );
   if (exactId) return exactId;
 
@@ -211,7 +221,7 @@ export function resolveModelFromAvailable<TModel extends RuntimeModelLike>(
       m.id.toLowerCase().includes(queryLower) ||
       (typeof m.name === "string" && m.name.toLowerCase().includes(queryLower)),
   );
-  const subHit = uniqueOrAmbiguous(subMatches);
+  const subHit = uniqueOrAmbiguous(subMatches, parsed.thinking);
   if (subHit) return subHit;
 
   return {
@@ -313,7 +323,6 @@ export async function writeHostModelDefaults(
   const path = settingsJsonPath(agentDir);
   return withFileWriteLock(path, async () => {
     const existing = (await readStrictJsonObjectOrAbsent(path)) ?? {};
-    await mkdir(dirname(path), { recursive: true });
 
     const canonical = `${target.provider}/${target.id}`;
     const next: Record<string, unknown> = {
@@ -333,14 +342,7 @@ export async function writeHostModelDefaults(
       next.modelThinkingLevels = prevMap;
     }
 
-    const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-    try {
-      await writeFile(tmpPath, JSON.stringify(next, null, "  ") + "\n", "utf8");
-      await rename(tmpPath, path);
-    } catch (err) {
-      await unlink(tmpPath).catch(() => {});
-      throw err;
-    }
+    await atomicWriteFile(path, JSON.stringify(next, null, "  ") + "\n");
     return readHostModelDefaults(agentDir);
   });
 }
@@ -443,10 +445,12 @@ export function createSessionModelRouter(deps: {
 }): SessionModelRouter {
   let baseline: BaselineModelSnapshot | undefined;
   let stagedBaseline: BaselineModelSnapshot | undefined;
+  let baselinePendingApply = false;
   let activeModelMirror: RuntimeModelLike | undefined;
   let overrideActive = false;
   let overrideSource: "scope" | "persona" | undefined;
-  let applyingInternalSwitch = false;
+  let internalSwitchDepth = 0;
+  let routerQueue: Promise<unknown> = Promise.resolve();
   let modelsStamp: FileStatStamp | undefined = readStatStamp(
     modelsJsonPath(deps.getAgentDir()),
   );
@@ -455,6 +459,12 @@ export function createSessionModelRouter(deps: {
   let turnModelWarning: string | undefined;
   let pendingDiskDefault = false;
   let modelsRefreshPromise: Promise<void> | undefined;
+
+  const serializeSwitch = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = routerQueue.then(fn, fn);
+    routerQueue = next.catch(() => {});
+    return next;
+  };
 
   const composeWarning = (): string | undefined => {
     if (diskDefaultWarning && turnModelWarning) {
@@ -591,7 +601,7 @@ export function createSessionModelRouter(deps: {
     let changed = false;
     const current = getCurrentModel(ctx);
     if (typeof deps.pi.setModel === "function" && !modelsMatch(current, target.model)) {
-      applyingInternalSwitch = true;
+      internalSwitchDepth++;
       try {
         const ok = await deps.pi.setModel(target.model as never);
         if (ok === false) {
@@ -611,7 +621,7 @@ export function createSessionModelRouter(deps: {
           error: `Host Pi rejected model "${canonicalModelId(target.model)}": ${reason}`,
         };
       } finally {
-        applyingInternalSwitch = false;
+        internalSwitchDepth = Math.max(0, internalSwitchDepth - 1);
       }
     } else if (!current) {
       activeModelMirror = target.model;
@@ -638,33 +648,36 @@ export function createSessionModelRouter(deps: {
 
   return {
     async syncOnSessionStart(ctx?: ModelRuntimeContextLike) {
-      overrideActive = false;
-      overrideSource = undefined;
-      applyingInternalSwitch = false;
-      stagedBaseline = undefined;
-      turnModelWarning = undefined;
-      const available = await refreshAvailableModels(ctx);
-      settingsStamp = readStatStamp(settingsJsonPath(deps.getAgentDir()));
-      activeModelMirror = ctx?.model;
-      const diskResult = resolveFromDiskDefaults(available);
-      diskDefaultWarning = diskResult.warning;
-      pendingDiskDefault = Boolean(diskResult.warning);
-      if (ctx?.model) {
-        baseline = {
-          model: ctx.model,
-          thinking: getCurrentThinking() ?? diskResult.baseline?.thinking,
-        };
-      } else {
-        baseline = diskResult.baseline;
-      }
-      const warning = composeWarning();
-      return warning ? { warning } : {};
+      return serializeSwitch(async () => {
+        overrideActive = false;
+        overrideSource = undefined;
+        internalSwitchDepth = 0;
+        stagedBaseline = undefined;
+        baselinePendingApply = false;
+        turnModelWarning = undefined;
+        const available = await refreshAvailableModels(ctx);
+        settingsStamp = readStatStamp(settingsJsonPath(deps.getAgentDir()));
+        activeModelMirror = ctx?.model;
+        const diskResult = resolveFromDiskDefaults(available);
+        diskDefaultWarning = diskResult.warning;
+        pendingDiskDefault = Boolean(diskResult.warning);
+        if (ctx?.model) {
+          baseline = {
+            model: ctx.model,
+            thinking: getCurrentThinking() ?? diskResult.baseline?.thinking,
+          };
+        } else {
+          baseline = diskResult.baseline;
+        }
+        const warning = composeWarning();
+        return warning ? { warning } : {};
+      });
     },
 
     onExternalModelSelect(model: RuntimeModelLike | undefined, _ctx?: ModelRuntimeContextLike) {
       if (!model) return;
       activeModelMirror = model;
-      if (applyingInternalSwitch) return;
+      if (internalSwitchDepth > 0) return;
       baseline = {
         model,
         thinking: getCurrentThinking() ?? baseline?.thinking,
@@ -672,6 +685,7 @@ export function createSessionModelRouter(deps: {
       overrideActive = false;
       overrideSource = undefined;
       stagedBaseline = undefined;
+      baselinePendingApply = false;
       diskDefaultWarning = undefined;
       turnModelWarning = undefined;
       pendingDiskDefault = false;
@@ -693,78 +707,152 @@ export function createSessionModelRouter(deps: {
       };
     },
 
-    async switchGlobalModel(spec, ctx, opts) {
-      const available = await refreshAvailableModels(ctx);
-      const hasAuthoritativeRegistry =
-        typeof ctx?.modelRegistry?.getAvailable === "function";
-      const outcome = resolveModelFromAvailable(spec, available);
-      let targetModel: RuntimeModelLike | undefined;
-      let targetThinking: ThinkingLevel | undefined;
+    switchGlobalModel(spec, ctx, opts) {
+      return serializeSwitch(async () => {
+        const available = await refreshAvailableModels(ctx);
+        const hasAuthoritativeRegistry =
+          typeof ctx?.modelRegistry?.getAvailable === "function";
+        const outcome = resolveModelFromAvailable(spec, available);
+        let targetModel: RuntimeModelLike | undefined;
+        let targetThinking: ThinkingLevel | undefined;
 
-      if (outcome.status === "matched") {
-        targetModel = outcome.model;
-        targetThinking = outcome.thinking;
-      } else if (outcome.status === "ambiguous") {
-        return {
-          ok: false,
-          error: `Ambiguous model "${outcome.query}". Candidates: ${outcome.candidates.join(", ")}`,
-          persisted: false,
-        };
-      } else if (opts?.allowUnlisted) {
-        const parsed = parseModelSpec(spec);
-        const slash = parsed.modelQuery.indexOf("/");
-        if (slash <= 0 || slash === parsed.modelQuery.length - 1) {
+        if (outcome.status === "matched") {
+          targetModel = outcome.model;
+          targetThinking = outcome.thinking;
+        } else if (outcome.status === "ambiguous") {
           return {
             ok: false,
-            error: `Unlisted model "${parsed.modelQuery}" must specify "provider/modelId".`,
+            error: `Ambiguous model "${outcome.query}". Candidates: ${outcome.candidates.join(", ")}`,
             persisted: false,
           };
-        }
-        const provider = parsed.modelQuery.slice(0, slash).trim();
-        const id = parsed.modelQuery.slice(slash + 1).trim();
-        const registered = ctx?.modelRegistry?.find?.(provider, id);
-        if (registered) {
-          targetModel = registered;
-        } else if (
-          hasAuthoritativeRegistry &&
-          typeof deps.pi.setModel === "function"
-        ) {
-          return {
-            ok: false,
-            error: `Model "${provider}/${id}" is not available in the host registry; check models.json and provider auth.`,
-            persisted: false,
-          };
+        } else if (opts?.allowUnlisted) {
+          const parsed = parseModelSpec(spec);
+          const slash = parsed.modelQuery.indexOf("/");
+          if (slash <= 0 || slash === parsed.modelQuery.length - 1) {
+            return {
+              ok: false,
+              error: `Unlisted model "${parsed.modelQuery}" must specify "provider/modelId".`,
+              persisted: false,
+            };
+          }
+          const provider = parsed.modelQuery.slice(0, slash).trim();
+          const id = parsed.modelQuery.slice(slash + 1).trim();
+          const registered = ctx?.modelRegistry?.find?.(provider, id);
+          if (registered) {
+            targetModel = registered;
+          } else if (
+            hasAuthoritativeRegistry &&
+            typeof deps.pi.setModel === "function"
+          ) {
+            return {
+              ok: false,
+              error: `Model "${provider}/${id}" is not available in the host registry; check models.json and provider auth.`,
+              persisted: false,
+            };
+          } else {
+            targetModel = { provider, id };
+          }
+          targetThinking = parsed.thinking;
         } else {
-          targetModel = { provider, id };
+          const hint =
+            outcome.available.length > 0 ? ` Available: ${outcome.available.join(", ")}` : "";
+          return {
+            ok: false,
+            error: `Model not found: "${outcome.query}".${hint}`,
+            persisted: false,
+          };
         }
-        targetThinking = parsed.thinking;
-      } else {
-        const hint =
-          outcome.available.length > 0 ? ` Available: ${outcome.available.join(", ")}` : "";
-        return {
-          ok: false,
-          error: `Model not found: "${outcome.query}".${hint}`,
-          persisted: false,
-        };
-      }
 
-      if (opts?.deferApply) {
-        const resolvedThinking =
-          targetThinking ?? baseline?.thinking ?? getCurrentThinking();
-        stagedBaseline = {
+        if (opts?.deferApply) {
+          const resolvedThinking =
+            targetThinking ?? baseline?.thinking ?? (overrideActive ? undefined : getCurrentThinking());
+          stagedBaseline = {
+            model: targetModel,
+            ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
+          };
+          baselinePendingApply = true;
+          diskDefaultWarning = undefined;
+          pendingDiskDefault = false;
+
+          let persisted = false;
+          if (opts.persistDefault !== false) {
+            await writeHostModelDefaults(
+              {
+                provider: targetModel.provider,
+                id: targetModel.id,
+                thinking: targetThinking,
+              },
+              deps.getAgentDir(),
+            );
+            settingsStamp = readStatStamp(settingsJsonPath(deps.getAgentDir()));
+            persisted = true;
+          }
+
+          return {
+            ok: true,
+            stagedForNextTurn: true,
+            model: targetModel,
+            thinking: targetThinking ?? resolvedThinking,
+            persisted,
+          };
+        }
+
+        const nextThinking =
+          targetThinking ?? (overrideActive ? baseline?.thinking : getCurrentThinking() ?? baseline?.thinking);
+
+        if (typeof deps.pi.setModel === "function") {
+          internalSwitchDepth++;
+          try {
+            const ok = await deps.pi.setModel(targetModel as never);
+            if (ok === false) {
+              return {
+                ok: false,
+                error: `Host Pi rejected model "${canonicalModelId(targetModel)}".`,
+                persisted: false,
+              };
+            }
+            activeModelMirror = targetModel;
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err);
+            return {
+              ok: false,
+              error: `Host Pi rejected model "${canonicalModelId(targetModel)}": ${reason}`,
+              persisted: false,
+            };
+          } finally {
+            internalSwitchDepth = Math.max(0, internalSwitchDepth - 1);
+          }
+        } else {
+          activeModelMirror = targetModel;
+        }
+
+        if (typeof deps.pi.setThinkingLevel === "function") {
+          if (nextThinking) {
+            deps.pi.setThinkingLevel(nextThinking as never);
+          } else if (overrideActive) {
+            deps.pi.setThinkingLevel("off" as never);
+          }
+        }
+
+        baseline = {
           model: targetModel,
-          ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
+          ...(nextThinking ? { thinking: nextThinking } : {}),
         };
+        stagedBaseline = undefined;
+        baselinePendingApply = false;
+        overrideActive = false;
+        overrideSource = undefined;
         diskDefaultWarning = undefined;
+        turnModelWarning = undefined;
         pendingDiskDefault = false;
 
         let persisted = false;
-        if (opts.persistDefault !== false) {
+        if (opts?.persistDefault !== false) {
           await writeHostModelDefaults(
             {
               provider: targetModel.provider,
               id: targetModel.id,
-              thinking: targetThinking,
+              thinking: targetThinking ?? baseline.thinking,
             },
             deps.getAgentDir(),
           );
@@ -774,225 +862,171 @@ export function createSessionModelRouter(deps: {
 
         return {
           ok: true,
-          stagedForNextTurn: true,
           model: targetModel,
-          thinking: targetThinking ?? resolvedThinking,
+          thinking: baseline.thinking,
           persisted,
         };
-      }
-
-      if (typeof deps.pi.setModel === "function") {
-        applyingInternalSwitch = true;
-        try {
-          const ok = await deps.pi.setModel(targetModel as never);
-          if (ok === false) {
-            return {
-              ok: false,
-              error: `Host Pi rejected model "${canonicalModelId(targetModel)}".`,
-              persisted: false,
-            };
-          }
-          activeModelMirror = targetModel;
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          return {
-            ok: false,
-            error: `Host Pi rejected model "${canonicalModelId(targetModel)}": ${reason}`,
-            persisted: false,
-          };
-        } finally {
-          applyingInternalSwitch = false;
-        }
-      } else {
-        activeModelMirror = targetModel;
-      }
-
-      if (targetThinking && typeof deps.pi.setThinkingLevel === "function") {
-        deps.pi.setThinkingLevel(targetThinking as never);
-      }
-
-      baseline = {
-        model: targetModel,
-        thinking: targetThinking ?? getCurrentThinking() ?? baseline?.thinking,
-      };
-      stagedBaseline = undefined;
-      overrideActive = false;
-      overrideSource = undefined;
-      diskDefaultWarning = undefined;
-      turnModelWarning = undefined;
-      pendingDiskDefault = false;
-
-      let persisted = false;
-      if (opts?.persistDefault !== false) {
-        await writeHostModelDefaults(
-          {
-            provider: targetModel.provider,
-            id: targetModel.id,
-            thinking: baseline.thinking,
-          },
-          deps.getAgentDir(),
-        );
-        settingsStamp = readStatStamp(settingsJsonPath(deps.getAgentDir()));
-        persisted = true;
-      }
-
-      return {
-        ok: true,
-        model: targetModel,
-        thinking: baseline.thinking,
-        persisted,
-      };
+      });
     },
 
-    async ensureTurnModel({ scopeModel, personaModel, personaThinking, ctx }) {
-      const available = await refreshAvailableModels(ctx);
+    ensureTurnModel({ scopeModel, personaModel, personaThinking, ctx }) {
+      return serializeSwitch(async () => {
+        const available = await refreshAvailableModels(ctx);
 
-      const sPath = settingsJsonPath(deps.getAgentDir());
-      const nextSettingsStamp = readStatStamp(sPath);
-      const settingsChanged = !sameStamp(settingsStamp, nextSettingsStamp);
-      let diskBaselineChanged = false;
+        const sPath = settingsJsonPath(deps.getAgentDir());
+        const nextSettingsStamp = readStatStamp(sPath);
+        const settingsChanged = !sameStamp(settingsStamp, nextSettingsStamp);
+        let diskBaselineChanged = baselinePendingApply;
 
-      if (settingsChanged) {
-        stagedBaseline = undefined;
-        const hadPriorStamp = settingsStamp !== undefined;
-        settingsStamp = nextSettingsStamp;
-        const fromDisk = resolveFromDiskDefaults(available);
-        diskDefaultWarning = fromDisk.warning;
-        pendingDiskDefault = Boolean(fromDisk.warning);
-        if (fromDisk.baseline && (hadPriorStamp || !baseline)) {
-          baseline = fromDisk.baseline;
-          diskBaselineChanged = hadPriorStamp;
-        }
-      } else if (stagedBaseline) {
-        baseline = stagedBaseline;
-        stagedBaseline = undefined;
-        diskBaselineChanged = true;
-      } else if (pendingDiskDefault) {
-        const fromDisk = resolveFromDiskDefaults(available);
-        diskDefaultWarning = fromDisk.warning;
-        pendingDiskDefault = Boolean(fromDisk.warning);
-        if (fromDisk.baseline) {
-          baseline = fromDisk.baseline;
-          diskBaselineChanged = true;
-        }
-      }
-
-      if (!overrideActive && !diskBaselineChanged) {
-        const curr = ctx?.model ?? activeModelMirror;
-        const currThink = getCurrentThinking();
-        if (curr) {
-          baseline = {
-            model: curr,
-            thinking: currThink ?? baseline?.thinking,
-          };
-          activeModelMirror = curr;
-        }
-      }
-
-      let desiredSpec: string | undefined;
-      let desiredFallbackThinking: string | undefined;
-      let desiredSource: "scope" | "persona" | "baseline" = "baseline";
-
-      if (scopeModel !== undefined) {
-        if (scopeModel !== null && scopeModel.trim()) {
-          desiredSpec = scopeModel.trim();
-          desiredSource = "scope";
-        } else {
-          desiredSource = "baseline";
-        }
-      } else if (personaModel?.trim()) {
-        desiredSpec = personaModel.trim();
-        desiredFallbackThinking = personaThinking;
-        desiredSource = "persona";
-      }
-
-      if (desiredSpec) {
-        const outcome = resolveModelFromAvailable(
-          desiredSpec,
-          available,
-          desiredFallbackThinking,
-        );
-        if (outcome.status !== "matched") {
-          turnModelWarning =
-            outcome.status === "ambiguous"
-              ? `Ambiguous ${desiredSource} model "${desiredSpec}" (${outcome.candidates.join(", ")})`
-              : `Unknown ${desiredSource} model "${desiredSpec}"`;
-          const warning = composeWarning();
-          return {
-            switched: false,
-            source: "none",
-            ...(warning ? { warning } : {}),
-          };
-        }
-        const applied = await applyRuntimeTarget(
-          {
-            model: outcome.model,
-            thinking: outcome.thinking ?? baseline?.thinking,
-          },
-          ctx,
-        );
-        if (!applied.ok) {
-          turnModelWarning = applied.error;
-          const warning = composeWarning();
-          return {
-            switched: false,
-            source: "none",
-            ...(warning ? { warning } : {}),
-          };
-        }
-        turnModelWarning = undefined;
-        overrideActive = true;
-        overrideSource = desiredSource;
-        const warning = composeWarning();
-        return {
-          switched: applied.changed,
-          source: desiredSource,
-          ...(warning ? { warning } : {}),
-        };
-      }
-
-      if ((overrideActive || diskBaselineChanged) && baseline) {
-        const applied = await applyRuntimeTarget(baseline, ctx, {
-          restoreUndefinedThinkingToOff: true,
-        });
-        if (!applied.ok) {
-          turnModelWarning = applied.error;
-          if (diskBaselineChanged && !overrideActive) {
-            const curr = ctx?.model ?? activeModelMirror;
-            if (curr) {
-              baseline = {
-                model: curr,
-                thinking: getCurrentThinking() ?? baseline.thinking,
-              };
+        if (settingsChanged) {
+          stagedBaseline = undefined;
+          const hadPriorStamp = settingsStamp !== undefined;
+          settingsStamp = nextSettingsStamp;
+          const fromDisk = resolveFromDiskDefaults(available);
+          diskDefaultWarning = fromDisk.warning;
+          pendingDiskDefault = Boolean(fromDisk.warning);
+          if (fromDisk.baseline && (hadPriorStamp || !baseline)) {
+            baseline = fromDisk.baseline;
+            if (hadPriorStamp) {
+              diskBaselineChanged = true;
+              baselinePendingApply = true;
             }
           }
+        } else if (stagedBaseline) {
+          baseline = stagedBaseline;
+          stagedBaseline = undefined;
+          diskBaselineChanged = true;
+          baselinePendingApply = true;
+        } else if (pendingDiskDefault) {
+          const fromDisk = resolveFromDiskDefaults(available);
+          diskDefaultWarning = fromDisk.warning;
+          pendingDiskDefault = Boolean(fromDisk.warning);
+          if (fromDisk.baseline) {
+            baseline = fromDisk.baseline;
+            diskBaselineChanged = true;
+            baselinePendingApply = true;
+          }
+        }
+
+        if (!overrideActive && !diskBaselineChanged) {
+          const curr = ctx?.model ?? activeModelMirror;
+          const currThink = getCurrentThinking();
+          if (curr) {
+            baseline = {
+              model: curr,
+              thinking: currThink ?? baseline?.thinking,
+            };
+            activeModelMirror = curr;
+          }
+        }
+
+        let desiredSpec: string | undefined;
+        let desiredFallbackThinking: string | undefined;
+        let desiredSource: "scope" | "persona" | "baseline" = "baseline";
+
+        if (scopeModel !== undefined) {
+          if (scopeModel !== null && scopeModel.trim()) {
+            desiredSpec = scopeModel.trim();
+            desiredSource = "scope";
+          } else {
+            desiredSource = "baseline";
+          }
+        } else if (personaModel?.trim()) {
+          desiredSpec = personaModel.trim();
+          desiredFallbackThinking = personaThinking;
+          desiredSource = "persona";
+        }
+
+        if (desiredSpec) {
+          const outcome = resolveModelFromAvailable(
+            desiredSpec,
+            available,
+            desiredFallbackThinking,
+          );
+          if (outcome.status !== "matched") {
+            turnModelWarning =
+              outcome.status === "ambiguous"
+                ? `Ambiguous ${desiredSource} model "${desiredSpec}" (${outcome.candidates.join(", ")})`
+                : `Unknown ${desiredSource} model "${desiredSpec}"`;
+            const warning = composeWarning();
+            return {
+              switched: false,
+              source: "none",
+              ...(warning ? { warning } : {}),
+            };
+          }
+          const applied = await applyRuntimeTarget(
+            {
+              model: outcome.model,
+              thinking: outcome.thinking ?? baseline?.thinking,
+            },
+            ctx,
+          );
+          if (!applied.ok) {
+            turnModelWarning = applied.error;
+            const warning = composeWarning();
+            return {
+              switched: false,
+              source: "none",
+              ...(warning ? { warning } : {}),
+            };
+          }
+          turnModelWarning = undefined;
+          overrideActive = true;
+          overrideSource = desiredSource === "baseline" ? undefined : desiredSource;
           const warning = composeWarning();
           return {
-            switched: false,
-            source: "none",
+            switched: applied.changed,
+            source: desiredSource,
             ...(warning ? { warning } : {}),
           };
         }
+
+        if ((overrideActive || diskBaselineChanged) && baseline) {
+          const applied = await applyRuntimeTarget(baseline, ctx, {
+            restoreUndefinedThinkingToOff: true,
+          });
+          if (!applied.ok) {
+            turnModelWarning = applied.error;
+            if (diskBaselineChanged && !overrideActive) {
+              baselinePendingApply = false;
+              const curr = ctx?.model ?? activeModelMirror;
+              if (curr) {
+                baseline = {
+                  model: curr,
+                  thinking: getCurrentThinking() ?? baseline.thinking,
+                };
+              }
+            }
+            const warning = composeWarning();
+            return {
+              switched: false,
+              source: "none",
+              ...(warning ? { warning } : {}),
+            };
+          }
+          turnModelWarning = undefined;
+          overrideActive = false;
+          overrideSource = undefined;
+          baselinePendingApply = false;
+          const warning = composeWarning();
+          return {
+            switched: applied.changed,
+            source: "baseline",
+            ...(warning ? { warning } : {}),
+          };
+        }
+
         turnModelWarning = undefined;
         overrideActive = false;
         overrideSource = undefined;
         const warning = composeWarning();
         return {
-          switched: applied.changed,
-          source: "baseline",
+          switched: false,
+          source: "none",
           ...(warning ? { warning } : {}),
         };
-      }
-
-      turnModelWarning = undefined;
-      overrideActive = false;
-      overrideSource = undefined;
-      const warning = composeWarning();
-      return {
-        switched: false,
-        source: "none",
-        ...(warning ? { warning } : {}),
-      };
+      });
     },
   };
 }

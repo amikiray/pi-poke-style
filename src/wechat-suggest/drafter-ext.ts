@@ -5,7 +5,13 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { UserStyleFeatures } from "../analyze.ts";
 import { cleanSanitizedOutboundText } from "../bubbles.ts";
 import { parseWeChatEnvelopeRoute, stripChatEnvelope } from "../envelope.ts";
-import { findRepeatedPhrases, lintReply, type LintIssue } from "../lint.ts";
+import {
+  findRepeatedPhrases,
+  lintReply,
+  USER_EXPLICIT_LIST_INTENT_RE,
+  type LintIssue,
+} from "../lint.ts";
+import { sliceUtf16Safe } from "../markdown-spans.ts";
 import { normalizePersonaId } from "../personas.ts";
 import { normalizeChinesePunctuation, stripTrailingChatPeriod } from "../punctuation.ts";
 import { richMarkdownToPlainText } from "../telegram/rich-to-plain.ts";
@@ -40,6 +46,7 @@ export interface SuggestTurnRuntimeHint {
   candidateCount: number;
   hasAttachedImages: boolean;
   needsImageSummary?: boolean;
+  imageSummaryHint?: string | null;
   burstMessageCount?: number;
   turnDynamics: TurnDynamicsKind;
   turnDirective: string;
@@ -67,7 +74,7 @@ const CANONICAL_SECTION_ORDER: readonly string[] = [
 const AMR_META_SUFFIX_RE = /\s*\[(?:source|added|updated|conf|id):[^\]]+\]\s*$/gi;
 
 const LEADING_PREFIX_RE =
-  /^\s*(?:(?:方案|候选|回复|建议|选项)\s*[一二三四五1-5]\s*[:：、.\-]\s*|(?:warm|wit|direct|顺接|冷面|干脆|稳妥|轻调侃|直球|平实|直觉|延伸|留白|追问)\s*[:：]\s*|[1-5]\s*[.、)）:：\-]\s*|[①②③④⑤]\s*|[-*•]\s+)/i;
+  /^\s*(?:(?:方案|候选|回复|建议|选项)\s*[一二三四五1-5]\s*[:：、.\-]\s*|(?:warm|wit|direct|顺接|冷面|干脆|稳妥|轻调侃|直球|平实|直觉|延伸|留白|追问)\s*[:：]\s*|[1-5]\s*(?:[)）]\s*|[.、:：\-](?!\d)\s*)|[①②③④⑤]\s*|[-*•]\s+)/i;
 
 const WRAP_QUOTE_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['"', '"'],
@@ -97,6 +104,13 @@ const UNSOLICITED_PROMISE_RE =
 const PEER_HELP_INVITE_RE = /帮|陪|教|修|看看|怎么弄|咋弄|请客/u;
 const OILY_CLICHE_RE =
   /这波算我赚到|办个人画展|凑一套挂墙上|天然.{0,10}暖手宝/u;
+const CJK_CHAR_GLOBAL_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
+const CJK_HAN_SINGLE_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/u;
+const CJK_OR_FULLWIDTH_RE =
+  /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/u;
+const TRAILING_PUNCT_RE = /[，,。！？!?；;：:~～…—)）\]】”’"']$/u;
+const LEADING_PUNCT_RE = /^[，,。！？!?；;：:~～…—(（\[【“‘"']/u;
+const TOPIC_COLON_LECTURE_RE = /[\u4e00-\u9fff]{2,18}：[^。！？!?\n]{8,}/u;
 
 const IMAGE_SUMMARY_LINE_RE =
   /^\s*(?:\[\s*(?:画面|图片|图片摘要|image_summary)\s*[:：]\s*([^\]]+)\]|(?:画面|图片摘要|image_summary)\s*[:：]\s*(.+))\s*$/iu;
@@ -125,16 +139,29 @@ function toSafeSlug(raw: string, fallback = "default"): string {
   return cleaned;
 }
 
+function expandHomeDir(rawPath: string): string {
+  const home = process.env.PI_USER_HOME || homedir();
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/")) return join(home, rawPath.slice(2));
+  return rawPath;
+}
+
 function resolveChatNamespaceAndAmrDir(agentDir: string): {
   namespace: string;
   amrRepoDir: string;
 } {
   const absAgentDir = resolve(agentDir);
   const base = basename(absAgentDir).toLowerCase();
-  let namespace = toSafeSlug(base.replace(/^\.pi[-_]?/, "") || "default", "default");
-  if (namespace === "agent") namespace = "default";
+  const envNamespace = process.env.PI_MEMORY_NAMESPACE?.trim();
+  let namespace = envNamespace
+    ? toSafeSlug(envNamespace, "default")
+    : toSafeSlug(base.replace(/^\.pi[-_]?/, "") || "default", "default");
+  if (!envNamespace && namespace === "agent") namespace = "default";
+  const envAmrRepoDir = process.env.PI_AMR_REPO_DIR?.trim();
   let amrRepoDir = resolve(
-    process.env.PI_AMR_REPO_DIR || join(process.env.PI_USER_HOME || homedir(), ".pi", "memory"),
+    envAmrRepoDir
+      ? expandHomeDir(envAmrRepoDir)
+      : join(process.env.PI_USER_HOME || homedir(), ".pi", "memory"),
   );
 
   const cfgPath = join(absAgentDir, "scoped-memory.json");
@@ -145,7 +172,7 @@ function resolveChatNamespaceAndAmrDir(agentDir: string): {
         namespace = toSafeSlug(parsed.namespace, namespace);
       }
       if (typeof parsed.amrRepoDir === "string" && parsed.amrRepoDir.trim()) {
-        amrRepoDir = resolve(parsed.amrRepoDir.trim());
+        amrRepoDir = resolve(expandHomeDir(parsed.amrRepoDir.trim()));
       }
     } catch {}
   }
@@ -431,9 +458,12 @@ export function classifyTurnDynamicsFromLastTurn(opts: {
   }
 
   if (hasSubstantiveQuestion) {
+    const imgClause = opts.hasAttachedImages
+      ? "若附带图片含文字、报错、聊天记录或数值，先逐字读清图内具体文字再回答。"
+      : "";
     return {
       kind: "peer_asking_or_planning",
-      directive: `当前态势：${opts.sourceDisplayName} 正在直接发问或确认安排。干脆给出真实态度或具体判断。`,
+      directive: `当前态势：${opts.sourceDisplayName} 正在直接发问或抛反问吐槽。${imgClause}用一句十来二十字的干脆口语直接给第一直觉态度或具体判断，别写两头端水综述，别顿号罗列清单，结尾别反问需求。`,
       recentSelfContextNote: null,
     };
   }
@@ -449,20 +479,29 @@ export function classifyTurnDynamicsFromLastTurn(opts: {
   if (opts.hasAttachedImages) {
     return {
       kind: "peer_visual_share",
-      directive: `当前态势：${opts.sourceDisplayName} 发来图片分享。生活实景、萌物周边或日常好物直接给真诚平实的观感反应（如“可爱”或聊画面实物细节）；搞笑截图或梗图则抓核心反差冷面点半句。`,
+      directive: `当前态势：${opts.sourceDisplayName} 发来图片分享。若图内包含文字（聊天记录、帖子长图、文档列表、报错终端、公告、带字梗图、图表标的与数值），必须先逐字读清图内核心文字与关键数字，直接针对文字所讲的具体内容单句十来二十字回应（绝不忽略图内文字只评外观版式，也绝不复述整张图）；若为无核心文字的生活实景、萌物周边或实物照，直接给真诚平实的观感反应（如“可爱”或聊画面实物细节）。`,
       recentSelfContextNote: null,
     };
   }
 
   return {
     kind: "peer_sharing_or_bantering",
-    directive: `当前态势：${opts.sourceDisplayName} 发来日常分享或闲聊吐槽。像平时私聊一样自然单条接话，点到即止。`,
+    directive: `当前态势：${opts.sourceDisplayName} 发来日常分享、闲聊吐槽或转发内容。像熟人私聊一样挑一个最核心的切口单句十来二十字接话就停，严禁写分段评审报告或列清单。`,
     recentSelfContextNote,
   };
 }
 
-function buildImageAttachmentSummaryNote(): string {
-  return "Incoming image attachment note: First output a single metadata line `[画面: 10-36字客观概括图片核心画面与关键文字]`, then on the next line write your normal chat reply.";
+function buildImageAttachmentContractNote(opts: {
+  needsImageSummary: boolean;
+  imageSummaryHint?: string | null;
+}): string {
+  if (opts.needsImageSummary) {
+    return "Incoming image attachment note: First inspect every attached image closely and read ALL visible text, chat lines, captions, titles, UI/terminal messages, tickers, and numbers word-for-word (never ignore embedded text or guess from layout; if the image is genuinely a blurry low-res thumbnail whose words are unreadable, do not fabricate text). Output a single metadata line `[画面: 15-96字客观概括画面主体并原样摘录图内核心文字与关键数字]` first, then on the next line write your single-line chat reply anchored directly on what the image and its text actually say.";
+  }
+  const anchor = opts.imageSummaryHint
+    ? ` (visual/text anchor: ${opts.imageSummaryHint})`
+    : "";
+  return `Incoming image attachment note: Inspect every attached image closely and read ALL visible text, chat lines, captions, titles, UI/terminal messages, tickers, and numbers word-for-word${anchor}. Anchor your single-line chat reply directly on what the image and its embedded text actually say—never ignore the words in the image, and output only the chat reply line itself (do not output a \`[画面: ...]\` line).`;
 }
 
 export function buildSuggestContractSection(hint: SuggestTurnRuntimeHint): string {
@@ -475,8 +514,13 @@ export function buildSuggestContractSection(hint: SuggestTurnRuntimeHint): strin
   if (hint.recentSelfContextNote) {
     lines.push(hint.recentSelfContextNote);
   }
-  if (hint.hasAttachedImages && hint.needsImageSummary !== false) {
-    lines.push(buildImageAttachmentSummaryNote());
+  if (hint.hasAttachedImages) {
+    lines.push(
+      buildImageAttachmentContractNote({
+        needsImageSummary: hint.needsImageSummary !== false,
+        imageSummaryHint: hint.imageSummaryHint,
+      }),
+    );
   }
   return lines.join("\n");
 }
@@ -581,7 +625,9 @@ function findActiveTurnStartIndex<
   }
   while (
     idx > 0 &&
-    REPAIR_PROMPT_HEAD_RE.test(extractFirstTextSegment(convMessages[idx]?.content).trim())
+    REPAIR_PROMPT_HEAD_RE.test(
+      stripChatEnvelope(extractFirstTextSegment(convMessages[idx]?.content)).trim(),
+    )
   ) {
     let prevUser = -1;
     for (let j = idx - 1; j >= 0; j--) {
@@ -782,6 +828,7 @@ export function applyHistoryBudgetAndSessionGaps<
 
 export function createSuggestDrafterExtension(opts: {
   agentDir: string;
+  sourceTarget?: string;
   userProfilePath?: string | null;
   temperature?: number;
   contextWindowMessages?: number;
@@ -889,7 +936,7 @@ export function createSuggestDrafterExtension(opts: {
           const activeMsg = nextMsgs[activeGlobalIdx];
           const activeText = extractFirstTextSegment(activeMsg?.content);
           const route = parseWeChatEnvelopeRoute(activeText);
-          const hint = opts.getTurnHint(route?.alias || "default");
+          const hint = opts.getTurnHint(route?.alias || opts.sourceTarget || "default");
           if (
             activeMsg &&
             typeof hint?.anchorTimestampMs === "number" &&
@@ -922,7 +969,7 @@ export function createSuggestDrafterExtension(opts: {
       if (!options) return;
 
       const route = parseWeChatEnvelopeRoute(prompt);
-      const targetAlias = route?.alias || "default";
+      const targetAlias = route?.alias || opts.sourceTarget || "default";
       const lookupToolsBody = buildLookupToolsSection(options);
       const activePersonaId = opts.resolveActivePersona?.(targetAlias) ?? null;
       const memSlice = loadSafeReadOnlyMemorySlice({
@@ -933,16 +980,35 @@ export function createSuggestDrafterExtension(opts: {
       });
 
       const rawHint = opts.getTurnHint(targetAlias);
-      const imageNoteBody =
-        rawHint?.hasAttachedImages && rawHint.needsImageSummary
-          ? buildImageAttachmentSummaryNote()
-          : "";
+      const contractParts: string[] = [];
+      if (rawHint?.hasAttachedImages) {
+        contractParts.push(
+          buildImageAttachmentContractNote({
+            needsImageSummary: rawHint.needsImageSummary !== false,
+            imageSummaryHint: rawHint.imageSummaryHint,
+          }),
+        );
+      }
+      const priorHooks = (rawHint?.antiRepeatHooks ?? [])
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (priorHooks.length > 0) {
+        contractParts.push(
+          `换一种不一样的真实熟人接法（比如更松弛的一句轻接、顺着前文接梗，或顺口追问一个具体细节），避开已想过的说法：${priorHooks
+            .map((h) => `“${h.replace(/[\r\n]+/g, " ").replace(/[“”]/g, "'")}”`)
+            .join(" / ")}`,
+        );
+      }
+      const contractNoteBody = contractParts.join("\n");
 
       if (options.forceSystemPrompt !== undefined) {
-        let next = options.forceSystemPrompt;
+        let next =
+          typeof event.systemPrompt === "string" && event.systemPrompt.length > 0
+            ? event.systemPrompt
+            : options.forceSystemPrompt;
         if (lookupToolsBody) next = mergeSectionIntoPrompt(next, LOOKUP_TOOLS_KEY, lookupToolsBody);
         if (memSlice) next = mergeSectionIntoPrompt(next, SCOPED_MEMORY_KEY, memSlice);
-        if (imageNoteBody) next = mergeSectionIntoPrompt(next, SUGGEST_CONTRACT_KEY, imageNoteBody);
+        if (contractNoteBody) next = mergeSectionIntoPrompt(next, SUGGEST_CONTRACT_KEY, contractNoteBody);
         return { systemPrompt: reorderSuggestSystemPrompt(next) };
       }
 
@@ -957,8 +1023,8 @@ export function createSuggestDrafterExtension(opts: {
       } else {
         delete options.sections[SCOPED_MEMORY_KEY];
       }
-      if (imageNoteBody) {
-        options.sections[SUGGEST_CONTRACT_KEY] = imageNoteBody;
+      if (contractNoteBody) {
+        options.sections[SUGGEST_CONTRACT_KEY] = contractNoteBody;
       } else {
         delete options.sections[SUGGEST_CONTRACT_KEY];
       }
@@ -1052,11 +1118,11 @@ export function cleanCandidateText(
     }
   }
 
-  text = text
+  const nonEmptyLines = text
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !/^={3,}$/.test(line))
-    .join(" ");
+    .filter((line) => line.length > 0 && !/^={3,}$/.test(line));
+  text = joinCandidateLines(nonEmptyLines);
 
   if (opts.normalizePunctuation) {
     text = normalizeChinesePunctuation(text);
@@ -1109,7 +1175,7 @@ export function cleanImageSummary(raw: string): string | null {
   text = text.replace(/^["'“”「」『』]+|["'“”「」『』]+$/gu, "").trim();
   if (!text) return null;
   if (text.length > 120) {
-    text = text.slice(0, 119).trimEnd() + "…";
+    text = sliceUtf16Safe(text, 0, 119).chunk.trimEnd() + "…";
   }
   return text;
 }
@@ -1201,13 +1267,9 @@ export function parseSingleReplyFromRawOutput(
     return { text: picked, imageSummary };
   }
 
-  const looksLikeJson =
-    cleaned.startsWith("{") ||
-    cleaned.startsWith("[") ||
-    /"(?:candidates|replies|angle|text|reply|content|message|image_summary|imageSummary)"\s*:/.test(
-      cleaned,
-    );
-  if (looksLikeJson) {
+  const startsJson = cleaned.startsWith("{") || cleaned.startsWith("[");
+  const balanced = startsJson ? extractBalancedJson(cleaned) : null;
+  if (startsJson && balanced && balanced.trim() === cleaned) {
     const parsedMulti = parseSuggestResponseFromRawOutput(raw, Math.max(3, slotIndex + 1));
     const picked =
       parsedMulti.candidates[slotIndex]?.text ?? parsedMulti.candidates[0]?.text ?? "";
@@ -1393,6 +1455,28 @@ export function parseCandidatesFromRawOutput(
   return parseSuggestResponseFromRawOutput(raw, expectedCount).candidates;
 }
 
+function joinCandidateLines(lines: readonly string[]): string {
+  if (lines.length <= 1) return lines[0] ?? "";
+  let acc = lines[0]!;
+  for (let i = 1; i < lines.length; i++) {
+    const next = lines[i]!;
+    const prevTail = acc.slice(-1);
+    const nextHead = next.slice(0, 1);
+    if (CJK_OR_FULLWIDTH_RE.test(prevTail) || CJK_OR_FULLWIDTH_RE.test(nextHead)) {
+      if (TRAILING_PUNCT_RE.test(acc) || LEADING_PUNCT_RE.test(next)) {
+        acc += next;
+      } else if (CJK_HAN_SINGLE_RE.test(prevTail) && CJK_HAN_SINGLE_RE.test(nextHead)) {
+        acc += `，${next}`;
+      } else {
+        acc += ` ${next}`;
+      }
+    } else {
+      acc += ` ${next}`;
+    }
+  }
+  return acc;
+}
+
 export function evaluateSingleCandidate(
   rawText: string,
   opts: {
@@ -1404,11 +1488,23 @@ export function evaluateSingleCandidate(
     recentSelfReplies: string[];
   },
 ): ReplyCandidate | null {
+  const rawBodyLines = cleanSanitizedOutboundText(rawText ?? "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(
+      (line, idx) =>
+        line.length > 0 &&
+        !/^={3,}$/.test(line) &&
+        !(idx <= 2 && IMAGE_SUMMARY_LINE_RE.test(line)),
+    );
+
   const cleaned = cleanCandidateText(rawText, opts.style);
   if (!cleaned) return null;
 
   const peerPlain = stripChatEnvelope(opts.combinedPeerText);
   const peerInvitedHelp = PEER_HELP_INVITE_RE.test(peerPlain);
+  const hasExplicitListIntent = USER_EXPLICIT_LIST_INTENT_RE.test(peerPlain);
   const issues = lintReply(cleaned, {
     userHadEmoji: opts.userFeatures.hasEmoji,
     userEmojis: opts.userFeatures.emojis,
@@ -1417,7 +1513,38 @@ export function evaluateSingleCandidate(
     userText: peerPlain,
     recentUserTexts: opts.recentPeerTexts,
     recentReplies: opts.recentSelfReplies,
+    singleBubbleSuggest: true,
   });
+
+  if (rawBodyLines.length >= 2 && !hasExplicitListIntent) {
+    issues.push({
+      code: "multi_paragraph",
+      message: "微信单条回复分成了多段或多行，删掉铺垫和补充，只留一句最核心的口语短话",
+    });
+  }
+
+  const replyCjkCount = cleaned.match(CJK_CHAR_GLOBAL_RE)?.length ?? 0;
+  const peerCjkCount = peerPlain.match(CJK_CHAR_GLOBAL_RE)?.length ?? 0;
+  const isLongPeerPaste = isLongStructuredPasteText(peerPlain) || peerCjkCount > 60;
+  const maxSuggestCjk = hasExplicitListIntent ? 54 : isLongPeerPaste ? 36 : 32;
+  if (replyCjkCount > maxSuggestCjk) {
+    issues.push({
+      code: "suggest_too_long",
+      message: `微信单条建议过长（${replyCjkCount}个汉字，上限${maxSuggestCjk}字），砍掉解释和铺垫，浓缩成一句6-24字的干脆口语`,
+    });
+  } else if (replyCjkCount === 0 && cleaned.length > 160) {
+    issues.push({
+      code: "suggest_too_long",
+      message: "Single-message reply is too long; trim to one brief casual sentence",
+    });
+  }
+
+  if (!hasExplicitListIntent && TOPIC_COLON_LECTURE_RE.test(cleaned)) {
+    issues.push({
+      code: "topic_colon_lecture",
+      message: "用了“XX：…”冒号引导的讲义式句型，改成平实连贯的一句短口语",
+    });
+  }
 
   if (!peerInvitedHelp && UNSOLICITED_PROMISE_RE.test(cleaned)) {
     issues.push({

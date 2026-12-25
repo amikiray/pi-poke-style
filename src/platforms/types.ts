@@ -34,6 +34,7 @@ export interface PlatformTransportController {
   beginTurn(promptHint?: string): void;
   beginOtherTurn(): void;
   noteToolStart(): void;
+  noteToolEnd(): void;
   endTurn(): void;
   noteSteered(key: string): void;
   wasSteered(key: string): boolean;

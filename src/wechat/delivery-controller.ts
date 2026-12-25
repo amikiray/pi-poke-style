@@ -1,7 +1,8 @@
 import { cleanSanitizedOutboundText, toBubbles } from "../bubbles.ts";
 import { resolveAgentDir } from "../config.ts";
-import { BUBBLE_PAUSE_MS, pickAckPhrase } from "../delivery-core.ts";
+import { awaitWithTimeout, BUBBLE_PAUSE_MS, pickAckPhrase } from "../delivery-core.ts";
 import { parseWeChatEnvelopeRoute, stripChatEnvelope } from "../envelope.ts";
+import { splitUtf16Safe } from "../markdown-spans.ts";
 import type {
   PlatformFeatureConfig,
   PlatformTransportController,
@@ -123,8 +124,8 @@ function chunkPlainSingleMessage(text: string, maxChars: number): string[] {
     if (line.length <= maxChars) {
       current = line;
     } else {
-      for (let i = 0; i < line.length; i += maxChars) {
-        chunks.push(line.slice(i, i + maxChars));
+      for (const piece of splitUtf16Safe(line, maxChars)) {
+        chunks.push(piece);
       }
     }
   }
@@ -142,6 +143,7 @@ export interface WeChatBubbleController extends PlatformTransportController {
 export function createWeChatBubbleController(options?: {
   agentDir?: string;
   ackDelayMs?: number;
+  ackWaitCapMs?: number;
   bubblePauseMs?: number;
   sleepFn?: (ms: number) => Promise<void>;
   nowFn?: () => number;
@@ -154,6 +156,7 @@ export function createWeChatBubbleController(options?: {
 }): WeChatBubbleController {
   const resolvedDir = () => resolveAgentDir(options?.agentDir);
   const ackDelayMs = options?.ackDelayMs ?? 10_000;
+  const ackWaitCapMs = options?.ackWaitCapMs ?? 8_000;
   const bubblePauseMs = options?.bubblePauseMs ?? BUBBLE_PAUSE_MS;
   const sleepFn = options?.sleepFn ?? defaultSleep;
   const nowFn = options?.nowFn ?? Date.now;
@@ -171,11 +174,15 @@ export function createWeChatBubbleController(options?: {
   let styleActive = true;
   let unregisterDeliverer: (() => void) | undefined;
   let turnActive = false;
+  let turnSeq = 0;
+  let turnArrivedAt = 0;
+  let turnHeld = false;
   let activeChatAlias: string | undefined;
   let activeUserText = "";
   let visibleSentInTurn = false;
   let lastAckPhrase = "";
   let lastIntermediateNorm = "";
+  let activeTools = 0;
   let ackTimer: ReturnType<typeof setTimeout> | undefined;
   let inFlightAuxiliary: Promise<unknown> = Promise.resolve();
   const steeredAt = new Map<string, number>();
@@ -228,7 +235,8 @@ export function createWeChatBubbleController(options?: {
   const resolveActiveChat = (): { endpoint: WeChatBridgeEndpoint; chat: string } | undefined => {
     const endpoint = ensureSharedWeChatBridgeRegistry().getEndpoint(resolvedDir());
     if (!endpoint) return undefined;
-    const chat = activeChatAlias || endpoint.getActiveTurnTarget()?.chat;
+    // Prefer authoritative live target name from bridge over sanitized lowercase scope token.
+    const chat = endpoint.getActiveTurnTarget()?.chat || activeChatAlias;
     if (!chat) return undefined;
     return { endpoint, chat };
   };
@@ -236,26 +244,40 @@ export function createWeChatBubbleController(options?: {
   const enqueueAuxiliarySend = (
     rawText: string,
     kind: "ack" | "progress",
+    pauseBefore = false,
   ): void => {
+    if (turnHeld) return;
     const formatted = formatSingleOutboundLine(rawText);
     if (!formatted) return;
     const target = resolveActiveChat();
     if (!target) return;
+    const seq = turnSeq;
     cancelPendingAck();
     visibleSentInTurn = true;
     const job = inFlightAuxiliary
       .catch(() => {})
       .then(async () => {
-        if (!turnActive) return;
-        await target.endpoint.sendBridgeText(target.chat, formatted, kind);
+        if (!turnActive || turnSeq !== seq || turnHeld || !unregisterDeliverer) return;
+        if (pauseBefore && bubblePauseMs > 0) {
+          await sleepFn(bubblePauseMs);
+          if (!turnActive || turnSeq !== seq || turnHeld || !unregisterDeliverer) return;
+        }
+        const res = await target.endpoint.sendBridgeText(target.chat, formatted, kind);
+        if (res && res.status !== "sent" && turnSeq === seq) {
+          turnHeld = true;
+        }
       })
       .catch(() => {});
     inFlightAuxiliary = job;
   };
 
   const deliverer: WeChatStyleDeliverer = async ({ scopeKey, rawText, send }) => {
+    const seq = turnSeq;
     cancelPendingAck();
-    await inFlightAuxiliary.catch(() => {});
+    await awaitWithTimeout(inFlightAuxiliary, ackWaitCapMs, options?.sleepFn);
+    if (!unregisterDeliverer) {
+      return { handled: false };
+    }
 
     const scoped = scopeKey ? options?.resolveScopeFlags?.(scopeKey) : undefined;
     const effectiveActive = scoped ? scoped.enabled : styleActive;
@@ -270,16 +292,19 @@ export function createWeChatBubbleController(options?: {
       return { handled: true, sentCount: 0 };
     }
 
-    visibleSentInTurn = true;
+    if (turnSeq === seq) visibleSentInTurn = true;
     let sentCount = 0;
     let lastResult: WeChatBridgeSendResult | undefined;
 
     for (let i = 0; i < messages.length; i++) {
+      if (!unregisterDeliverer) break;
       if (i > 0 && bubblePauseMs > 0) {
         await sleepFn(bubblePauseMs);
+        if (!unregisterDeliverer) break;
       }
       lastResult = await send(messages[i]!);
       if (lastResult.status !== "sent") {
+        if (turnSeq === seq) turnHeld = true;
         break;
       }
       sentCount++;
@@ -319,16 +344,19 @@ export function createWeChatBubbleController(options?: {
       unregisterDeliverer?.();
       unregisterDeliverer = undefined;
       turnActive = false;
+      turnSeq++;
+      turnHeld = false;
       activeChatAlias = undefined;
       activeUserText = "";
       visibleSentInTurn = false;
       lastIntermediateNorm = "";
+      activeTools = 0;
       steeredAt.clear();
     },
 
     configure(next: Partial<PlatformFeatureConfig>) {
       features = { ...features, ...next };
-      if (!features.slowAck) {
+      if (!features.slowAck || features.progressBubbles) {
         cancelPendingAck();
       }
     },
@@ -345,28 +373,30 @@ export function createWeChatBubbleController(options?: {
     suppressIntermediate(_text: string) {},
 
     deliverIntermediateProgress(rawText: string) {
-      if (!turnActive || !styleActive || !features.progressBubbles) return;
+      if (!turnActive || !styleActive || !features.progressBubbles || turnHeld) return;
       const candidate = norm(rawText);
       if (!candidate || candidate === lastIntermediateNorm) return;
       lastIntermediateNorm = candidate;
-      const pieces = features.bubbles
-        ? toBubbles(rawText, { limit: WECHAT_BUBBLE_CHAR_LIMIT, splitSingleNewlines: false })
-        : [rawText];
-      for (const piece of pieces) {
-        enqueueAuxiliarySend(piece, "progress");
+      const pieces = formatFinalOutboundMessages(rawText, features);
+      for (let i = 0; i < pieces.length; i++) {
+        enqueueAuxiliarySend(pieces[i]!, "progress", i > 0);
       }
     },
 
     sendProgressBubble(text: string) {
-      if (!turnActive || !styleActive || !features.progressBubbles) return;
+      if (!turnActive || !styleActive || !features.progressBubbles || turnHeld) return;
       enqueueAuxiliarySend(text, "progress");
     },
 
     beginTurn(promptHint?: string) {
       cancelPendingAck();
       turnActive = true;
+      turnSeq++;
+      turnArrivedAt = nowFn();
+      turnHeld = false;
       visibleSentInTurn = false;
       lastIntermediateNorm = "";
+      activeTools = 0;
       const route = parseWeChatEnvelopeRoute(promptHint);
       activeChatAlias = route?.alias;
       activeUserText = stripChatEnvelope(promptHint);
@@ -375,20 +405,35 @@ export function createWeChatBubbleController(options?: {
     beginOtherTurn() {
       cancelPendingAck();
       turnActive = false;
+      turnSeq++;
+      turnHeld = false;
       activeChatAlias = undefined;
       activeUserText = "";
       visibleSentInTurn = false;
       lastIntermediateNorm = "";
+      activeTools = 0;
     },
 
     noteToolStart() {
-      if (!turnActive || !styleActive || !features.slowAck || features.progressBubbles) {
+      if (!turnActive || !styleActive || !features.slowAck || features.progressBubbles || turnHeld) {
         return;
       }
+      activeTools++;
       if (visibleSentInTurn || ackTimer) return;
+      const seq = turnSeq;
+      const wait = Math.max(0, turnArrivedAt + ackDelayMs - nowFn());
       ackTimer = setTimeout(() => {
         ackTimer = undefined;
-        if (!turnActive || !styleActive || !features.slowAck || visibleSentInTurn) {
+        if (
+          !turnActive ||
+          turnSeq !== seq ||
+          turnHeld ||
+          !styleActive ||
+          !features.slowAck ||
+          features.progressBubbles ||
+          visibleSentInTurn ||
+          activeTools <= 0
+        ) {
           return;
         }
         const phrase = pickAckPhrase(activeUserText, {
@@ -397,17 +442,27 @@ export function createWeChatBubbleController(options?: {
         });
         lastAckPhrase = phrase;
         enqueueAuxiliarySend(phrase, "ack");
-      }, ackDelayMs);
+      }, wait);
       ackTimer.unref?.();
+    },
+
+    noteToolEnd() {
+      activeTools = Math.max(0, activeTools - 1);
+      if (activeTools === 0) {
+        cancelPendingAck();
+      }
     },
 
     endTurn() {
       cancelPendingAck();
       turnActive = false;
+      turnSeq++;
+      turnHeld = false;
       activeChatAlias = undefined;
       activeUserText = "";
       visibleSentInTurn = false;
       lastIntermediateNorm = "";
+      activeTools = 0;
     },
 
     noteSteered(key: string) {

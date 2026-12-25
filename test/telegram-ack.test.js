@@ -427,6 +427,97 @@ describe("slow-turn acknowledgement through the extension hooks", () => {
 
     await emit("agent_end", { messages: [] });
     await emit("agent_settled", { aborted: false });
+
+    r.calls.length = 0;
+    await runPoke("progress ack");
+
+    r.queueUpdate(userUpdate("这个角色什么设定", 7, 3));
+    await tg("getUpdates", { offset: 3 });
+    await emit("before_agent_start", {
+      prompt: "[telegram] 这个角色什么设定",
+      systemPrompt: "x",
+      systemPromptOptions: { sections: {} },
+    });
+    await emit("agent_start");
+    await emit("tool_execution_start", {
+      toolName: "search_moegirl",
+      toolCallId: "tc-local-1",
+      args: { query: "示例" },
+    });
+    await emit("tool_execution_end", {
+      toolName: "search_moegirl",
+      toolCallId: "tc-local-1",
+    });
+    await emit("tool_execution_start", {
+      toolName: "search_meme_wiki",
+      toolCallId: "tc-local-2",
+      args: { query: "示例梗" },
+    });
+    await emit("tool_execution_end", {
+      toolName: "search_meme_wiki",
+      toolCallId: "tc-local-2",
+    });
+    await sleep(75);
+    assert.deepEqual(sent(r.calls), []);
+    await emit("agent_end", { messages: [] });
+    await emit("agent_settled", { aborted: false });
+
+    r.calls.length = 0;
+    r.queueUpdate(userUpdate("快速工具测试", 7, 4));
+    await tg("getUpdates", { offset: 4 });
+    await emit("before_agent_start", {
+      prompt: "[telegram] 快速工具测试",
+      systemPrompt: "x",
+      systemPromptOptions: { sections: {} },
+    });
+    await emit("agent_start");
+    await emit("tool_execution_start", {
+      toolName: "web_search",
+      toolCallId: "tc-fast",
+      args: { query: "fast" },
+    });
+    await sleep(10);
+    await emit("tool_execution_end", {
+      toolName: "web_search",
+      toolCallId: "tc-fast",
+    });
+    await sleep(75);
+    assert.deepEqual(acks(r.calls), []);
+    await emit("agent_end", { messages: [] });
+    await emit("agent_settled", { aborted: false });
+
+    r.calls.length = 0;
+    r.queueUpdate(userUpdate("并发慢工具与本地查词", 7, 5));
+    await tg("getUpdates", { offset: 5 });
+    await emit("before_agent_start", {
+      prompt: "[telegram] 并发慢工具与本地查词",
+      systemPrompt: "x",
+      systemPromptOptions: { sections: {} },
+    });
+    await emit("agent_start");
+    await emit("tool_execution_start", {
+      toolName: "web_search",
+      toolCallId: "tc-slow-web",
+      args: { query: "slow" },
+    });
+    await emit("tool_execution_start", {
+      toolName: "search_moegirl",
+      toolCallId: "tc-local-concurrent",
+      args: { query: "示例" },
+    });
+    await sleep(10);
+    await emit("tool_execution_end", {
+      toolCallId: "tc-local-concurrent",
+    });
+    await sleep(75);
+    assert.equal(acks(r.calls).length, 1);
+    await emit("tool_execution_end", {
+      toolName: "web_search",
+      toolCallId: "tc-slow-web",
+    });
+    await emit("agent_end", { messages: [] });
+    await emit("agent_settled", { aborted: false });
+
     await emit("session_shutdown");
     rmSync(agentDir, { recursive: true, force: true });
   });

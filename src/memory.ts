@@ -1,8 +1,17 @@
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-const TAG_SANITIZE_RE = /<\s*(\/?)\s*(poke_style|chat_memory|scoped_memory|persona|meme_wiki|moegirl_wiki)\b[^>]*>/gi;
+const TAG_SANITIZE_RE =
+  /<\s*(\/?)\s*(poke_style|chat_memory|scoped_memory|persona|meme_wiki|moegirl_wiki|think|thinking|historical_evidence|transcript_data)\b[^>]*>/gi;
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 
 const DEFAULT_MAX_USER_CHARS = 600;
@@ -13,6 +22,8 @@ const MAX_MEMORY_ITEMS = 35;
 export type MemoryTarget = "user" | "memory";
 
 interface CachedFile {
+  ino: number;
+  ctimeMs: number;
   mtimeMs: number;
   size: number;
   content: string;
@@ -21,7 +32,7 @@ interface CachedFile {
 const fileCache = new Map<string, CachedFile>();
 
 export function resolveMemoryDir(agentDir?: string): string {
-  return agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  return resolve(agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"));
 }
 
 export function memoryFilePath(target: MemoryTarget, agentDir?: string): string {
@@ -40,12 +51,25 @@ function readCachedText(filePath: string): string {
   }
   try {
     const st = statSync(filePath);
+    const ino = Number(st.ino);
     const hit = fileCache.get(filePath);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    if (
+      hit &&
+      hit.ino === ino &&
+      hit.ctimeMs === st.ctimeMs &&
+      hit.mtimeMs === st.mtimeMs &&
+      hit.size === st.size
+    ) {
       return hit.content;
     }
     const content = readFileSync(filePath, "utf8");
-    fileCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, content });
+    fileCache.set(filePath, {
+      ino,
+      ctimeMs: st.ctimeMs,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      content,
+    });
     return content;
   } catch {
     return "";
@@ -116,7 +140,7 @@ function parseBulletItems(raw: string): string[] {
   const out: string[] = [];
   for (const rawLine of raw.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
-    if (!trimmed || /^#\s+/.test(trimmed)) continue;
+    if (!trimmed || /^#{1,6}\s+/.test(trimmed)) continue;
     const body = trimmed.replace(/^[-*+]\s+/, "").trim();
     if (body) out.push(body);
   }
@@ -138,7 +162,16 @@ function writeBulletFile(target: MemoryTarget, items: string[], agentDir?: strin
     fileCache.delete(path);
     return;
   }
-  writeFileSync(path, body, "utf8");
+  const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    writeFileSync(tmpPath, body, "utf8");
+    renameSync(tmpPath, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
   fileCache.delete(path);
 }
 

@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+
 export interface ExternalMemoryInspectResult {
   dir: string;
   scopeKey?: string;
@@ -65,17 +67,25 @@ export function getStyleModuleRegistry(): Map<string, StyleRuntimeModule> {
   return g.__piStyleModules__;
 }
 
+function canonicalDir(agentDir?: string): string | undefined {
+  return agentDir ? resolve(agentDir) : undefined;
+}
+
 export function scopedRegistryKey(id: string, agentDir: string): string {
-  return `${id}@${agentDir}`;
+  return `${id}@${resolve(agentDir)}`;
 }
 
 export function getExternalMemoryProvider(agentDir?: string): ExternalMemoryProvider | undefined {
   const reg = getStyleModuleRegistry();
-  if (agentDir) {
-    const exact = reg.get(scopedRegistryKey("scoped-memory", agentDir));
+  const dir = canonicalDir(agentDir);
+  if (dir) {
+    const exact = reg.get(scopedRegistryKey("scoped-memory", dir));
     if (exact?.externalMemory) return exact.externalMemory;
     const unScoped = reg.get("scoped-memory");
-    if (unScoped?.externalMemory && (!unScoped.agentDir || unScoped.agentDir === agentDir)) {
+    if (
+      unScoped?.externalMemory &&
+      (!unScoped.agentDir || canonicalDir(unScoped.agentDir) === dir)
+    ) {
       return unScoped.externalMemory;
     }
     return undefined;
@@ -85,18 +95,25 @@ export function getExternalMemoryProvider(agentDir?: string): ExternalMemoryProv
 
 export function registerStyleModule(entry: StyleRuntimeModule): () => void {
   const reg = getStyleModuleRegistry();
-  const dir = entry.agentDir;
+  const dir = canonicalDir(entry.agentDir);
   const scopedKey = dir ? scopedRegistryKey(entry.id, dir) : undefined;
   reg.set(entry.id, entry);
   if (scopedKey) {
     reg.set(scopedKey, entry);
   }
   return () => {
-    if (reg.get(entry.id) === entry) {
-      reg.delete(entry.id);
-    }
     if (scopedKey && reg.get(scopedKey) === entry) {
       reg.delete(scopedKey);
+    }
+    if (reg.get(entry.id) === entry) {
+      reg.delete(entry.id);
+      const prefix = `${entry.id}@`;
+      for (const [k, mod] of reg.entries()) {
+        if (k.startsWith(prefix) && mod !== entry) {
+          reg.set(entry.id, mod);
+          break;
+        }
+      }
     }
   };
 }
@@ -106,6 +123,7 @@ export function resetStyleScopesAcrossModules(
   agentDir?: string,
 ): void {
   const reg = getStyleModuleRegistry();
+  const targetDir = canonicalDir(agentDir);
   const list =
     scopes === undefined
       ? ["*"]
@@ -115,7 +133,7 @@ export function resetStyleScopesAcrossModules(
   if (list.length === 0) return;
   const uniqueModules = new Set<StyleRuntimeModule>(reg.values());
   for (const mod of uniqueModules) {
-    if (agentDir && mod.agentDir && mod.agentDir !== agentDir) continue;
+    if (targetDir && mod.agentDir && canonicalDir(mod.agentDir) !== targetDir) continue;
     for (const sc of list) {
       try {
         mod.resetScope(sc);

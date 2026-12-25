@@ -1,4 +1,7 @@
-import { pickAckPhrase as pickAckPhraseCore } from "../delivery-core.ts";
+import {
+  awaitWithTimeout,
+  pickAckPhrase as pickAckPhraseCore,
+} from "../delivery-core.ts";
 import { stripTelegramEnvelope } from "../style.ts";
 import { telegramMessageHasMedia } from "../telegram-steer.ts";
 import { asChatId, norm } from "./chunks.ts";
@@ -23,6 +26,7 @@ interface AckTurn {
   arrivedAt: number;
   userText: string;
   toolStarted: boolean;
+  activeTools: number;
   visible: boolean;
   ackSent: boolean;
   ended: boolean;
@@ -35,7 +39,7 @@ interface AckTurn {
 
 export interface AckTrackerOptions {
   baseFetch: FetchFn;
-  sleepFn: (ms: number) => Promise<void>;
+  sleepFn?: (ms: number) => Promise<void>;
   ackDelayMs: number;
   ackFetchTimeoutMs: number;
   ackWaitCapMs: number;
@@ -134,7 +138,7 @@ export class AckTracker {
     this.pruneIncoming(now);
 
     let msg: IncomingMsg | undefined;
-    let matchedByHint = false;
+    let matchedExact = false;
 
     if (this.historyMerged) {
       msg = this.incoming.length > 0 ? this.incoming[this.incoming.length - 1] : undefined;
@@ -143,15 +147,29 @@ export class AckTracker {
     } else if (promptHint !== undefined) {
       const cleanedHint = norm(stripTelegramEnvelope(promptHint));
       if (cleanedHint) {
-        const idx = this.incoming.findIndex(
-          (item) =>
-            item.text &&
-            (norm(item.text) === cleanedHint || cleanedHint.includes(norm(item.text))),
+        const exactIdx = this.incoming.findIndex(
+          (item) => item.text && norm(item.text) === cleanedHint,
         );
-        if (idx >= 0) {
-          msg = this.incoming[idx];
-          this.incoming.splice(0, idx + 1);
-          matchedByHint = true;
+        if (exactIdx >= 0) {
+          msg = this.incoming[exactIdx];
+          this.incoming.splice(exactIdx, 1);
+          matchedExact = true;
+        } else {
+          // Fallback to longest non-trivial substring match, kept speculative so latchOutboundChat can correct.
+          let bestIdx = -1;
+          let bestLen = 0;
+          for (let i = 0; i < this.incoming.length; i++) {
+            const itemNorm = norm(this.incoming[i]!.text);
+            if (itemNorm.length < 4) continue;
+            if (cleanedHint.includes(itemNorm) && itemNorm.length > bestLen) {
+              bestLen = itemNorm.length;
+              bestIdx = i;
+            }
+          }
+          if (bestIdx >= 0) {
+            msg = this.incoming[bestIdx];
+            this.incoming.splice(bestIdx, 1);
+          }
         }
       }
       if (!msg) {
@@ -168,6 +186,7 @@ export class AckTracker {
         arrivedAt: now,
         userText: "",
         toolStarted: false,
+        activeTools: 0,
         visible: false,
         ackSent: false,
         ended: false,
@@ -184,10 +203,11 @@ export class AckTracker {
       arrivedAt: msg.at,
       userText: msg.text,
       toolStarted: false,
+      activeTools: 0,
       visible: false,
       ackSent: false,
       ended: false,
-      speculative: !matchedByHint,
+      speculative: !matchedExact,
       threadFields: msg.threadFields,
     };
   }
@@ -218,9 +238,19 @@ export class AckTracker {
 
   noteToolStart(): void {
     const t = this.ackTurn;
-    if (!t || t.toolStarted) return;
+    if (!t) return;
     t.toolStarted = true;
+    t.activeTools++;
     this.scheduleAck(t);
+  }
+
+  noteToolEnd(): void {
+    const t = this.ackTurn;
+    if (!t) return;
+    t.activeTools = Math.max(0, t.activeTools - 1);
+    if (t.activeTools === 0) {
+      this.clearTimer(t);
+    }
   }
 
   sendProgressBubble(rawText: string): void {
@@ -276,10 +306,7 @@ export class AckTracker {
 
   async awaitSettled(): Promise<void> {
     if (!this.ackSending) return;
-    await Promise.race([
-      this.ackSending.catch(() => {}),
-      this.opts.sleepFn(this.opts.ackWaitCapMs),
-    ]);
+    await awaitWithTimeout(this.ackSending, this.opts.ackWaitCapMs, this.opts.sleepFn);
   }
 
   endTurn(): void {
@@ -313,6 +340,7 @@ export class AckTracker {
       !t.ackSent &&
       !t.visible &&
       t.toolStarted &&
+      t.activeTools > 0 &&
       !t.awaitingChat &&
       !t.noInboundObserved &&
       !!t.token
@@ -323,7 +351,9 @@ export class AckTracker {
     if (t.timer || !this.ackStillWanted(t)) return;
     const wait = Math.max(0, t.arrivedAt + this.opts.ackDelayMs - this.opts.nowFn());
     t.timer = setTimeout(() => {
-      const p = this.sendAck(t);
+      t.timer = undefined;
+      const prev = this.ackSending ?? Promise.resolve();
+      const p = prev.catch(() => {}).then(() => this.sendAck(t));
       this.ackSending = p;
       void p.finally(() => {
         if (this.ackSending === p) this.ackSending = undefined;
@@ -333,7 +363,6 @@ export class AckTracker {
   }
 
   private async sendAck(t: AckTurn): Promise<void> {
-    t.timer = undefined;
     if (!this.ackStillWanted(t)) return;
     if (this.opts.nowFn() - t.arrivedAt < this.opts.ackDelayMs) {
       this.scheduleAck(t);

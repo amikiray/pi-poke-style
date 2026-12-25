@@ -1,8 +1,8 @@
 import {
   extractEmojis,
   normalizeEmoji,
+  scanCodeSpans,
   stripAllCodeAndUrls,
-  stripFencedCode,
 } from "./markdown-spans.ts";
 
 export interface LintIssue {
@@ -18,6 +18,7 @@ export interface LintOptions {
   userText?: string;
   recentUserTexts?: string[];
   recentReplies?: string[];
+  singleBubbleSuggest?: boolean;
 }
 
 const HAN_RE = /\p{Script=Han}/u;
@@ -43,11 +44,21 @@ const FORCED_BUYAO_PUN_RE =
   /补药[^\n]{0,8}(?:吃|喝|苦|方|汤|补身体)|(?:喝|吃|熬|开)[^\n]{0,6}补药/u;
 const STALE_RENYIXIA_RE = /你忍一下/u;
 const STALE_ROLEPLAY_NAWOZOU_RE =
-  /(?:^|[，,。！？!?\n\s])[\u4e00-\u9fffA-Za-z0-9]{1,10}[:：]\s*那我走[?？~～。.]*$/u;
+  /(?:^|[，,。！？!?\n\s])[\u4e00-\u9fffA-Za-z0-9]{1,10}[:：]\s*那我走[?？~～。.]*[ \t]*(?:$|\r?\n)/u;
 const STALE_PRICE_MY_FAULT_RE =
   /不是(?:它|这.{0,4}|东西|价格)的缺点[，,\s]*是我的缺点/u;
 const FORCED_SCENERY_PERSONIFICATION_RE =
   /(?:雪|雨|太阳|冷空气)(?:估计|大概|可能|八成|看来)?(?:堵在路上|跟.{1,8}比较熟|先把.{1,6}位置.{0,4}占了|路过.{1,8}(?:直接)?绕道|自己(?:在)?忙)|朋友圈的雪[^\n。！？!?]{0,6}敬业|树(?:是)?一点(?:也|都)?没打算配合/u;
+export const USER_EXPLICIT_LIST_INTENT_RE =
+  /有哪些|哪几[个种家类款条项]|列一下|列举|清单|列表|推荐几[个家款种部首本条]|盘点/u;
+const USER_WORK_OR_TECH_TASK_RE =
+  /\b(?:review|bug|pr|ci)\b|报错|日志|代码|修复|排查|定位|区别|对比|步骤|教程|怎么(?:配|写|修|改|搭|用)/iu;
+const BALANCED_HEDGE_LECTURE_RE =
+  /(?:^|[，,。！？!?\n\s])(?:大方向(?:上)?(?:是|看)|总体(?:来看|来说|而言)|整体(?:来看|来说|而言)|客观(?:来看|来说|而言)|一分为二(?:地)?看)/u;
+const CONSULTANT_ENUMERATION_RE =
+  /[\u4e00-\u9fffA-Za-z0-9]{2,14}、[\u4e00-\u9fffA-Za-z0-9]{2,14}(?:、|(?:和|与|及|以及|或者|或)[\u4e00-\u9fffA-Za-z0-9]{2,14})/u;
+const CONSULTANT_INTAKE_QUESTION_RE =
+  /(?:^|[。！？!?\n])\s*你(?:现在|目前|这边|最近)?(?:是(?:在|想|准备|打算)|更(?:看重|倾向|关心))[^。！？!?\n]{1,22}[，,\s]*还是[^。！？!?\n]{1,24}[?？~～\s]*$/u;
 
 const COMMON_3CHAR_GLUE = new Set([
   "是不是",
@@ -81,8 +92,8 @@ const BANNED: Array<{ code: string; re: RegExp; message: string }> = [
   },
 ];
 
-function extractNormalizedCjkClauses(rawText: string): string[] {
-  const prose = stripAllCodeAndUrls(rawText ?? "");
+function extractNormalizedCjkClauses(rawText: string, alreadyStripped = false): string[] {
+  const prose = alreadyStripped ? rawText ?? "" : stripAllCodeAndUrls(rawText ?? "");
   const rawClauses = prose
     .split(/[，,。！？!?\n；;：:~～、()（）“”"'‘’《》〈〉【】\[\]A-Za-z0-9]+/)
     .map((s) => s.trim());
@@ -97,18 +108,24 @@ function extractNormalizedCjkClauses(rawText: string): string[] {
   return out;
 }
 
+function extractDelimitedCjk(rawText: string): string {
+  const runs = rawText.match(/[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+/g);
+  return runs ? runs.join("|") : "";
+}
+
 export function findRepeatedPhrases(
   currentText: string,
   recentReplies: string[],
   userText = "",
   recentUserTexts?: string[],
+  alreadyStripped = false,
 ): string[] {
   if (!currentText || !recentReplies || recentReplies.length === 0) return [];
-  const currentClauses = extractNormalizedCjkClauses(currentText);
+  const currentClauses = extractNormalizedCjkClauses(currentText, alreadyStripped);
   if (currentClauses.length === 0) return [];
 
   const userContextRaw = [userText, ...(recentUserTexts ?? [])].filter(Boolean).join("\n");
-  const userCjk = (userContextRaw.match(CJK_CHAR_RE) ?? []).join("");
+  const userCjk = extractDelimitedCjk(userContextRaw);
   const historyFourGrams = new Set<string>();
   const historyThreeStems = new Set<string>();
 
@@ -191,7 +208,7 @@ export function extractRecentAssistantHooks(
   recentUserTexts?: string[],
 ): string[] {
   if (!recentReplies || recentReplies.length === 0) return [];
-  const userCjk = ((recentUserTexts ?? []).join("\n").match(CJK_CHAR_RE) ?? []).join("");
+  const userCjk = extractDelimitedCjk((recentUserTexts ?? []).join("\n"));
   const seen = new Set<string>();
   const hooks: string[] = [];
   const recent = recentReplies.slice(-3).reverse();
@@ -211,9 +228,10 @@ export function extractRecentAssistantHooks(
 
 export function lintReply(text: string, options: LintOptions = {}): LintIssue[] {
   const issues: LintIssue[] = [];
-  const withoutFences = stripFencedCode(text ?? "");
-  const hasCodeBlock = withoutFences !== (text ?? "");
-  const conversationalProse = stripAllCodeAndUrls(text ?? "");
+  const raw = text ?? "";
+  const codeSpans = scanCodeSpans(raw);
+  const hasCodeBlock = codeSpans.some((s) => s.kind === "fence");
+  const conversationalProse = stripAllCodeAndUrls(raw, codeSpans);
 
   for (const rule of BANNED) {
     if (rule.re.test(conversationalProse)) {
@@ -295,6 +313,40 @@ export function lintReply(text: string, options: LintOptions = {}): LintIssue[] 
       });
     }
 
+    if (
+      !hasCodeBlock &&
+      !BALANCED_HEDGE_LECTURE_RE.test(userRaw) &&
+      BALANCED_HEDGE_LECTURE_RE.test(conversationalProse)
+    ) {
+      issues.push({
+        code: "balanced_hedge_lecture",
+        message: "用了“大方向是/总体来说”端水综述腔，删掉正反两头平衡分析，只留一句第一直觉判断",
+      });
+    }
+    const allowEnumeration =
+      USER_EXPLICIT_LIST_INTENT_RE.test(userRaw) ||
+      (!options.singleBubbleSuggest && USER_WORK_OR_TECH_TASK_RE.test(userRaw));
+    if (
+      !hasCodeBlock &&
+      !allowEnumeration &&
+      CONSULTANT_ENUMERATION_RE.test(conversationalProse)
+    ) {
+      issues.push({
+        code: "consultant_enumeration",
+        message: "闲聊里用顿号排比罗列了三项及以上岗位或术语清单，删掉枚举，只抓一个最核心的点直说",
+      });
+    }
+    if (
+      !hasCodeBlock &&
+      !userRaw.includes("还是") &&
+      CONSULTANT_INTAKE_QUESTION_RE.test(conversationalProse)
+    ) {
+      issues.push({
+        code: "consultant_intake_question",
+        message: "结尾像顾问或猎头一样二选一盘问对方处境（“你是在…还是…？”），直接删掉结尾追问",
+      });
+    }
+
     if (userRaw.trim()) {
       if (!USER_FOOD_TOPIC_RE.test(userRaw) && UNSOLICITED_MEAL_NAGGING_RE.test(conversationalProse)) {
         issues.push({
@@ -333,6 +385,7 @@ export function lintReply(text: string, options: LintOptions = {}): LintIssue[] 
         options.recentReplies,
         userRaw,
         options.recentUserTexts,
+        true,
       );
       if (repeated.length > 0) {
         issues.push({
@@ -367,7 +420,11 @@ export function lintReply(text: string, options: LintOptions = {}): LintIssue[] 
       });
     }
     if (isCjkReply) {
-      if (!userRaw.includes("；") && !userRaw.includes(";") && conversationalProse.includes("；")) {
+      if (
+        !userRaw.includes("；") &&
+        !userRaw.includes(";") &&
+        (conversationalProse.includes("；") || conversationalProse.includes(";"))
+      ) {
         issues.push({
           code: "casual_semicolon",
           message: "短句闲聊用了分号“；”排比长句，改成简短大白话",

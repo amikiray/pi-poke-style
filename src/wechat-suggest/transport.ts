@@ -118,7 +118,7 @@ export interface WeChatAgentClientOptions {
   sleepFn?: (ms: number) => Promise<void>;
   keepAlive?: boolean;
   maxSockets?: number;
-  createConnection?: http.AgentOptions["createConnection"];
+  createConnection?: http.Agent["createConnection"];
 }
 
 const PRE_CONNECT_ERR_CODES = new Set([
@@ -185,7 +185,7 @@ function createKeepAliveTransportPool(opts: {
   maxImageBytes: number;
   keepAlive: boolean;
   maxSockets: number;
-  createConnection?: http.AgentOptions["createConnection"];
+  createConnection?: http.Agent["createConnection"];
   getTransportErrorCtor: () => PiWeChatModules["client"]["WeChatTransportError"];
 }) {
   const httpAgent = opts.keepAlive
@@ -321,6 +321,17 @@ function createKeepAliveTransportPool(opts: {
               }),
             );
           });
+
+          res.on("close", () => {
+            if (!settled && !res.complete) {
+              finishReject(
+                new TransportErr("Response stream closed prematurely", {
+                  phase: "post_write",
+                  code: "ECONNRESET",
+                }),
+              );
+            }
+          });
         },
       );
 
@@ -399,7 +410,7 @@ export class WeChatAgentClient {
 
   private ensureInner() {
     if (!this.innerPromise) {
-      this.innerPromise = (async () => {
+      const pending = (async () => {
         const mods = await loadPiWeChatModules(this.opts.agentDir);
         let destroyPool = () => {};
         let transport: PiWeChatModules["client"]["HttpTransportFn"];
@@ -479,7 +490,13 @@ export class WeChatAgentClient {
         });
 
         return { mods, client, destroyPool };
-      })();
+      })().catch((err) => {
+        if (this.innerPromise === pending) {
+          this.innerPromise = null;
+        }
+        throw err;
+      });
+      this.innerPromise = pending;
     }
     return this.innerPromise;
   }
@@ -489,7 +506,7 @@ export class WeChatAgentClient {
     if (err instanceof mods.client.WeChatAgentError) {
       throw new WeChatAgentHttpError({
         statusCode: err.statusCode ?? 502,
-        code: err.errorCode,
+        code: err.errorCode ?? "agent_error",
         retryable: err.retryable,
         message: redactSecret(err.message, this.opts.wechat.token),
       });
@@ -591,11 +608,12 @@ export class WeChatAgentClient {
   }
 
   async close(): Promise<void> {
-    if (!this.innerPromise) return;
+    const pending = this.innerPromise;
+    if (!pending) return;
+    this.innerPromise = null;
     try {
-      const { destroyPool } = await this.innerPromise;
+      const { destroyPool } = await pending;
       destroyPool();
     } catch {}
-    this.innerPromise = null;
   }
 }

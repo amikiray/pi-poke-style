@@ -5,10 +5,78 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export type PiSdkModule = typeof import("@earendil-works/pi-coding-agent");
 
+export interface PiWeChatHttpTransportRequest {
+  url: URL;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: Buffer;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface PiWeChatHttpTransportResponse {
+  statusCode: number;
+  headers: Record<string, string | string[] | undefined>;
+  bodyBytes: Buffer;
+  readonly bodyText: string;
+}
+
+export type PiWeChatHttpTransportFn = (
+  req: PiWeChatHttpTransportRequest,
+) => Promise<PiWeChatHttpTransportResponse>;
+
+export interface PiWeChatCursorEntry {
+  afterSeq: number;
+  recentKeys: string[];
+}
+
 export interface PiWeChatModules {
-  client: typeof import("pi-wechat/client");
-  cursors: typeof import("pi-wechat/cursors");
-  poller: typeof import("pi-wechat/poller");
+  client: {
+    HttpTransportFn: PiWeChatHttpTransportFn;
+    WeChatAgentClient: new (opts: Record<string, unknown>) => {
+      health(): Promise<any>;
+      status(): Promise<any>;
+      readMessages(opts: Record<string, unknown>): Promise<any>;
+      readLatestMessages(opts: Record<string, unknown>): Promise<any>;
+      fetchMedia(opts: Record<string, unknown>): Promise<{
+        data: Buffer;
+        mime: string;
+        variant?: string;
+        sha256?: string;
+      }>;
+      sendText(opts: Record<string, unknown>): Promise<{
+        chat: string;
+        status: "sent" | "held" | "rejected" | "failed";
+        reason: string | null;
+        stage: string | null;
+        uncertainDelivery: boolean;
+        attempts: number;
+      }>;
+    };
+    WeChatAgentError: new (message: string, opts?: Record<string, unknown>) => Error & {
+      statusCode?: number;
+      errorCode?: string;
+      retryable?: boolean;
+      uncertainDelivery?: boolean;
+    };
+    WeChatTransportError: new (
+      message: string,
+      opts?: { phase?: "pre_connect" | "post_write"; timedOut?: boolean; code?: string },
+    ) => Error;
+  };
+  cursors: {
+    WeChatCursorStore: new (opts?: { agentDir?: string; filePath?: string }) => {
+      reload(): void;
+      get(target: string): PiWeChatCursorEntry | undefined;
+      advance(
+        target: string,
+        afterSeq: number,
+        keys?: readonly string[],
+      ): Promise<PiWeChatCursorEntry>;
+      reset(target: string): Promise<void>;
+    };
+  };
+  poller: Record<string, unknown>;
 }
 
 const SELF_PATH = fileURLToPath(import.meta.url);
@@ -104,7 +172,10 @@ export function loadPiCodingAgentSdk(): Promise<PiSdkModule> {
         }
       }
       throw new Error("Unable to resolve @earendil-works/pi-coding-agent SDK runtime");
-    })();
+    })().catch((err) => {
+      cachedPiSdkPromise = null;
+      throw err;
+    });
   }
   return cachedPiSdkPromise;
 }
@@ -176,7 +247,10 @@ export function loadPiWeChatModules(agentDir?: string): Promise<PiWeChatModules>
     }
 
     throw new Error("Unable to resolve pi-wechat package modules (client/cursors/poller)");
-  })();
+  })().catch((err) => {
+    cachedPiWeChatByDir.delete(cacheKey);
+    throw err;
+  });
 
   cachedPiWeChatByDir.set(cacheKey, promise);
   return promise;

@@ -26,6 +26,15 @@ const SILENT_PROGRESS_TOOLS = new Set([
   "scoped_memory_clear",
 ]);
 
+const SILENT_LOCAL_QUERY_TOOLS = new Set([
+  "search_meme_wiki",
+  "search_moegirl",
+]);
+
+export function isSilentLocalQueryTool(toolName: string): boolean {
+  return SILENT_LOCAL_QUERY_TOOLS.has(toolName.trim().toLowerCase());
+}
+
 export interface ProgressBubbleOptions {
   lastPhrase?: string;
   lastAt?: number;
@@ -65,7 +74,11 @@ export function describeToolProgressBubble(
   options?: ProgressBubbleOptions,
 ): string | null {
   const normalizedTool = toolName.trim().toLowerCase();
-  if (!normalizedTool || SILENT_PROGRESS_TOOLS.has(normalizedTool)) {
+  if (
+    !normalizedTool ||
+    SILENT_PROGRESS_TOOLS.has(normalizedTool) ||
+    SILENT_LOCAL_QUERY_TOOLS.has(normalizedTool)
+  ) {
     return null;
   }
 
@@ -209,7 +222,8 @@ export interface OutgoingBubble {
  * Minimal sink every platform must implement. One call = one user-visible message.
  */
 export interface MessageSink {
-  sendMessage(text: string): Promise<void>;
+  /** Return `false` to halt remaining bubbles cleanly (circuit-breaker). */
+  sendMessage(text: string): Promise<boolean | void>;
 }
 
 /**
@@ -249,6 +263,89 @@ export function pickAckPhrase(
   return list[Math.min(list.length - 1, Math.floor(randomFn() * list.length))]!;
 }
 
+function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Await `promise` up to `timeoutMs`, cleaning up any native timer on settlement
+ * so idle timers never leak or keep the event loop alive.
+ */
+export async function awaitWithTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+  sleepFn?: (ms: number) => Promise<void>,
+): Promise<void> {
+  if (sleepFn) {
+    await Promise.race([promise.catch(() => {}), sleepFn(timeoutMs)]);
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export interface GlobalEventRegistry<TEvent> {
+  register(handler: (event: TEvent) => "pass" | "consume"): () => void;
+  dispatch(event: TEvent): "pass" | "consume";
+  count(): number;
+}
+
+export function createGlobalEventRegistry<TEvent>(
+  registryKey: string,
+): GlobalEventRegistry<TEvent> {
+  type Handler = (event: TEvent) => "pass" | "consume";
+  const getSet = (): Set<Handler> => {
+    const g = globalThis as Record<string, unknown>;
+    if (!(g[registryKey] instanceof Set)) {
+      g[registryKey] = new Set<Handler>();
+    }
+    return g[registryKey] as Set<Handler>;
+  };
+
+  return {
+    register(handler: Handler): () => void {
+      const set = getSet();
+      set.add(handler);
+      return () => {
+        set.delete(handler);
+      };
+    },
+    dispatch(event: TEvent): "pass" | "consume" {
+      for (const h of [...getSet()]) {
+        try {
+          if (h(event) === "consume") return "consume";
+        } catch {}
+      }
+      return "pass";
+    },
+    count(): number {
+      return getSet().size;
+    },
+  };
+}
+
 /**
  * Send bubbles one by one with the planned pause. Optional draft reveal runs
  * only when the sink exposes showDraft and capabilities.drafts is true.
@@ -260,6 +357,8 @@ export async function deliverBubbles(
   options?: {
     capabilities?: ChatCapabilities;
     pauseMs?: number;
+    pauseBeforeFirstMs?: number;
+    signal?: AbortSignal;
     sleepFn?: (ms: number) => Promise<void>;
     /** Growing prefixes for an optional draft reveal (Telegram). */
     revealPrefixes?: (bubble: string) => string[];
@@ -267,12 +366,22 @@ export async function deliverBubbles(
   },
 ): Promise<void> {
   const caps = options?.capabilities ?? PLAIN_PUSH_CAPABILITIES;
-  const sleepFn = options?.sleepFn ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
-  const planned = planBubbleDelivery(bubbles, options?.pauseMs ?? BUBBLE_PAUSE_MS);
+  const signal = options?.signal;
+  const sleep = options?.sleepFn
+    ? (ms: number) => (ms > 0 ? options.sleepFn!(ms) : Promise.resolve())
+    : (ms: number) => defaultAbortableSleep(ms, signal);
+  const pauseMs = options?.pauseMs ?? BUBBLE_PAUSE_MS;
+  const planned = planBubbleDelivery(bubbles, pauseMs);
   const reveal = caps.drafts ? options?.revealPrefixes : undefined;
   const stepMs = options?.revealStepMs ?? 110;
 
-  for (const item of planned) {
+  for (let i = 0; i < planned.length; i++) {
+    if (signal?.aborted) return;
+    const item = planned[i]!;
+    const delayMs =
+      i === 0 && options?.pauseBeforeFirstMs !== undefined
+        ? options.pauseBeforeFirstMs
+        : item.pauseBeforeMs;
     if (caps.typingIndicator && sink.showTyping) {
       try {
         await sink.showTyping();
@@ -280,16 +389,26 @@ export async function deliverBubbles(
         /* optional */
       }
     }
-    await sleepFn(item.pauseBeforeMs);
+    if (signal?.aborted) return;
+    await sleep(delayMs);
+    if (signal?.aborted) return;
     if (reveal && sink.showDraft) {
       for (const prefix of reveal(item.text)) {
+        if (signal?.aborted) return;
         const trimmed = prefix.trim();
         if (!trimmed || trimmed === "..." || trimmed === "…") continue;
-        const ok = await sink.showDraft(prefix);
+        let ok = false;
+        try {
+          ok = await sink.showDraft(prefix);
+        } catch {
+          ok = false;
+        }
         if (!ok) break;
-        await sleepFn(stepMs);
+        await sleep(stepMs);
       }
     }
-    await sink.sendMessage(item.text);
+    if (signal?.aborted) return;
+    const keepGoing = await sink.sendMessage(item.text);
+    if (keepGoing === false) return;
   }
 }

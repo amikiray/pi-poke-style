@@ -12,8 +12,15 @@ export interface FenceInfo {
 }
 
 const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
+const HTML_CODE_STICKY_RE = /<(pre|code)(?=\s|>)(?:[^>/]|\/(?!>))*>[\s\S]*?<\/\1\s*>/iy;
+const HTML_TAG_RE = /<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^>\n\uE000\uE001]*)?\/?>/g;
+const URL_HTTP_RE =
+  /https?:\/\/[^\s\uE000\uE001)）\]】》〉，。！？；：“”‘’\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/gi;
+const URL_WWW_RE =
+  /\bwww\.[^\s\uE000\uE001)）\]】》〉，。！？；：“”‘’\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/gi;
+const URL_TRAILING_PUNCT_RE = /[.,!?;:'"]+$/;
 const EMOJI_SEQ_RE =
-  /\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F|\u200D\p{Extended_Pictographic})*/gu;
+  /\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F|\u200D\p{Extended_Pictographic})*/gu;
 const TEXT_SYMBOL_ALLOWLIST = new Set([
   "\u2713",
   "\u2714",
@@ -132,8 +139,8 @@ export function scanCodeSpans(text: string): TextSpan[] {
     lineStart = false;
 
     if (ch === "<") {
-      const rest = text.slice(i);
-      const htmlCode = /^<(pre|code)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/i.exec(rest);
+      HTML_CODE_STICKY_RE.lastIndex = i;
+      const htmlCode = HTML_CODE_STICKY_RE.exec(text);
       if (htmlCode) {
         spans.push({ start: i, end: i + htmlCode[0].length, kind: "html_code" });
         i += htmlCode[0].length;
@@ -203,17 +210,24 @@ export interface ProtectedText {
 
 function chooseSentinel(text: string): { prefix: string; suffix: string } {
   let n = 0;
-  while (text.includes(`\uE000${n}:`) || text.includes(`:${n}\uE001`)) {
+  while (text.includes(`\uE000${n}_`) || text.includes(`_${n}\uE001`)) {
     n++;
   }
-  return { prefix: `\uE000${n}:`, suffix: `:${n}\uE001` };
+  return { prefix: `\uE000${n}_`, suffix: `_${n}\uE001` };
 }
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function protectCodeAndUrls(text: string): ProtectedText {
+function protectUrlMatch(raw: string, hold: (v: string) => string): string {
+  const trimmed = raw.replace(URL_TRAILING_PUNCT_RE, "");
+  if (!trimmed) return raw;
+  const tail = raw.slice(trimmed.length);
+  return hold(trimmed) + tail;
+}
+
+export function protectCodeAndUrls(text: string, precomputedCodeSpans?: TextSpan[]): ProtectedText {
   const { prefix, suffix } = chooseSentinel(text);
   const held: string[] = [];
   const hold = (value: string): string => {
@@ -221,7 +235,7 @@ export function protectCodeAndUrls(text: string): ProtectedText {
     return `${prefix}${held.length - 1}${suffix}`;
   };
 
-  const codeSpans = scanCodeSpans(text);
+  const codeSpans = precomputedCodeSpans ?? scanCodeSpans(text);
   let t = "";
   let pos = 0;
   for (const s of codeSpans) {
@@ -230,10 +244,10 @@ export function protectCodeAndUrls(text: string): ProtectedText {
   }
   t += text.slice(pos);
 
-  t = t.replace(/<\/?[a-zA-Z][^>\uE000\uE001]*>/g, (m) => hold(m));
+  t = t.replace(HTML_TAG_RE, (m) => hold(m));
   t = t.replace(/&(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);/g, (m) => hold(m));
-  t = t.replace(/https?:\/\/[^\s\uE000\uE001)）]+/gi, (m) => hold(m));
-  t = t.replace(/\bwww\.[^\s\uE000\uE001)）]+/gi, (m) => hold(m));
+  t = t.replace(URL_HTTP_RE, (m) => protectUrlMatch(m, hold));
+  t = t.replace(URL_WWW_RE, (m) => protectUrlMatch(m, hold));
 
   return { text: t, spans: held, tokenPrefix: prefix, tokenSuffix: suffix };
 }
@@ -251,8 +265,8 @@ export function restoreProtectedSpans(protectedText: ProtectedText): string {
   return out;
 }
 
-export function stripAllCodeAndUrls(text: string): string {
-  const p = protectCodeAndUrls(text);
+export function stripAllCodeAndUrls(text: string, precomputedCodeSpans?: TextSpan[]): string {
+  const p = protectCodeAndUrls(text, precomputedCodeSpans);
   const re = new RegExp(
     `${escapeRegExp(p.tokenPrefix)}\\d+${escapeRegExp(p.tokenSuffix)}`,
     "g",

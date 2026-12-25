@@ -1,3 +1,5 @@
+import { asChatId } from "./telegram/chunks.ts";
+
 export type TelegramUpdateVerdict = "consume" | "pass";
 
 export type TelegramUpdateHandler = (
@@ -69,8 +71,8 @@ export function extractPrivateUserText(
   const u = update as Record<string, any>;
   const m = u.message as Record<string, any> | undefined;
   if (!m || !m.chat || m.chat.type !== "private" || m.from?.is_bot) return undefined;
-  const chatId = typeof m.chat.id === "number" ? m.chat.id : Number(m.chat.id);
-  if (!Number.isFinite(chatId)) return undefined;
+  const chatId = asChatId(m.chat.id);
+  if (chatId === undefined) return undefined;
   const text = String(m.text ?? m.caption ?? "").trim();
   if (!text) return undefined;
   const updateId = typeof u.update_id === "number" ? u.update_id : undefined;
