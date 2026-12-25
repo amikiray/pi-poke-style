@@ -92,6 +92,7 @@ export interface WeChatSuggestDeliveryConfig {
   busyRetryDelayMs: number;
   summaryMaxChars: number;
   includeAngleHintInSummary: boolean;
+  streamCandidates: boolean;
 }
 
 export interface WeChatSuggestConfig {
@@ -204,6 +205,7 @@ const DELIVERY_KEYS = new Set([
   "busyRetryDelayMs",
   "summaryMaxChars",
   "includeAngleHintInSummary",
+  "streamCandidates",
 ]);
 
 function assertClosedKeys(
@@ -749,6 +751,7 @@ export function parseWeChatSuggestConfig(
       busyRetryDelayMs: clampInt(rawDelivery.busyRetryDelayMs, 2000, 100, 30_000),
       summaryMaxChars: clampInt(rawDelivery.summaryMaxChars, 220, 40, 1000),
       includeAngleHintInSummary: optBool(rawDelivery.includeAngleHintInSummary, false),
+      streamCandidates: optBool(rawDelivery.streamCandidates, false),
     },
   };
 }

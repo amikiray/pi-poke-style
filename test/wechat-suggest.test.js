@@ -736,10 +736,20 @@ describe("Embedded Pi SDK Shadow AgentSession, DAG Trunk/Branch & Privacy Sandbo
             assert.doesNotMatch(sysText, /TOP_SECRET_BANK_BALANCE_987654321/);
             assert.equal(existsSync(join(dir, "state", "scoped-memory")), false);
 
+            // Verify full KV cache prefix stability: system prompt & prior history messages stay
+            // byte-for-byte identical across Slot 1 and Slot 3, with zero leaked repair/draft turns.
+            const slot3SysText = recorded[3].body.messages
+              .filter((m) => m.role === "system" || m.role === "developer")
+              .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+              .join("\n");
+            assert.equal(slot3SysText, sysText);
+
             const slot3NonSys = recorded[3].body.messages.filter(
               (m) => m.role !== "system" && m.role !== "developer",
             );
-            assert.doesNotMatch(JSON.stringify(slot3NonSys), /多半就是运营商自己干的|刚才这句草稿/);
+            assert.doesNotMatch(JSON.stringify(slot3NonSys.slice(0, -1)), /多半就是运营商自己干的|刚才这句草稿|完全没问题/);
+            assert.doesNotMatch(JSON.stringify(slot3NonSys), /刚才这句草稿|完全没问题/);
+            assert.match(JSON.stringify(slot3NonSys[slot3NonSys.length - 1]), /\[Alternative angle\].*多半就是运营商自己干的/);
 
             leaf = await pool.commitSelfMessageToTrunk({
               sourceTarget: "alice",
@@ -3186,6 +3196,480 @@ describe("v2 audit regressions (P1-P3)", () => {
                 assert.match(sys, /visual\/text anchor: 终端报错截图显示 ECONNREFUSED/);
               }
             }
+          } finally {
+            await runner.stop();
+          }
+        },
+      );
+    });
+  });
+
+  it("streams each candidate immediately as soon as ready while preserving KV cache prefix, halting on preemption/held, and coalescing before first send", async () => {
+    await withTempDir(async (dir) => {
+      const timeline = [];
+      let llmCalls = 0;
+
+      await withMockOpenAiServer(
+        async (body) => {
+          llmCalls++;
+          timeline.push(`llm_start_${llmCalls}`);
+          const sys = body.messages
+            .filter((m) => m.role === "system" || m.role === "developer")
+            .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+            .join("\n");
+          const nonSys = body.messages.filter(
+            (m) => m.role !== "system" && m.role !== "developer",
+          );
+          if (llmCalls === 1) return "这顿小火锅不亏";
+          if (llmCalls === 2) return "你那是想念小火锅了吧";
+          if (llmCalls === 3) return "开会就图这口蹭饭";
+          if (llmCalls === 4) return "第一条候选先发";
+          if (llmCalls === 5) return "第二条应该被抢占拦住";
+          if (llmCalls === 6) return "被held拦住的第一条";
+          if (llmCalls === 7) return "绝不该生成的第二条";
+          return `备用_${sys.length}_${nonSys.length}`;
+        },
+        async ({ baseUrl, recorded }) => {
+          const cfg = parseWeChatSuggestConfig(
+            {
+              agentDir: dir,
+              stateFile: join(dir, "state", "state.json"),
+              cursorFile: join(dir, "state", "cursors.json"),
+              sessionDir: join(dir, "sessions"),
+              wechat: {
+                agentUrl: "127.0.0.1:8765",
+                token: "tok_stream_test_1234",
+                sourceTarget: "alice",
+                sourceDisplayName: "Alice",
+                sinkTarget: "suggest_sink",
+                fetchImages: false,
+              },
+              llm: {
+                provider: "gateway",
+                baseUrl,
+                apiKey: "k_local",
+                model: "auto/deepseek-v4.1-flash",
+                reasoningEffort: "max",
+              },
+              style: {
+                persona: "none",
+                candidateCount: 3,
+                maxRepairAttempts: 0,
+                timeZone: "Asia/Shanghai",
+              },
+              polling: {
+                bootstrap: "from_zero",
+                debounceMs: 8000,
+                maxDebounceMs: 24_000,
+              },
+              delivery: {
+                sendGapMs: 0,
+                streamCandidates: true,
+                includeAngleHintInSummary: false,
+              },
+            },
+            { baseDir: dir },
+          );
+          assert.equal(cfg.polling.debounceMs, 8000);
+          assert.equal(cfg.delivery.streamCandidates, true);
+
+          const messages = [
+            {
+              key: "svr:s0",
+              sort_seq: 1,
+              ts: 1_766_400_000,
+              kind: "text",
+              sender_role: "self",
+              sender_name: "me",
+              text: "开会累不累",
+              redacted: false,
+            },
+          ];
+          const sentTexts = [];
+          let holdNextCandidate = false;
+          let injectSelfAfterSendCount = -1;
+
+          const client = new WeChatAgentClient({
+            wechat: cfg.wechat,
+            delivery: cfg.delivery,
+            sleepFn: instantSleep,
+            requestFn: async (req) => {
+              const path = new URL(req.url).pathname;
+              const body = req.body ? JSON.parse(req.body.toString("utf8")) : {};
+              if (path === "/v1/messages/read") {
+                const filtered = messages.filter((m) => m.sort_seq > body.after_seq);
+                const nextSeq =
+                  filtered.length > 0 ? filtered[filtered.length - 1].sort_seq : body.after_seq;
+                return jsonResp(200, {
+                  schema: 2,
+                  items: filtered,
+                  next_seq: nextSeq,
+                  has_more: false,
+                  sync_ts: 1_766_400_000,
+                  db_mtime: 1_766_400_000,
+                  wal_applied: true,
+                });
+              }
+              if (path === "/v1/messages/send") {
+                sentTexts.push(body.text);
+                timeline.push(`send_${sentTexts.length}:${body.text}`);
+                if (
+                  injectSelfAfterSendCount > 0 &&
+                  sentTexts.length === injectSelfAfterSendCount
+                ) {
+                  messages.push({
+                    key: "svr:self_preempt",
+                    sort_seq: 25,
+                    ts: 1_766_400_120,
+                    kind: "text",
+                    sender_role: "self",
+                    sender_name: "me",
+                    text: "我自己在手机上回了",
+                    redacted: false,
+                  });
+                }
+                if (holdNextCandidate && body.text === "被held拦住的第一条") {
+                  return jsonResp(200, {
+                    status: "held",
+                    results: [
+                      {
+                        chat: body.chat,
+                        status: "held",
+                        reason: "user_active",
+                        stage: "post_click",
+                      },
+                    ],
+                  });
+                }
+                return jsonResp(200, {
+                  status: "sent",
+                  results: [{ chat: body.chat, status: "sent", reason: null, stage: "verified" }],
+                });
+              }
+              return jsonResp(404, { error: { code: "not_found", retryable: false } });
+            },
+          });
+
+          let fakeNow = 1_766_400_010_000;
+          const runner = new WeChatSuggestRunner(cfg, {
+            client,
+            logger: silentLogger,
+            nowFn: () => fakeNow,
+            sleepFn: instantSleep,
+          });
+
+          try {
+            // 1) Normal streaming: 8s debounce + each candidate sent BEFORE next LLM slot starts
+            assert.equal(await runner.pollOnce(), null);
+            messages.push({
+              key: "svr:p1",
+              sort_seq: 10,
+              ts: Math.floor(fakeNow / 1000),
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "Alice",
+              text: "晚上继续在酒店蹭小火锅",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 7000;
+            assert.equal(await runner.pollOnce(), null); // Still < 8s debounce
+            fakeNow += 1500;
+            const rec1 = await runner.pollOnce();
+            assert.ok(rec1);
+            assert.equal(rec1.candidates.length, 3);
+            assert.equal(rec1.outcomes.length, 4);
+            assert.equal(sentTexts.length, 4);
+
+            // Prove chronological interleaving: summary + cand1 sent BEFORE llm_start_2;
+            // cand2 sent BEFORE llm_start_3!
+            const idxSend2 = timeline.findIndex((e) => e.startsWith("send_2:"));
+            const idxLlm2 = timeline.indexOf("llm_start_2");
+            const idxSend3 = timeline.findIndex((e) => e.startsWith("send_3:"));
+            const idxLlm3 = timeline.indexOf("llm_start_3");
+            const idxSend4 = timeline.findIndex((e) => e.startsWith("send_4:"));
+            assert.ok(idxSend2 > 0 && idxSend2 < idxLlm2, `Expected cand1 sent before slot 2: ${timeline.join(" -> ")}`);
+            assert.ok(idxSend3 > idxLlm2 && idxSend3 < idxLlm3, `Expected cand2 sent before slot 3: ${timeline.join(" -> ")}`);
+            assert.ok(idxSend4 > idxLlm3, `Expected cand3 sent after slot 3: ${timeline.join(" -> ")}`);
+
+            // Prove 100% KV cache prefix stability across all 3 serial slots
+            const sys0 = JSON.stringify(recorded[0].body.messages.filter((m) => m.role === "system"));
+            const sys1 = JSON.stringify(recorded[1].body.messages.filter((m) => m.role === "system"));
+            const sys2 = JSON.stringify(recorded[2].body.messages.filter((m) => m.role === "system"));
+            assert.equal(sys1, sys0);
+            assert.equal(sys2, sys0);
+            const hist0 = JSON.stringify(recorded[0].body.messages.filter((m) => m.role !== "system").slice(0, -1));
+            const hist1 = JSON.stringify(recorded[1].body.messages.filter((m) => m.role !== "system").slice(0, -1));
+            const hist2 = JSON.stringify(recorded[2].body.messages.filter((m) => m.role !== "system").slice(0, -1));
+            assert.equal(hist1, hist0);
+            assert.equal(hist2, hist0);
+
+            // 2) Mid-stream self preemption: owner replies after cand1 is sent -> cand2 not sent, slot 3 never called
+            injectSelfAfterSendCount = sentTexts.length + 2; // summary + cand1
+            messages.push({
+              key: "svr:p2",
+              sort_seq: 20,
+              ts: Math.floor(fakeNow / 1000) + 10,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "Alice",
+              text: "刚下楼风超大",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 9000;
+            const rec2 = await runner.pollOnce();
+            assert.ok(rec2);
+            assert.equal(llmCalls, 5); // slot 1 (call 4) + slot 2 (call 5) only; slot 3 never called!
+            assert.ok(sentTexts.includes("第一条候选先发"));
+            assert.ok(!sentTexts.includes("第二条应该被抢占拦住"));
+            assert.ok(runner.getState().recentMessages.some((m) => m.text === "我自己在手机上回了"));
+
+            // 3) Held circuit-breaker on candidate 1: halts immediately, never calls slot 2 or 3
+            injectSelfAfterSendCount = -1;
+            holdNextCandidate = true;
+            messages.push({
+              key: "svr:p3",
+              sort_seq: 30,
+              ts: Math.floor(fakeNow / 1000) + 20,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "Alice",
+              text: "明天去不去逛店",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 9000;
+            const rec3 = await runner.pollOnce();
+            assert.ok(rec3);
+            assert.equal(rec3.haltedByHeld, true);
+            assert.equal(llmCalls, 6); // ONLY slot 1 (call 6); slot 2 (call 7) never called!
+          } finally {
+            await runner.stop();
+          }
+        },
+      );
+    });
+  });
+
+  it("hardens streaming edge cases: paginated self preemption, literal [Alternative angle] peer text, delivery-lock wait preemption, and post-summary slot failure without re-send", async () => {
+    await withTempDir(async (dir) => {
+      let llmCalls = 0;
+      let checkedLiteralSuffix = false;
+      await withMockOpenAiServer(
+        async (body) => {
+          llmCalls++;
+          if (llmCalls === 1) return "先发第一条";
+          if (llmCalls === 2) return "第二条不该被发出去";
+          if (llmCalls === 3) return "字面量标签测试第一条";
+          if (llmCalls >= 4) {
+            const lastUser = [...body.messages].reverse().find((m) => m.role === "user");
+            const txt =
+              typeof lastUser?.content === "string"
+                ? lastUser.content
+                : JSON.stringify(lastUser?.content ?? "");
+            // Peer message itself contains literal "[Alternative angle]"; our suffix must STILL be appended!
+            assert.match(txt, /do not repeat or paraphrase earlier candidates: “字面量标签测试第一条”/);
+            checkedLiteralSuffix = true;
+            return { status: 400, error: "simulated_nonretryable_slot2_error" };
+          }
+          return "兜底";
+        },
+        async ({ baseUrl }) => {
+          const cfg = parseWeChatSuggestConfig(
+            {
+              agentDir: dir,
+              stateFile: join(dir, "state", "state.json"),
+              cursorFile: join(dir, "state", "cursors.json"),
+              sessionDir: join(dir, "sessions"),
+              wechat: {
+                agentUrl: "127.0.0.1:8765",
+                token: "tok_stream_edge_1234",
+                sourceTarget: "alice",
+                sourceDisplayName: "Alice",
+                sinkTarget: "suggest_sink",
+                fetchImages: false,
+              },
+              llm: {
+                provider: "gateway",
+                baseUrl,
+                apiKey: "k_local",
+                model: "auto/deepseek-v4.1-flash",
+                reasoningEffort: "max",
+              },
+              style: {
+                persona: "none",
+                candidateCount: 3,
+                maxRepairAttempts: 0,
+                timeZone: "Asia/Shanghai",
+              },
+              polling: {
+                bootstrap: "from_zero",
+                debounceMs: 8000,
+                maxDebounceMs: 24_000,
+                readLimit: 1,
+              },
+              delivery: {
+                sendGapMs: 0,
+                streamCandidates: true,
+                includeAngleHintInSummary: false,
+              },
+            },
+            { baseDir: dir },
+          );
+
+          const messages = [];
+          const sentTexts = [];
+          let fakeNow = 1_766_500_000_000;
+          let lockDelayMs = 0;
+
+          const client = new WeChatAgentClient({
+            wechat: cfg.wechat,
+            delivery: cfg.delivery,
+            sleepFn: instantSleep,
+            requestFn: async (req) => {
+              const path = new URL(req.url).pathname;
+              const body = req.body ? JSON.parse(req.body.toString("utf8")) : {};
+              if (path === "/v1/messages/read") {
+                const afterSeq = body.after_seq ?? 0;
+                const remaining = messages.filter((m) => m.sort_seq > afterSeq);
+                const limit = body.limit ?? 1;
+                const page = remaining.slice(0, limit);
+                const nextSeq = page.length > 0 ? page[page.length - 1].sort_seq : afterSeq;
+                return jsonResp(200, {
+                  schema: 2,
+                  items: page,
+                  next_seq: nextSeq,
+                  has_more: remaining.length > page.length,
+                  sync_ts: 1_766_500_000,
+                  db_mtime: 1_766_500_000,
+                  wal_applied: true,
+                });
+              }
+              if (path === "/v1/messages/send") {
+                sentTexts.push(body.text);
+                // After cand1 of burst 1 is sent, push a peer msg (page 1) + a self msg (page 2)
+                if (body.text === "先发第一条") {
+                  messages.push(
+                    {
+                      key: "svr:p_page1",
+                      sort_seq: 11,
+                      ts: 1_766_500_020,
+                      kind: "text",
+                      sender_role: "peer",
+                      sender_name: "Alice",
+                      text: "补充一句",
+                      redacted: false,
+                    },
+                    {
+                      key: "svr:s_page2",
+                      sort_seq: 12,
+                      ts: 1_766_500_021,
+                      kind: "text",
+                      sender_role: "self",
+                      sender_name: "me",
+                      text: "我已手动回复",
+                      redacted: false,
+                    },
+                  );
+                }
+                return jsonResp(200, {
+                  status: "sent",
+                  results: [{ chat: body.chat, status: "sent", reason: null, stage: "verified" }],
+                });
+              }
+              return jsonResp(404, { error: { code: "not_found", retryable: false } });
+            },
+          });
+
+          const runner = new WeChatSuggestRunner(cfg, {
+            client,
+            logger: silentLogger,
+            nowFn: () => fakeNow,
+            sleepFn: instantSleep,
+            withDeliveryLock: async (fn) => {
+              if (lockDelayMs > 0) {
+                fakeNow += lockDelayMs;
+              }
+              return fn();
+            },
+          });
+
+          try {
+            // 1) Paginated peekIncomingDuringStream detects page-2 self reply after cand1 and stops before cand2
+            assert.equal(await runner.pollOnce(), null);
+            messages.push({
+              key: "svr:p1",
+              sort_seq: 10,
+              ts: 1_766_500_010,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "Alice",
+              text: "晚上吃啥",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 9000;
+            const rec1 = await runner.pollOnce();
+            assert.ok(rec1);
+            assert.ok(sentTexts.includes("先发第一条"));
+            assert.ok(!sentTexts.includes("第二条不该被发出去"));
+            assert.equal(llmCalls, 2); // Slot 3 never called
+
+            // 2) Literal "[Alternative angle]" in peer text still gets antiRepeatHooks on slot 2,
+            //    and if slot 2 throws, burst commits cleanly with cand1 and is NOT re-sent on next poll!
+            messages.push({
+              key: "svr:p2",
+              sort_seq: 20,
+              ts: 1_766_500_100,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "Alice",
+              text: "我也在调 [Alternative angle] 提示词",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            fakeNow += 9000;
+            const rec2 = await runner.pollOnce();
+            assert.ok(rec2);
+            assert.equal(checkedLiteralSuffix, true);
+            assert.deepEqual(rec2.candidates.map((c) => c.text), ["字面量标签测试第一条"]);
+            assert.equal(sentTexts.filter((t) => t === "字面量标签测试第一条").length, 1);
+            // Next poll must NOT re-send burst 2
+            fakeNow += 15_000;
+            assert.equal(await runner.pollOnce(), null);
+            assert.equal(sentTexts.filter((t) => t === "字面量标签测试第一条").length, 1);
+
+            // 3) Waiting >= 500ms on withDeliveryLock catches self preemption BEFORE calling LLM
+            const llmBeforeLockWait = llmCalls;
+            messages.push({
+              key: "svr:p3",
+              sort_seq: 30,
+              ts: 1_766_500_200,
+              kind: "text",
+              sender_role: "peer",
+              sender_name: "Alice",
+              text: "周末逛街吗",
+              redacted: false,
+            });
+            assert.equal(await runner.pollOnce(), null);
+            // Owner replies while we are about to wait on delivery lock
+            messages.push({
+              key: "svr:s3",
+              sort_seq: 31,
+              ts: 1_766_500_205,
+              kind: "text",
+              sender_role: "self",
+              sender_name: "me",
+              text: "走啊",
+              redacted: false,
+            });
+            lockDelayMs = 1500;
+            fakeNow += 9000;
+            // Flush directly (simulating waiting behind another source's delivery lock)
+            const rec3 = await runner.flushPendingBurst();
+            assert.equal(rec3, null);
+            assert.equal(llmCalls, llmBeforeLockWait); // ZERO wasted LLM calls!
           } finally {
             await runner.stop();
           }

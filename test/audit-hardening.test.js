@@ -1210,9 +1210,11 @@ describe("Diff review regressions across all modules", () => {
   it("preserves <poke_style> on forceSystemPrompt, avoids corner brackets in antiRepeatHooks, and honors explicit persona:null in generatePokeSuggestions", async () => {
     const dir = mkdtempSync(join(tmpdir(), "poke-suggest-reg2-"));
     try {
-      // 1) createSuggestDrafterExtension must keep prior <poke_style> from event.systemPrompt on forceSystemPrompt
-      // and must not inject forbidden corner brackets 「」 in antiRepeatHooks
+      // 1) createSuggestDrafterExtension must keep prior <poke_style> from event.systemPrompt on forceSystemPrompt,
+      // keep systemPrompt immutable (no antiRepeatHooks in system for KV cache prefix reuse),
+      // and inject antiRepeatHooks at the active user message tail without forbidden corner brackets 「」
       let beforeStartHandler;
+      let contextHandler;
       createSuggestDrafterExtension({
         agentDir: dir,
         sourceTarget: "alice",
@@ -1228,26 +1230,39 @@ describe("Diff review regressions across all modules", () => {
       })({
         on(ev, h) {
           if (ev === "before_agent_start") beforeStartHandler = h;
+          if (ev === "context") contextHandler = h;
         },
       });
       assert.ok(beforeStartHandler);
+      assert.ok(contextHandler);
       const res = await beforeStartHandler({
         prompt: "[wechat|chat=alice|type=private|owner=0] 晚上吃啥",
         systemPrompt: "BASE\n\n<poke_style>\nPOKE_RULES\n</poke_style>",
         systemPromptOptions: { forceSystemPrompt: "BASE" },
       });
       assert.ok(res?.systemPrompt?.includes("<poke_style>"));
-      assert.ok(res?.systemPrompt?.includes("“第一条候选”"));
-      assert.ok(!res?.systemPrompt?.includes("「第一条候选」"));
+      assert.ok(!res?.systemPrompt?.includes("第一条候选"));
+
+      const ctxRes = contextHandler({
+        messages: [
+          { role: "user", content: "[wechat|chat=alice|type=private|owner=0] 晚上吃啥" },
+        ],
+      });
+      const activeContent = String(ctxRes?.messages?.[0]?.content ?? "");
+      assert.ok(activeContent.includes("“第一条候选”"));
+      assert.ok(!activeContent.includes("「第一条候选」"));
 
       // 2) generatePokeSuggestions with explicit persona:null (without inheritDefaultPersona) must NOT inherit poke-style.json perlica
       writeFileSync(join(dir, "poke-style.json"), JSON.stringify({ enabled: true, persona: "perlica" }));
       const origFetch = globalThis.fetch;
       const seenSystemPrompts = [];
+      const seenUserPrompts = [];
       globalThis.fetch = async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? "{}"));
         const sys = body.messages?.find((m) => m.role === "system")?.content ?? "";
+        const lastUser = [...(body.messages ?? [])].reverse().find((m) => m.role === "user")?.content ?? "";
         seenSystemPrompts.push(sys);
+        seenUserPrompts.push(typeof lastUser === "string" ? lastUser : JSON.stringify(lastUser));
         const reply = ["去吃面", "随便整点", "楼下吃"][seenSystemPrompts.length - 1] ?? "行";
         const sse = `data: ${JSON.stringify({
           id: "x",
@@ -1295,8 +1310,9 @@ describe("Diff review regressions across all modules", () => {
         });
         assert.equal(seenSystemPrompts.length, 2);
         assert.ok(seenSystemPrompts.every((s) => !/Perlica|佩丽卡/i.test(s)));
-        assert.ok(seenSystemPrompts[1].includes("“去吃面”"));
-        assert.ok(!seenSystemPrompts[1].includes("「去吃面」"));
+        assert.equal(seenSystemPrompts[1], seenSystemPrompts[0]);
+        assert.ok(seenUserPrompts[1].includes("“去吃面”"));
+        assert.ok(!seenUserPrompts[1].includes("「去吃面」"));
       } finally {
         globalThis.fetch = origFetch;
       }

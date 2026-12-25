@@ -1101,6 +1101,47 @@ export class WeChatSuggestRunner {
     }
   }
 
+  private async peekIncomingDuringStream(): Promise<{
+    preemptedBySelf: boolean;
+    newPeerArrived: boolean;
+  }> {
+    try {
+      let cursor = Math.max(this.state.afterSeq, this.pendingMaxSeq);
+      let pages = 0;
+      let hasMore = true;
+      let preemptedBySelf = false;
+      let newPeerArrived = false;
+
+      while (hasMore && pages < 20) {
+        const res = await this.withReadLock(() =>
+          this.client.readMessages({
+            chat: this.config.wechat.sourceTarget,
+            afterSeq: cursor,
+            limit: this.config.polling.readLimit,
+            fresh: pages === 0,
+          }),
+        );
+        pages++;
+        for (const item of res.items) {
+          if (item.sort_seq > cursor) cursor = item.sort_seq;
+          if (this.state.seenKeys.includes(item.key) || this.pendingKeys.has(item.key)) {
+            continue;
+          }
+          if (item.sender_role === "self") {
+            return { preemptedBySelf: true, newPeerArrived };
+          }
+          if (item.sender_role === "peer") {
+            newPeerArrived = true;
+          }
+        }
+        hasMore = Boolean(res.has_more) && res.items.length > 0;
+      }
+      return { preemptedBySelf, newPeerArrived };
+    } catch {
+      return { preemptedBySelf: false, newPeerArrived: false };
+    }
+  }
+
   async flushPendingBurst(
     opts: { dryRun?: boolean; flushImmediately?: boolean } = {},
   ): Promise<BurstDeliveryRecord | null> {
@@ -1116,6 +1157,19 @@ export class WeChatSuggestRunner {
     let fetchedImageKeys = new Set<string>();
     let genResult: DraftSuggestionsResult | null = null;
     let preDeliveryCheckedAt = 0;
+
+    let streamedDeliveryHandled = false;
+    let streamedSummaryText = "";
+    let streamedSummarySent = false;
+    let streamedPreemptedMidDelivery = false;
+    const streamedOutcomes: WeChatSendOutcome[] = [];
+    const streamedCandidates: ReplyCandidate[] = [];
+    let streamedImageSummary: string | null = null;
+    let streamedHaltedByHeld = false;
+    let streamedAbortedBeforeSend = false;
+    let streamedDesktopWait: string | null = null;
+    let streamedRetryableFailure: string | null = null;
+    let streamedTerminalError: string | null = null;
 
     const isPreempted = (batch: readonly WeChatMessageItem[]): boolean =>
       this.preemptionEpoch !== draftPreemptionEpoch ||
@@ -1296,31 +1350,305 @@ export class WeChatSuggestRunner {
         images.map((img) => img.key).filter((k): k is string => Boolean(k)),
       );
 
+      let streamCoalesceNeeded = false;
       if (reusableDraft) {
         genResult = reusableDraft.genResult;
       } else {
+        const useStreaming =
+          !dryRun &&
+          !this.hasCustomDraftFn &&
+          this.config.delivery.streamCandidates &&
+          !this.config.delivery.includeAngleHintInSummary;
+        let streamPreemptedBeforeSend = false;
+        let lastStreamSendAt = 0;
+        const canCoalesceDuringStream = () =>
+          coalescePass < MAX_IMMEDIATE_COALESCE_REDRAFTS ||
+          (!opts.flushImmediately &&
+            (this.burstFirstAt === 0 ||
+              this.nowFn() - this.burstFirstAt < this.config.polling.maxDebounceMs));
+
         try {
-          genResult = await this.draftFn({
-            sourceTarget: this.config.wechat.sourceTarget,
-            sourceDisplayName: this.config.wechat.sourceDisplayName,
-            burstMessages: burst,
-            recentCandidates: this.state.recentCandidates,
-            recentCandidateEntries: this.state.recentCandidateEntries,
-            images,
-            trunkLeafId: baseTrunkLeafId,
-            // Keep drafting strictly ephemeral on DAG; commit peer burst once at actual commit point.
-            ephemeralOnly: dryRun || !this.hasCustomDraftFn,
-            shouldAbort: () => this.stopRequested && !dryRun,
-            now: new Date(this.nowFn()),
-          });
-          if (!dryRun) {
-            this.cachedBurstDraft = {
-              signature: burstSignature,
-              genResult,
+          if (useStreaming) {
+            const lockWaitStart = this.nowFn();
+            genResult = await this.withDeliveryLock(async () => {
+              if (this.stopRequested) {
+                streamedAbortedBeforeSend = true;
+                return null;
+              }
+              // If another source held the delivery lock while we waited, re-check for
+              // owner preemption or newly arrived peer messages before spending an LLM call.
+              if (this.nowFn() - lockWaitStart >= 500) {
+                const prePeek = await this.peekIncomingDuringStream();
+                if (prePeek.preemptedBySelf) {
+                  streamPreemptedBeforeSend = true;
+                  return null;
+                }
+                if (prePeek.newPeerArrived && canCoalesceDuringStream()) {
+                  streamCoalesceNeeded = true;
+                  return null;
+                }
+              }
+              return this.draftFn({
+                sourceTarget: this.config.wechat.sourceTarget,
+                sourceDisplayName: this.config.wechat.sourceDisplayName,
+                burstMessages: burst,
+                recentCandidates: this.state.recentCandidates,
+                recentCandidateEntries: this.state.recentCandidateEntries,
+                images,
+                trunkLeafId: baseTrunkLeafId,
+                ephemeralOnly: true,
+                shouldAbort: () => this.stopRequested,
+                now: new Date(this.nowFn()),
+                onCandidateReady: async (evt) => {
+                  if (this.stopRequested) {
+                    if (!streamedSummarySent) streamedAbortedBeforeSend = true;
+                    return false;
+                  }
+
+                  const peek = await this.peekIncomingDuringStream();
+                  if (peek.preemptedBySelf) {
+                    if (!streamedSummarySent) {
+                      streamPreemptedBeforeSend = true;
+                    } else {
+                      streamedPreemptedMidDelivery = true;
+                      this.logger.info("burst_stream_aborted_preempted", {
+                        sourceTarget: this.config.wechat.sourceTarget,
+                        sentCandidates: Math.max(0, streamedOutcomes.length - 1),
+                      });
+                    }
+                    return false;
+                  }
+                  if (!streamedSummarySent && peek.newPeerArrived && canCoalesceDuringStream()) {
+                    streamCoalesceNeeded = true;
+                    return false;
+                  }
+
+                  streamedDeliveryHandled = true;
+                  streamedCandidates.push(evt.candidate);
+                  if (evt.imageSummary && !streamedImageSummary) {
+                    streamedImageSummary = evt.imageSummary;
+                  }
+
+                  if (!streamedSummarySent) {
+                    streamedSummaryText = formatIncomingSummary({
+                      sourceDisplayName: this.config.wechat.sourceDisplayName,
+                      burstMessages: burst,
+                      candidates: [evt.candidate],
+                      imageSummary: evt.imageSummary,
+                      fetchedImageKeys,
+                      summaryMaxChars: this.config.delivery.summaryMaxChars,
+                      includeAngleHintInSummary: false,
+                      timeZone: this.config.style.timeZone,
+                    });
+
+                    let sumOutcome: WeChatSendOutcome;
+                    try {
+                      sumOutcome = await this.client.sendText(
+                        this.config.wechat.sinkTarget,
+                        streamedSummaryText,
+                      );
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message : String(err);
+                      if (err instanceof WeChatAgentHttpError && err.retryable) {
+                        streamedRetryableFailure = err.code ?? "send_retryable_error";
+                        this.logger.warn("delivery_deferred_preflight", {
+                          sourceTarget: this.config.wechat.sourceTarget,
+                          reason: streamedRetryableFailure,
+                          error: msg,
+                          retry: this.burstFlushRetries + 1,
+                        });
+                      } else {
+                        const code =
+                          err instanceof WeChatAgentHttpError ? err.code : "send_exception";
+                        streamedTerminalError = `delivery_error_step_0:${code ?? msg}`;
+                        this.logger.error("delivery_aborted", {
+                          sourceTarget: this.config.wechat.sourceTarget,
+                          step: 0,
+                          totalSteps: evt.totalSlots + 1,
+                          code,
+                          error: msg,
+                        });
+                      }
+                      return false;
+                    }
+                    streamedOutcomes.push(sumOutcome);
+
+                    if (sumOutcome.status === "sent") {
+                      streamedSummarySent = true;
+                      this.desktopWaitRetries = 0;
+                      lastStreamSendAt = this.nowFn();
+                      // Persist cursor/seenKeys right away without acquiring sessionPool lock.
+                      await this.commitBurstToState(
+                        burst,
+                        computeBatchCommitSeq(burst),
+                        [],
+                        evt.imageSummary,
+                        fetchedImageKeys,
+                        null,
+                        true,
+                        undefined,
+                      );
+                    } else if (sumOutcome.status === "held" || sumOutcome.uncertainDelivery) {
+                      streamedHaltedByHeld = true;
+                      streamedTerminalError = `delivery_held_step_0:${sumOutcome.reason ?? "uncertain"}`;
+                      this.logger.warn("delivery_halted_held", {
+                        sourceTarget: this.config.wechat.sourceTarget,
+                        step: 0,
+                        totalSteps: evt.totalSlots + 1,
+                        reason: sumOutcome.reason,
+                        stage: sumOutcome.stage,
+                      });
+                      return false;
+                    } else if (
+                      sumOutcome.reason &&
+                      DESKTOP_WAIT_FLUSH_REASONS.has(sumOutcome.reason)
+                    ) {
+                      streamedDesktopWait = sumOutcome.reason;
+                      if (this.desktopWaitRetries === 0 || this.desktopWaitRetries % 20 === 0) {
+                        this.logger.warn("delivery_deferred_desktop", {
+                          sourceTarget: this.config.wechat.sourceTarget,
+                          reason: sumOutcome.reason,
+                          waitCount: this.desktopWaitRetries + 1,
+                        });
+                      }
+                      return false;
+                    } else if (
+                      (sumOutcome.reason && RETRYABLE_FLUSH_REASONS.has(sumOutcome.reason)) ||
+                      (sumOutcome.status === "failed" &&
+                        sumOutcome.stage &&
+                        PRE_BOUNDARY_STAGES.has(sumOutcome.stage))
+                    ) {
+                      streamedRetryableFailure =
+                        sumOutcome.reason ?? sumOutcome.stage ?? "ui_busy";
+                      this.logger.warn("delivery_deferred_preflight", {
+                        sourceTarget: this.config.wechat.sourceTarget,
+                        reason: sumOutcome.reason,
+                        stage: sumOutcome.stage,
+                        retry: this.burstFlushRetries + 1,
+                      });
+                      return false;
+                    } else {
+                      streamedTerminalError = `delivery_${sumOutcome.status}_step_0:${sumOutcome.reason ?? "unknown"}`;
+                      this.logger.error("delivery_aborted", {
+                        sourceTarget: this.config.wechat.sourceTarget,
+                        step: 0,
+                        totalSteps: evt.totalSlots + 1,
+                        status: sumOutcome.status,
+                        reason: sumOutcome.reason,
+                      });
+                      return false;
+                    }
+                  }
+
+                  const stepIdx = streamedOutcomes.length;
+                  const remainGap =
+                    this.config.delivery.sendGapMs - (this.nowFn() - lastStreamSendAt);
+                  if (remainGap > 0) {
+                    await this.sleepFn(remainGap);
+                  }
+
+                  let candOutcome: WeChatSendOutcome;
+                  try {
+                    candOutcome = await this.client.sendText(
+                      this.config.wechat.sinkTarget,
+                      evt.candidate.text,
+                    );
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    const code =
+                      err instanceof WeChatAgentHttpError ? err.code : "send_exception";
+                    streamedTerminalError = `delivery_error_step_${stepIdx}:${code ?? msg}`;
+                    this.logger.error("delivery_aborted", {
+                      sourceTarget: this.config.wechat.sourceTarget,
+                      step: stepIdx,
+                      totalSteps: evt.totalSlots + 1,
+                      code,
+                      error: msg,
+                    });
+                    return false;
+                  }
+                  streamedOutcomes.push(candOutcome);
+
+                  if (candOutcome.status === "sent") {
+                    lastStreamSendAt = this.nowFn();
+                    return true;
+                  }
+                  if (candOutcome.status === "held" || candOutcome.uncertainDelivery) {
+                    streamedHaltedByHeld = true;
+                    streamedTerminalError = `delivery_held_step_${stepIdx}:${candOutcome.reason ?? "uncertain"}`;
+                    this.logger.warn("delivery_halted_held", {
+                      sourceTarget: this.config.wechat.sourceTarget,
+                      step: stepIdx,
+                      totalSteps: evt.totalSlots + 1,
+                      reason: candOutcome.reason,
+                      stage: candOutcome.stage,
+                    });
+                    return false;
+                  }
+                  streamedTerminalError = `delivery_${candOutcome.status}_step_${stepIdx}:${candOutcome.reason ?? "unknown"}`;
+                  this.logger.error("delivery_aborted", {
+                    sourceTarget: this.config.wechat.sourceTarget,
+                    step: stepIdx,
+                    totalSteps: evt.totalSlots + 1,
+                    status: candOutcome.status,
+                    reason: candOutcome.reason,
+                  });
+                  return false;
+                },
+              });
+            });
+          } else {
+            genResult = await this.draftFn({
+              sourceTarget: this.config.wechat.sourceTarget,
+              sourceDisplayName: this.config.wechat.sourceDisplayName,
+              burstMessages: burst,
+              recentCandidates: this.state.recentCandidates,
+              recentCandidateEntries: this.state.recentCandidateEntries,
               images,
-            };
+              trunkLeafId: baseTrunkLeafId,
+              // Keep drafting strictly ephemeral on DAG; commit peer burst once at actual commit point.
+              ephemeralOnly: dryRun || !this.hasCustomDraftFn,
+              shouldAbort: () => this.stopRequested && !dryRun,
+              now: new Date(this.nowFn()),
+            });
+            if (!dryRun) {
+              this.cachedBurstDraft = {
+                signature: burstSignature,
+                genResult,
+                images,
+              };
+            }
           }
         } catch (err) {
+          if (streamedSummarySent) {
+            // Summary was already sent before a later failure; synthesize a partial result so
+            // trunk commit, state commit, and consumeDeliveredBurstPrefix still run cleanly.
+            const msg = err instanceof Error ? err.message : String(err);
+            streamedTerminalError = streamedTerminalError ?? `stream_generation_error:${msg}`;
+            genResult = genResult ?? {
+              candidates: [...streamedCandidates],
+              imageSummary: streamedImageSummary,
+              userFeatures: {
+                text: "",
+                length: 0,
+                wordCount: 0,
+                hasCjk: false,
+                hasLatin: false,
+                isLowercase: false,
+                hasEmoji: false,
+                emojis: [],
+                isShort: false,
+                isGreeting: false,
+                languageHint: "other",
+              },
+              turnDynamics: "peer_sharing_or_bantering",
+              attempts: 1,
+              repaired: false,
+              trunkLeafId: baseTrunkLeafId,
+              activeTools: [],
+            };
+            break;
+          }
           if (this.stopRequested && !dryRun) {
             return null;
           }
@@ -1368,6 +1696,26 @@ export class WeChatSuggestRunner {
           }
           return null;
         }
+
+        if (streamedDeliveryHandled) {
+          break;
+        }
+        if (streamPreemptedBeforeSend) {
+          await this.ingestIncomingMessages({
+            dryRun: false,
+            forceFresh: true,
+            swallowReadError: true,
+            inFlightSinceMs: startedAt,
+          });
+          this.logger.info("burst_aborted_preempted_during_draft", {
+            sourceTarget: this.config.wechat.sourceTarget,
+            draftedCount: burst.length,
+          });
+          return null;
+        }
+        if (streamCoalesceNeeded) {
+          // Fall through to post-draft ingestIncomingMessages to handle coalescing cleanly.
+        }
       }
 
       if (this.stopRequested && !dryRun) {
@@ -1414,6 +1762,12 @@ export class WeChatSuggestRunner {
             continue;
           }
         }
+        if (streamCoalesceNeeded && !streamedDeliveryHandled) {
+          // A transient read failure prevented ingesting the new peer message we already peeked;
+          // defer rather than falling through to batch-send a truncated 1-candidate draft.
+          this.scheduleFlushCheck();
+          return null;
+        }
       }
 
       break;
@@ -1424,24 +1778,31 @@ export class WeChatSuggestRunner {
     }
 
     const activeGenResult = genResult;
-    const summaryText = formatIncomingSummary({
-      sourceDisplayName: this.config.wechat.sourceDisplayName,
-      burstMessages: burst,
-      candidates: activeGenResult.candidates,
-      imageSummary: activeGenResult.imageSummary,
-      fetchedImageKeys,
-      summaryMaxChars: this.config.delivery.summaryMaxChars,
-      includeAngleHintInSummary: this.config.delivery.includeAngleHintInSummary,
-      timeZone: this.config.style.timeZone,
-    });
+    const summaryText =
+      streamedDeliveryHandled && streamedSummaryText
+        ? streamedSummaryText
+        : formatIncomingSummary({
+            sourceDisplayName: this.config.wechat.sourceDisplayName,
+            burstMessages: burst,
+            candidates: activeGenResult.candidates,
+            imageSummary: activeGenResult.imageSummary,
+            fetchedImageKeys,
+            summaryMaxChars: this.config.delivery.summaryMaxChars,
+            includeAngleHintInSummary: this.config.delivery.includeAngleHintInSummary,
+            timeZone: this.config.style.timeZone,
+          });
 
     const outboundMessages = [summaryText, ...activeGenResult.candidates.map((c) => c.text)];
-    const outcomes: WeChatSendOutcome[] = [];
-    let haltedByHeld = false;
-    let abortedBeforeSend = false;
-    let firstMessageDesktopWait: string | null = null;
-    let firstMessageRetryableFailure: string | null = null;
-    let terminalError: string | null = null;
+    const outcomes: WeChatSendOutcome[] = streamedDeliveryHandled ? streamedOutcomes : [];
+    let haltedByHeld = streamedDeliveryHandled ? streamedHaltedByHeld : false;
+    let abortedBeforeSend = streamedDeliveryHandled ? streamedAbortedBeforeSend : false;
+    let firstMessageDesktopWait: string | null = streamedDeliveryHandled
+      ? streamedDesktopWait
+      : null;
+    let firstMessageRetryableFailure: string | null = streamedDeliveryHandled
+      ? streamedRetryableFailure
+      : null;
+    let terminalError: string | null = streamedDeliveryHandled ? streamedTerminalError : null;
     let committedTrunkLeafId: string | null = activeGenResult.trunkLeafId;
     let trunkCommittedForBurst = false;
 
@@ -1463,7 +1824,7 @@ export class WeChatSuggestRunner {
       return committedTrunkLeafId;
     };
 
-    if (!dryRun) {
+    if (!dryRun && !streamedDeliveryHandled) {
       await this.withDeliveryLock(async () => {
         for (let i = 0; i < outboundMessages.length; i++) {
           if (i === 0) {
@@ -1672,6 +2033,14 @@ export class WeChatSuggestRunner {
         nextLeaf,
       );
       this.consumeDeliveredBurstPrefix(burst, startedAt);
+      if (streamedPreemptedMidDelivery) {
+        await this.ingestIncomingMessages({
+          dryRun: false,
+          forceFresh: true,
+          swallowReadError: true,
+          inFlightSinceMs: startedAt,
+        });
+      }
     } else {
       this.clearPendingBurst();
     }

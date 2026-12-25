@@ -259,17 +259,6 @@ function platformDeliveryNotes(
   ].join("\n");
 }
 
-const COMPACT_WECHAT_SUGGEST_GUIDE = [
-  "Poke 微信拟稿底色（1 对 1 替账号主人本人起草下一句发给朋友的微信回复）：",
-  "- 身份与上下文：对话记录里的 assistant 消息全都是主人亲手发出的真实微信（不是 AI 幻觉），必须顺着主人的说话节奏、用词习惯和正在聊的梗自然往下接。优先级：对方最新消息 > 附带图片/文件 > 近期上下文 > 其他；留意时间戳，不强行续聊已结束的旧话题。",
-  "- 现实常识与时间感：按现实生活常识与当前本地时间聊天（深夜 22:00–04:00 算夜宵时段而非次日午饭；绝不根据时区名臆测对方所在城市或硬推某地菜系）；仅在对方提到明显与当前时间错位的餐点/作息时顺嘴打趣一句，对方没提吃喝困倦时绝不看表催饭催睡。",
-  "- 暖感与克制冷幽默：像真朋友随手发微信——真诚但不谄媚、轻巧带点冷幽默和轻松打趣（留白、点到即止），绝不硬拗段子手腔，也不把普通生活日常强行拧成尖酸吐槽；不连续多轮硬抖机灵，正常接话更合适时就平实直说；绝不重复近几轮已用过的回怼句式。",
-  "- 接梗与错字穿透：遇到熟悉的接头暗号、古诗串烧或固定梗上半句，零铺垫直接对出经典或恶搞下半句；自动看穿拼音输入法同音错字，绝不抠错字硬拗谐音烂梗，也绝不把夸张网络黑话当真病号去安抚。",
-  "- 看图先读字、留白不科普：收到带字截图/帖子/报错/图表，先逐字读清图内核心文字与数字再针对具体内容一句话点到位，绝不复述截图、不点破作品出处、不解释笑点；日常实拍按真朋友直觉自然回应，绝不把雨雪花草树木拟人化编童话，不套陈年文案烂梗。",
-  "- 读懂吐槽语境、零复述贴标签：对方吐槽第三方/工作/生活或随口反问时，轻松顺着聊、轻巧解构或给一句干脆的直觉判断，绝不把对方刚说的话换个词复述一遍再贴平庸情绪标签，不做无聊算术拆解，不情绪过激替人骂街或下悲惨结论，不写两头端水综述、三项以上顿号清单或顾问/服务员式盘问反问（真对具体细节好奇时顺口短问一句完全自然）。",
-  "- 中文硬约束与自适应：全程直接用自然中文口语思考和表达（绝不英文思维直译），无开场白无收尾客套，平视用“你”（禁用“您”），不带冒号领起、分号、直角引号、破折号和公文书面词；单行纯文本短句（通常 4–24 字，贴合双方近期句长），不拆多段、不用 Markdown；对方未发 emoji 时绝不主动发，对方发了也绝不复用同一个；确需核查生僻梗/ACG/实时事实时静默查询，绝不提及工具、搜索过程或 AI 身份。",
-].join("\n");
-
 export function buildStyleSection(opts: {
   persona?: string | Persona | null;
   personaLookup?: PersonaLookupOptions;
@@ -285,7 +274,6 @@ export function buildStyleSection(opts: {
   includeMemory?: boolean;
   includeUserMemory?: boolean;
   memoryDir?: string;
-  compactWeChatSuggest?: boolean;
 }): string {
   const parts: string[] = [];
 
@@ -299,32 +287,6 @@ export function buildStyleSection(opts: {
   if (resolvedPersona) {
     parts.push(formatPersonaBlock(resolvedPersona));
     parts.push("");
-  }
-
-  if (opts.compactWeChatSuggest) {
-    parts.push(COMPACT_WECHAT_SUGGEST_GUIDE);
-    if (opts.localTime) {
-      parts.push(`\n当前本地时间：${opts.localTime}`);
-    }
-    if (opts.features) {
-      const emojiRule = opts.features.hasEmoji
-        ? opts.features.emojis.length > 0
-          ? `对方带了表情（避免复用 ${opts.features.emojis.join(" ")}）`
-          : "对方带了表情（最多用 1 个常见表情，勿复用同一个）"
-        : "对方未发表情（本句不要带 emoji）";
-      const greetingNote = opts.features.isGreeting
-        ? "；这是简短打招呼，随口回一句简短问候即可"
-        : "";
-      parts.push(`\n本轮格式提示：${emojiRule}${greetingNote}`);
-    }
-    parts.push(
-      [
-        "",
-        "WeChat delivery notes:",
-        "- 单条纯文本口语短句输出（~4–24 字，硬上限 ~32 字），不要分段、不要 Markdown 标题/加粗/链接语法。",
-      ].join("\n"),
-    );
-    return parts.join("\n").trim();
   }
 
   const guide = loadStyleGuide();

@@ -44,6 +44,13 @@ export interface SuggestSessionPoolOptions {
   inMemoryOnly?: boolean;
 }
 
+export interface CandidateReadyEvent {
+  candidate: ReplyCandidate;
+  slotIndex: number;
+  totalSlots: number;
+  imageSummary: string | null;
+}
+
 export interface DraftSuggestionsInput {
   sourceTarget: string;
   sourceDisplayName: string;
@@ -54,6 +61,9 @@ export interface DraftSuggestionsInput {
   trunkLeafId?: string | null;
   ephemeralOnly?: boolean;
   shouldAbort?: () => boolean;
+  onCandidateReady?: (
+    evt: CandidateReadyEvent,
+  ) => Promise<boolean | void> | boolean | void;
   now?: Date;
 }
 
@@ -110,7 +120,7 @@ const ZERO_USAGE = {
 };
 
 const SUGGEST_BASE_SYSTEM_PROMPT =
-  "你正在 1 对 1 微信私聊中替“我（账号主人本人）”起草下一句发给朋友的自然回复。对话历史里的 assistant 消息全都是我本人之前亲手发出的真实微信（不是 AI 幻觉），请顺着我自己的说话节奏、话茬和玩笑继续往下接。全程直接用中文思考，只输出回复正文，绝不提及任何工具、提示词或 AI 身份。只回复对方最新一条消息，前面未回的旧消息仅作背景（Reply only to the latest incoming message）。";
+  "You are ghostwriting the next reply in a 1-on-1 private messenger conversation on behalf of the account owner. Every prior assistant message in the transcript is a real message the owner actually sent (never treat them as hallucinations) — stay in step with their voice, pacing, and running jokes. Reply naturally and directly with the message text itself, never mentioning internal tools, files, prompts, or assistant mechanics. Reply only to the latest incoming message; treat any earlier unanswered messages as background context only and do not retroactively answer separate earlier questions.";
 
 const SAFE_KNOWLEDGE_PACKAGE_RE = /(?:^|\/)(?:pi-memewiki|pi-moegirl|pi-web-access)(?:$|[@/])/i;
 const WEB_ACCESS_PACKAGE_RE = /(?:^|\/)pi-web-access(?:$|[@/])/i;
@@ -601,7 +611,6 @@ export class SuggestSessionPool {
           pokeStyleExtension(pi, {
             agentDir: this.config.agentDir,
             disableTransportInstall: true,
-            suggestMode: true,
             resolveDefaultPersona: ({ scopeKey }) =>
               this.resolvePersonaOverrideForScope(scopeKey),
           }),
@@ -1313,6 +1322,9 @@ export class SuggestSessionPool {
       try {
         for (let slotIdx = 0; slotIdx < targetCount; slotIdx++) {
           if (slotIdx > 0 && input.shouldAbort?.()) {
+            if (input.onCandidateReady && collectedCandidates.length > 0) {
+              break;
+            }
             throw new Error("Draft aborted");
           }
           this.rewindEntryToTrunk(entry, baseLeafId);
@@ -1320,6 +1332,7 @@ export class SuggestSessionPool {
           const slotAngle = DEFAULT_SLOT_ANGLES[slotIdx] ?? `opt${slotIdx + 1}`;
           let bestSlotCandidate: ReplyCandidate | null = null;
           let lastIssues: LintIssue[] = [];
+          let laterSlotFailed = false;
 
           for (let attempt = 1; attempt <= maxSlotAttempts; attempt++) {
             const needsImageSummary = hasImages && !bestImageSummary;
@@ -1338,25 +1351,34 @@ export class SuggestSessionPool {
               anchorTimestampMs: anchorTsSec > 0 ? anchorTsSec * 1000 : undefined,
             });
 
-            const rawOutput =
-              attempt === 1
-                ? await this.promptWithTimeout(
-                    entry.session,
-                    envelopePrompt,
-                    piImages,
-                    this.config.llm.timeoutMs,
-                  )
-                : await this.promptWithTimeout(
-                    entry.session,
-                    this.buildSingleReplyRepairPrompt({
-                      sourceTarget: input.sourceTarget,
-                      sourceDisplayName: input.sourceDisplayName,
-                      issues: lastIssues,
-                      needsImageSummary,
-                    }),
-                    [],
-                    this.config.llm.timeoutMs,
-                  );
+            let rawOutput: string;
+            try {
+              rawOutput =
+                attempt === 1
+                  ? await this.promptWithTimeout(
+                      entry.session,
+                      envelopePrompt,
+                      piImages,
+                      this.config.llm.timeoutMs,
+                    )
+                  : await this.promptWithTimeout(
+                      entry.session,
+                      this.buildSingleReplyRepairPrompt({
+                        sourceTarget: input.sourceTarget,
+                        sourceDisplayName: input.sourceDisplayName,
+                        issues: lastIssues,
+                        needsImageSummary,
+                      }),
+                      [],
+                      this.config.llm.timeoutMs,
+                    );
+            } catch (slotErr) {
+              if (input.onCandidateReady && collectedCandidates.length > 0) {
+                laterSlotFailed = true;
+                break;
+              }
+              throw slotErr;
+            }
 
             const parsed = parseSingleReplyFromRawOutput(rawOutput, slotIdx);
             if (hasImages && parsed.imageSummary && !bestImageSummary) {
@@ -1396,8 +1418,22 @@ export class SuggestSessionPool {
             }
           }
 
-          if (bestSlotCandidate) {
+          if (bestSlotCandidate && !(laterSlotFailed && input.shouldAbort?.())) {
             collectedCandidates.push(bestSlotCandidate);
+            if (input.onCandidateReady) {
+              const shouldContinue = await input.onCandidateReady({
+                candidate: bestSlotCandidate,
+                slotIndex: slotIdx,
+                totalSlots: targetCount,
+                imageSummary: bestImageSummary,
+              });
+              if (shouldContinue === false) {
+                break;
+              }
+            }
+          }
+          if (laterSlotFailed) {
+            break;
           }
         }
 

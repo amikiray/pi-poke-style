@@ -826,6 +826,50 @@ export function applyHistoryBudgetAndSessionGaps<
   return [...systemHead, ...annotated];
 }
 
+function formatAntiRepeatSuffix(priorHooks: readonly string[]): string {
+  const cleaned = priorHooks.map((s) => s.trim()).filter(Boolean);
+  if (cleaned.length === 0) return "";
+  return `\n\n[Alternative angle] Offer a genuinely different natural friend angle (do not repeat or paraphrase earlier candidates: ${cleaned
+    .map((h) => `“${h.replace(/[\r\n]+/g, " ").replace(/[“”]/g, "'")}”`)
+    .join(" / ")}).`;
+}
+
+function appendUserMessageSuffix<
+  T extends { role?: string; content?: unknown; timestamp?: number },
+>(msg: T, suffix: string): T {
+  if (!suffix || msg.role !== "user") return msg;
+  const trimmedSuffix = suffix.trimStart();
+  if (typeof msg.content === "string") {
+    if (msg.content.endsWith(suffix) || msg.content.endsWith(trimmedSuffix)) return msg;
+    return { ...msg, content: `${msg.content}${suffix}` };
+  }
+  if (Array.isArray(msg.content)) {
+    const last = msg.content[msg.content.length - 1];
+    if (
+      last &&
+      typeof last === "object" &&
+      (last as { type?: unknown }).type === "text" &&
+      typeof (last as { text?: unknown }).text === "string"
+    ) {
+      const lastText = (last as { text: string }).text;
+      if (lastText.endsWith(suffix) || lastText.endsWith(trimmedSuffix)) {
+        return msg;
+      }
+      const nextContent = [...msg.content];
+      nextContent[nextContent.length - 1] = {
+        ...(last as Record<string, unknown>),
+        text: `${lastText}${suffix}`,
+      };
+      return { ...msg, content: nextContent };
+    }
+    return {
+      ...msg,
+      content: [...msg.content, { type: "text", text: trimmedSuffix }],
+    };
+  }
+  return msg;
+}
+
 export function createSuggestDrafterExtension(opts: {
   agentDir: string;
   sourceTarget?: string;
@@ -927,34 +971,51 @@ export function createSuggestDrafterExtension(opts: {
         }
       }
 
-      if (nextMsgs.length > 1) {
-        const sysOffset = nextMsgs[0]?.role === "system" ? 1 : 0;
-        const convSlice = nextMsgs.slice(sysOffset);
-        if (convSlice.length > 0) {
-          const activeConvIdx = findActiveTurnStartIndex(convSlice);
-          const activeGlobalIdx = sysOffset + activeConvIdx;
-          const activeMsg = nextMsgs[activeGlobalIdx];
-          const activeText = extractFirstTextSegment(activeMsg?.content);
-          const route = parseWeChatEnvelopeRoute(activeText);
-          const hint = opts.getTurnHint(route?.alias || opts.sourceTarget || "default");
-          if (
-            activeMsg &&
-            typeof hint?.anchorTimestampMs === "number" &&
-            hint.anchorTimestampMs > 0 &&
-            activeMsg.timestamp !== hint.anchorTimestampMs
-          ) {
-            nextMsgs[activeGlobalIdx] = {
-              ...activeMsg,
-              timestamp: hint.anchorTimestampMs,
-            };
-          }
+      const sysOffset = nextMsgs[0]?.role === "system" ? 1 : 0;
+      const convSlice = nextMsgs.slice(sysOffset);
+      let activeHint: SuggestTurnRuntimeHint | undefined;
+      if (convSlice.length > 0) {
+        const activeConvIdx = findActiveTurnStartIndex(convSlice);
+        const activeGlobalIdx = sysOffset + activeConvIdx;
+        const activeMsg = nextMsgs[activeGlobalIdx];
+        const activeText = extractFirstTextSegment(activeMsg?.content);
+        const route = parseWeChatEnvelopeRoute(activeText);
+        activeHint = opts.getTurnHint(route?.alias || opts.sourceTarget || "default");
+        if (
+          activeMsg &&
+          typeof activeHint?.anchorTimestampMs === "number" &&
+          activeHint.anchorTimestampMs > 0 &&
+          activeMsg.timestamp !== activeHint.anchorTimestampMs
+        ) {
+          nextMsgs[activeGlobalIdx] = {
+            ...activeMsg,
+            timestamp: activeHint.anchorTimestampMs,
+          };
         }
+      }
 
+      if (nextMsgs.length > 1) {
         nextMsgs = applyHistoryBudgetAndSessionGaps(nextMsgs, {
           contextWindowMessages: opts.contextWindowMessages,
           contextMaxChars: opts.contextMaxChars,
           sessionGapMinutes: opts.sessionGapMinutes,
         });
+      }
+
+      // Inject anti-repeat hooks at the tail of the active user message rather than
+      // mutating the system prompt, so system + full conversation history stay 100%
+      // byte-identical for KV prefix cache reuse across serial candidate slots.
+      const antiRepeatSuffix = formatAntiRepeatSuffix(activeHint?.antiRepeatHooks ?? []);
+      if (antiRepeatSuffix) {
+        const postSysOffset = nextMsgs[0]?.role === "system" ? 1 : 0;
+        const postConv = nextMsgs.slice(postSysOffset);
+        if (postConv.length > 0) {
+          const activeIdx = postSysOffset + findActiveTurnStartIndex(postConv);
+          const targetMsg = nextMsgs[activeIdx];
+          if (targetMsg) {
+            nextMsgs[activeIdx] = appendUserMessageSuffix(targetMsg, antiRepeatSuffix);
+          }
+        }
       }
 
       return { messages: nextMsgs as never };
@@ -987,16 +1048,6 @@ export function createSuggestDrafterExtension(opts: {
             needsImageSummary: rawHint.needsImageSummary !== false,
             imageSummaryHint: rawHint.imageSummaryHint,
           }),
-        );
-      }
-      const priorHooks = (rawHint?.antiRepeatHooks ?? [])
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (priorHooks.length > 0) {
-        contractParts.push(
-          `换一种不一样的真实熟人接法（比如更松弛的一句轻接、顺着前文接梗，或顺口追问一个具体细节），避开已想过的说法：${priorHooks
-            .map((h) => `“${h.replace(/[\r\n]+/g, " ").replace(/[“”]/g, "'")}”`)
-            .join(" / ")}`,
         );
       }
       const contractNoteBody = contractParts.join("\n");

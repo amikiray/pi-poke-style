@@ -429,7 +429,6 @@ export interface PokeExtensionOptions {
   ackDelayMs?: number;
   agentDir?: string;
   disableTransportInstall?: boolean;
-  suggestMode?: boolean;
   resolveDefaultPersona?: (opts: {
     scopeKey: string;
     config: PokeConfig;
@@ -2057,7 +2056,6 @@ export default function pokeStyleExtension(
       includeMemory: !hasExternalMemory,
       includeUserMemory: !lastTurnGroupId,
       memoryDir: hasExternalMemory ? undefined : extOptions?.agentDir,
-      compactWeChatSuggest: Boolean(extOptions?.suggestMode),
     });
 
     if (!shadowMode && lastUserFeatures?.text) {
