@@ -148,7 +148,7 @@ src/
 - `pi-poke-style/envelope`：`detectEnvelopePlatform`、`extractConversationScopeKey`、`parseWebEnvelopeRoute`、`parseWeChatEnvelopeRoute`、`stripChatEnvelope`、`extractPromptTime`
 - `pi-poke-style/wechat-suggest`：基于 `wechat-agent` v2 的私聊监听与 3 条 Poke 建议回复生成守护服务（完整规格见 [`docs/wechat-reply-suggest-spec.md`](docs/wechat-reply-suggest-spec.md)，CLI：`scripts/wechat-suggest.mjs`）
 
-命令行快捷管理：
+命令行快捷管理（敏感路径、Token 与网关密钥仅存放在本地配置或 `.env` 中，参考 [`.env.example`](.env.example)）：
 
 ```bash
 node --experimental-strip-types scripts/poke-ctl.mjs status --agent-dir ~/.pi/agent
@@ -156,7 +156,19 @@ node --experimental-strip-types scripts/poke-ctl.mjs persona perlica --scope "we
 node --experimental-strip-types scripts/poke-ctl.mjs model gateway/auto/flash-lite:medium --scope "web:group:*"
 ```
 
-如需可视化网页工作台与流式多气泡网页聊天，可配合 `~/.pi/packages/pi-poke-web`（`poke-web-ctl status`）使用。
+如需可视化网页工作台与流式多气泡网页聊天，可配合 `pi-poke-web`（`poke-web-ctl status`）使用。
+
+## 关联项目与生态扩展
+
+`pi-poke-style` 通过统一的 `scopeKey`、跨扩展模块注册表（`__piStyleModules__`）和无碰撞标签块，与以下配套扩展无缝协同：
+
+| 项目 | 仓库 / 状态 | 定位与协同方式 |
+| --- | --- | --- |
+| **[pi-memewiki](https://github.com/amikiray/pi-memewiki)** | GitHub（Public） | 离线 6,792+ 中文网络梗与黑话词库：`< 0.5ms` Aho-Corasick 自动机静默接梗、零说教反科普护栏、`search_meme_wiki` 主动查梗工具，按 Agent 隔离自定义私房梗并与 `pi-poke-style` 共享作用域/控制面。 |
+| **[pi-moegirl](https://github.com/amikiray/pi-moegirl)** | GitHub（Public） | 离线萌娘百科 × Bangumi 二次元知识图谱（45,998 角色 / 5,559 作品 / 5,083 声优 / 2,704 萌属性）：`< 0.5ms` 实体识别、`scanDepth = 2` 短指代延续、多萌属性交集查询（`search_moegirl`）与中文官方源直连（`fetch_acg_live`）。 |
+| **`pi-scoped-memory`** | 配套记忆扩展 | 分域 AMR Git 仓库 + SQLite FTS5 长期记忆层：挂载后自动与 `pi-poke-style` 完成 `ExternalMemoryProvider` 握手，透明接管 `/poke memory` 与角色专属记忆切片（`personas/<id>.md`）。 |
+| **`pi-poke-web`** | 配套 Web 工作台 | 可视化配置/人格/模型控制面与流式多气泡 Web Studio：进程内复用 `pi-poke-style/control`、`pi-poke-style/bubbles` 与 `[web\|...]` 作用域协议。 |
+| **`pi-wechat`** | 配套微信桥接 | 微信桌面端桥接与 `wechat-agent` 客户端/游标库：为 `wechat.*` 投递控制器与 `pi-poke-style/wechat-suggest` 回复建议守护进程提供底层传输与防重复游标同步。 |
 
 ## 本地测试与离线校验
 

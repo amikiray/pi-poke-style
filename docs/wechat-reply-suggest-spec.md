@@ -69,7 +69,7 @@ flowchart TB
     Runner -->|"真实 self 回复入干 / peer 突发批次拟稿"| Drafter
     Drafter <--> RL
     Drafter <--> DAG
-    PiSDK <-->|"原生 openai-completions (thinking=max, temp=native)"| LLM["模型网关 (复用 models.json)\n127.0.0.1:18080/v1"]
+    PiSDK <-->|"原生 openai-completions (thinking=max, temp=native)"| LLM["模型网关 (复用 models.json)\n127.0.0.1:8080/v1"]
     Drafter -->|"=== 解析 + Poke Lint + 单次同分支修复"| Runner
     Runner -->|"1 条摘要 + 3 条零装饰候选 (FIFO 锁)"| Client
     Client -->|"POST /v1/messages/send (sink=suggest_sink)"| WXA
@@ -153,8 +153,8 @@ pi-poke-style/
 ```text
 [真值主干 Canonical Trunk]
   U1 (alice: "今晚吃啥")
-   └── A1 (我真实发出: "刚下班，想吃火锅")
-        └── U2 (alice: "[引用: 想吃火锅] 那家排队巨猛，要不我去取号")   <-- trunkLeafId 停在此处！
+   └── A1 (我真实发出: "刚下班，想去吃火锅")
+        └── U2 (alice: "[引用: 去吃火锅] 那家排队巨猛，要不我去取号")   <-- trunkLeafId 停在此处！
              ├── [旁路死分支 Draft#1] A_draft_2 ("行啊... === 你这算盘... === 可以...")  [用完即弃，不入主干]
              └── A2 (我随后在微信真实发出: "行，你先排着我二十分钟到")          <-- 下次轮询检测到 self，从 U2 分支续接主干！
                   └── U3 (alice: "OK 拿了小桌 A18")
@@ -233,7 +233,7 @@ pi-poke-style/
   "agentDir": "~/.pi/agent",
   "wechat": {
     "agentUrl": "127.0.0.1:8765",
-    "tokenFile": "~/.pi/agent/wechat-token.json",
+    "tokenFile": "~/.pi/agent/wechat-agent.json",
     "sources": [
       { "target": "alice", "displayName": "alice" },
       { "target": "bob", "displayName": "Bob" }
@@ -251,7 +251,7 @@ pi-poke-style/
     "timeoutMs": 90000
   },
   "style": {
-    "persona": null,
+    "persona": "none",
     "allowWebSearch": true,
     "normalizePunctuation": true,
     "stripTrailingPeriod": true,
